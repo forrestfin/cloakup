@@ -10,11 +10,12 @@ import time
 from datetime import datetime
 
 from . import daily_report, job_members, job_quota, screening
+from .agent_workspace import platform_for
 from .attention import order as todo_order
 from .autonomy import day_key
 from .scenarios import is_sourcing
 from .sourcing import TERMINAL
-from .task_policy import DEFAULT_SCHEDULE, window_status
+from .task_policy import DEFAULT_SCHEDULE, boss_window_status
 
 LABELS={'running':'运行中','outside_window':'等待执行时段','resting':'休息中','paused_admin':'暂停中','paused_system':'暂停中','blocked':'受阻'}
 NUMBERS=('quota_used','quota_share','first_contacts_sent','incoming','replies_sent','resumes','greetings','greetings_unanswered','waiting_now','profiles_reviewed','screened_out')
@@ -56,6 +57,14 @@ def _waiting(case):
     return count
 
 
+def _ceiling_note():
+    """11-28 警告后降强度：任务配置的时段后面注明系统的执行时段上限（实际时段取交集）。"""
+    from . import task_policy
+    ceiling=task_policy.BOSS_WINDOW_CEILING
+    if not ceiling.get('enabled',True):return ''
+    return '（系统上限：工作日 '+'、'.join(w['start'].lstrip('0')+'–'+w['end'] for w in ceiling['windows'])+'，周末不运行）'
+
+
 def _status(member,jobs,availability,todos,tz):
     """成员状态 + 各岗位 availability → 五种人话；不显示内部代号。"""
     if member.get('status')!='running':
@@ -75,6 +84,8 @@ def _status(member,jobs,availability,todos,tz):
     state,next_at=first.get('state'),first.get('next_at')
     if state=='outside_window':return 'outside_window',('下一段 '+_clock(next_at,tz)+' 开始' if next_at else ''),next_at
     if state=='resting':return 'resting',(_clock(next_at,tz)+' 继续' if next_at else ''),next_at
+    if state=='action_budget_navigate':return 'resting','本小时整页跳转已达上限'+('，'+_clock(next_at,tz)+' 继续' if next_at else ''),next_at
+    if state in ('action_budget_hour','action_budget_day'):return 'resting',('本小时' if state=='action_budget_hour' else '今天')+'页面操作已达上限'+('，'+_clock(next_at,tz)+' 继续' if next_at and state=='action_budget_hour' else '，下一个执行时段继续'),next_at
     return 'running','',None
 
 
@@ -103,7 +114,9 @@ def build(db,store,cases,members,availability,now=None)->dict:
     all_todos=db.list('attention');open_todos=sorted((t for t in all_todos if t.get('status')!='resolved'),key=todo_order)
     # 额度口径与 job_quota.usage_by_case、autopilot.daily_attempts 相同，但只用调用方给的 cases 算一次，不再让 task_quota 重新加载全部岗位
     usage={c['id']:sum(job_quota.attempted_on(m,quota_day,'first_contact') for p in c.get('candidates',{}).values() for m in p.get('outbox',[])) for c in cases}
-    account_used=sum(usage.values())
+    # 12-02 猎聘第 3b 批：账号当天已用按平台分开，任务只看自己平台的。
+    account_used={}
+    for c in cases:account_used[job_quota.case_platform(c)]=account_used.get(job_quota.case_platform(c),0)+usage[c['id']]
     tasks=[];activity=[]
     for task in db.list('task'):
         cfg=copy.deepcopy(task.get('config') or {})
@@ -111,7 +124,7 @@ def build(db,store,cases,members,availability,now=None)->dict:
         if not is_sourcing(cfg.get('engine')) or not member:continue
         try:job_ids=[m['case_id'] for m in job_members.normalize(cfg)]
         except ValueError:job_ids=list(member.get('case_ids') or [])
-        quota=job_quota.task_quota(store,task,quota_day,usage=usage,account_used=account_used)
+        quota=job_quota.task_quota(store,task,quota_day,usage=usage,account_used=account_used.get(platform_for(cfg.get('engine')),0),db=db)
         jobs=[]
         for cid in job_ids:
             case=by_id.get(cid)
@@ -131,7 +144,7 @@ def build(db,store,cases,members,availability,now=None)->dict:
         state,detail,next_at=_status(member,job_ids,availability,open_todos,tz)
         schedule=cfg.get('schedule') or DEFAULT_SCHEDULE
         tasks.append({'id':task['id'],'name':name,'state':state,'label':LABELS[state],'detail':detail,'next_at':next_at,
-            'windows':'、'.join(w['start']+'–'+w['end'] for w in schedule.get('windows',[])),'in_window':bool(window_status(schedule,now)['allowed']),
+            'windows':'、'.join(w['start']+'–'+w['end'] for w in schedule.get('windows',[]))+_ceiling_note(),'in_window':bool(boss_window_status(schedule,now)['allowed']),
             'jobs':jobs,'totals':{k:sum(j[k] for j in jobs) for k in NUMBERS}})
     if tasks:
         for todo in all_todos:

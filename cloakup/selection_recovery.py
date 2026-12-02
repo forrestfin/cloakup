@@ -14,6 +14,8 @@ ISOLATABLE_REASONS = (
     'identity_ambiguous', 'target_missing', 'target_row_missing', 'list_identity_mismatch',
     # 恢复轮次里原会话仍未核实（含收件人与岗位对不上）：同样只属于原失败的那一条。
     'target_unverified',
+    # 11-29 猎聘第 2 批 Task 7：只读接入的平台不打开有未读来信的会话（liepin_chat 的第二道闸）；只放下这一条，不暂停任务。
+    'readonly_unread',
 )
 BLOCK_REASONS = {
     'draft_present': '发现未发送的草稿，已保留原内容，请管理员检查后继续',
@@ -30,7 +32,7 @@ BLOCK_REASONS = {
 # 页面确认安全后由系统恢复。前 3 次约每 PAGE_RETRY_SECONDS 秒（不超过 PAGE_RETRY_MAX），之后约每 PAGE_BACKOFF_SECONDS 秒
 # （不超过 PAGE_BACKOFF_MAX）；同一次暂停最多 PAGE_MAX_ATTEMPTS 次，每天最多 PAGE_DAILY_ATTEMPTS 次；
 # 同一任务每天最多自动恢复 PAGE_DAILY_RESUMES 次，防止反复暂停、恢复。用完即停，由管理员处理。
-# 管理员暂停、登录、验证、草稿等原因的暂停一律不自动恢复。
+# 这里的自愈（会刷新页面）只管这一种；管理员暂停、平台风险提示暂停一律不自动恢复；登录、验证、草稿暂停只走下面的只读检查（page_problem）。
 PAGE_BLOCK_REASON = 'selection_blocked:editor_unavailable'
 PAGE_RETRY_SECONDS = 600
 PAGE_RETRY_MAX = 900
@@ -42,7 +44,9 @@ PAGE_DAILY_ATTEMPTS = 12
 PAGE_DAILY_RESUMES = 3
 PAGE_STUCK_REASONS = ('loading_stuck', 'content_missing')
 # 暂停期间自愈时发现、必须管理员处理的页面问题（给管理员的说明）。
-PAGE_PROBLEMS = {'draft_present': '发现输入框里有没发出去的文字', 'login_required': '登录已失效', 'verification_required': '平台要求验证'}
+# unknown_dialog：猎聘页面上看不懂的模态弹窗（11-29 第 2 批 Task 7 修正轮 1）；BOSS 的检查不会读出这一项。只能管理员恢复（ADMIN_ONLY_PROBLEMS）。
+PAGE_PROBLEMS = {'draft_present': '发现输入框里有没发出去的文字', 'login_required': '登录已失效', 'verification_required': '平台要求验证',
+                 'unknown_dialog': '页面上有未识别的弹窗'}
 # 停止自动重试的原因（给管理员的说明）。
 PAGE_CAPS = {'incident': '本次暂停已自动尝试 ' + str(PAGE_MAX_ATTEMPTS) + ' 次仍未恢复',
              'daily_attempts': '今天已自动尝试 ' + str(PAGE_DAILY_ATTEMPTS) + ' 次',
@@ -53,6 +57,53 @@ def page_blocked(member):
     """任务当前是否正处于“系统因页面打不开而暂停”。"""
     last = (member.get('history') or [{}])[-1]
     return member.get('status') == 'paused' and last.get('actor') == 'system' and last.get('reason') == PAGE_BLOCK_REASON
+
+
+# 11-28 第二批 B（11-27 草稿暂停 311 分钟）：因登录失效、平台验证、输入框有未发送文字而暂停的任务，管理员在执行浏览器处理好后，
+# 系统在执行时段内约每 PAGE_CHECK_SECONDS 秒（不超过 PAGE_CHECK_MAX）只读查看一次；登录表单没了、没有验证码、输入框是空的、沟通页正常，
+# 就按管理员恢复的同一入口恢复（actor=system、reason=page_recovered），恢复后第一轮只读。系统绝不替人登录、填验证码、清除或发送输入框里的文字。
+# 每次暂停最多查 PAGE_CHECK_MAX_ATTEMPTS 次（约 6 小时）、每天最多 PAGE_CHECK_DAILY 次，到上限停止自动检查。平台风险提示暂停、管理员暂停不在范围内。
+PAGE_CHECK_SECONDS = 600
+PAGE_CHECK_MAX = 900
+PAGE_CHECK_MAX_ATTEMPTS = 36
+PAGE_CHECK_DAILY = 72
+# 会话选择核验时发现的页面问题暂停（selection_recovery.failure 写的原因）→ 问题原因码。
+PROBLEM_PAUSES = {'selection_blocked:login_required': 'login_required', 'selection_blocked:verification_required': 'verification_required',
+                  'selection_blocked:draft_present': 'draft_present'}
+PAGE_CHECK_CAPS = {'incident': '本次暂停已自动检查 ' + str(PAGE_CHECK_MAX_ATTEMPTS) + ' 次（约 6 小时）仍未处理好',
+                   'daily': '今天已自动检查 ' + str(PAGE_CHECK_DAILY) + ' 次',
+                   'daily_resumes': '该任务今天已因页面问题自动恢复 ' + str(PAGE_DAILY_RESUMES) + ' 次又被暂停'}
+
+
+def page_problem(member):
+    """任务当前是否正处于“系统因登录失效、平台验证、输入框有未发送文字而暂停”：是则返回问题原因码，否则 None。
+    会话选择核验发现的（selection_blocked:<原因>），或执行器因这类问题出错暂停、workbench 在成员记录 page_pause 上标了同一次暂停的。
+    管理员暂停、平台风险提示暂停、服务重启等一律返回 None。"""
+    last = (member.get('history') or [{}])[-1]
+    if member.get('status') != 'paused' or last.get('actor') != 'system':return None
+    reason = str(last.get('reason') or '')
+    if reason in PROBLEM_PAUSES:return PROBLEM_PAUSES[reason]
+    mark = member.get('page_pause') or {}
+    if reason.startswith('executor_error:') and mark.get('at') == last.get('at') and mark.get('reason') in PAGE_PROBLEMS:return mark['reason']
+    return None
+
+
+# 11-29 审阅修复 A1a（BOSS 11-28 被警告后）：看不懂的弹窗只能管理员恢复。猎聘真实风控字样没见过，弹窗自己消失不代表没事：
+# 这种暂停不进暂停期间的只读检查，任何自动路径都不恢复；别的页面问题暂停在只读检查时看到过看不懂的弹窗，同一次暂停同样只能管理员恢复
+# （成员记录 page_admin_only 标的是那一次暂停的时间，管理员恢复后下一次暂停不受影响）。
+ADMIN_ONLY_PROBLEMS = ('unknown_dialog',)
+
+
+def admin_only_pause(member):
+    """这次页面问题暂停是否只能管理员恢复（见上）。不是页面问题暂停返回 False。"""
+    problem = page_problem(member)
+    if not problem:return False
+    return problem in ADMIN_ONLY_PROBLEMS or (member.get('page_admin_only') or {}).get('at') == member['history'][-1]['at']
+
+
+def recheckable_problem(member):
+    """系统可在暂停期间只读检查、页面正常后自动继续的页面问题原因码；只能管理员恢复的返回 None。"""
+    return None if admin_only_pause(member) else page_problem(member)
 
 
 def page_stuck(health, paused_at=None):
@@ -156,7 +207,8 @@ def failure(manager, job, case, exc=None, *, block_reason=None):
         if detail:reason=detail+('；任务已暂停，未发送消息' if blocked else '；等待下轮只读核验，未发送消息')
     reason = reason or ('会话核验仍未通过，已暂停任务，请检查执行浏览器与具体失败环节' if blocked else '会话选择暂未完成，将按退避间隔安全重读；暂停该岗位新增开聊')
     # 退避时长随机抖动，避免 120/240/360 秒这类整齐的线性重试节奏。
-    delay = jitter(max(120, case.get('autonomy', {}).get('poll_seconds', 120)) * attempts)
+    from .account_execution import poll_seconds
+    delay = jitter(poll_seconds(case) * attempts)  # 11-28 警告后降强度：重读同样不快于收件轮询下限
     record = {**prior, 'incident_id': prior.get('incident_id') or uuid.uuid4().hex,
               'case_id': cid, 'task_id': task_id, 'status': 'blocked' if blocked else 'retrying',
               'attempts': attempts, 'max_attempts': MAX_ATTEMPTS,
@@ -175,7 +227,7 @@ def failure(manager, job, case, exc=None, *, block_reason=None):
         kept = [item for item in fresh.get('deferred_chat_ids') or [] if item != chat_id]
         fresh['deferred_chat_ids'] = kept + [chat_id]
         fresh.setdefault('deferred_chat_since', {}).setdefault(chat_id, now)
-        fresh['deferred_chat_check_at'] = now + jitter(900)
+        fresh.setdefault('deferred_chat_next_at', {}).setdefault(chat_id, now + jitter(900))  # 每条会话各自退避，不再整岗一起重查
         manager.cases.save(fresh)
         chat_attempts.pop(chat_id, None)
         failures = [item for item in failures if item != chat_id]

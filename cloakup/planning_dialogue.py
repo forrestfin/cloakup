@@ -2,8 +2,11 @@
 import asyncio,copy,time,uuid
 from .recruiting_ai import checked_brief
 from .faq import checked_faq
+from .pacing import jitter
 
 BLOCKING={'queued','running','failed'}
+# 11-28 第三批 F：模型调用失败的规划自动重试 2 次（约 10 分钟、30 分钟后），都失败才生成待办；只重跑规划，不发任何候选人消息。
+RETRY_STEPS=(600,1800)
 
 def reviewed_text(text):
     if not isinstance(text,str) or not 1<=len(text.strip())<=4000:raise ValueError('请填写1至4000字的脱敏规划内容')
@@ -16,7 +19,24 @@ class PlanningDialogue:
         for r in self.db.list('planning_request'):
             if r['status'] in ('queued','running'):
                 r.update(status='failed',error='服务重启中断了规划，请重试；不会自动发送候选人消息')
+                self._schedule_retry(r,r.pop('stage',None)=='model')
                 self.db.put('planning_request',r['id'],r)
+
+    def _schedule_retry(self,r,model_failed):
+        """模型调用失败且自动重试未用完时定下次重试时间（存在请求记录上，重启不丢）；否则清空，由待办交给管理员。"""
+        n=r.get('auto_retries',0)
+        r['retry_at']=time.time()+jitter(RETRY_STEPS[n]) if model_failed and n<len(RETRY_STEPS) else None
+        if r['retry_at']:
+            from .logbook import log
+            log('model',type='planning_retry_scheduled',task_id=r['task_id'],request_id=r['id'],attempt=n+1,retry_at=r['retry_at'],error=str(r.get('error') or '')[:200])
+
+    def resume_due(self,now=None):
+        """看护循环调用：到点的自动重试各自开一个规划任务（受规划自身 150 秒超时约束），不阻塞看护循环。"""
+        now=time.time() if now is None else now
+        for r in self.db.list('planning_request'):
+            if r['status']!='failed' or not r.get('retry_at') or r['retry_at']>now or r['id'] in self.workers:continue
+            r.update(status='queued',retry_at=None,auto_retries=r.get('auto_retries',0)+1);self.db.put('planning_request',r['id'],r)
+            self.workers[r['id']]=asyncio.create_task(self.run(r['id']))
 
     def definition(self,key):
         d=copy.deepcopy(self.m.definitions.get(key))
@@ -60,7 +80,7 @@ class PlanningDialogue:
     async def retry(self,ident):
         r=self.db.get('planning_request',ident)
         if r['status']!='failed':raise ValueError('仅失败的规划可以重试')
-        r.update(status='queued',error=None);self.db.put('planning_request',ident,r)
+        r.update(status='queued',error=None,retry_at=None);self.db.put('planning_request',ident,r)
         self.workers[ident]=asyncio.create_task(self.run(ident));return r
 
     async def run(self,ident):
@@ -89,7 +109,9 @@ class PlanningDialogue:
             if not any(m.get('request_id')==ident and m['role']=='user' for m in chat['messages']):
                 chat['messages'].append({'role':'user','content':r['content'],'request_id':ident,'at':time.time()});chat['revision']+=1
                 self.db.put('planning_dialogue',chat['id'],chat,history=True)
+            r['stage']='model';self.db.put('planning_request',ident,r)
             record=await self.m.generate_definition_plan(r['task_id'],conversation=True)
+            r.pop('stage',None)
             chat=self.db.get('planning_dialogue',r['task_id'])
             chat['messages'].append({'role':'assistant','content':record['reply'],'request_id':ident,'plan_id':record['id'],'at':time.time()})
             # Assistant response is already represented by the saved plan; keep
@@ -101,7 +123,8 @@ class PlanningDialogue:
                 self.m.cases.audit(case,'answer_plan_ready',candidate_id=person['id'],plan_id=record['id'],reply_id=r['reply_id'])
             r.update(status='succeeded',plan_id=record['id'],finished_at=time.time());self.db.put('planning_request',ident,r)
         except BaseException as exc:
-            r.update(status='failed',error='规划已中断，请重试' if isinstance(exc,asyncio.CancelledError) else str(exc)[:800])
+            r.update(status='failed',error='规划已中断，请重试' if isinstance(exc,asyncio.CancelledError) else str(exc)[:800] or type(exc).__name__)
+            self._schedule_retry(r,r.pop('stage',None)=='model')  # 停机中断在模型调用上也算偶发，重启后照样自动重试
             self.db.put('planning_request',ident,r)
             if isinstance(exc,asyncio.CancelledError):raise
         finally:self.workers.pop(ident,None)

@@ -212,7 +212,7 @@ async def test_remove_requires_no_open_conversations(setup):
 async def test_weights_and_limit_need_no_validation(setup):
     s=setup;await _add_b(s);s.busy['job']={'id':'run'};tests=len(s.m.db.list('agent_test'))
     for body,match in [({'action':'weights','weights':{s.b['id']:11}},'1至10'),({'action':'weights','weights':{'x'*32:2}},'不在任务'),
-                       ({'action':'limit','limit':21},'0至20'),({'action':'limit','limit':True},'0至20'),({'action':'shuffle'},'不支持')]:
+                       ({'action':'limit','limit':9},'0至8'),({'action':'limit','limit':True},'0至8'),({'action':'shuffle'},'不支持')]:
         with pytest.raises(ValueError,match=match):jc.request(s.m,s.task['id'],body)
     assert jc.request(s.m,s.task['id'],{'action':'weights','weights':{s.b['id']:4}})['status']=='pending'
     assert jc.request(s.m,s.task['id'],{'action':'limit','limit':6})['status']=='pending'
@@ -243,8 +243,10 @@ def test_executor_applies_job_changes_only_at_the_loop_safe_point():
     import inspect
     from cloakup import autopilot
     source=inspect.getsource(autopilot.run_account_executor)
-    safe=source.index('apply_faq_answers(manager)');change=source.index('apply_job_changes(manager')
-    assert safe<change<source.index('for member in manager.account_execution.members()')<source.index('with recovery_pass(')
+    # 11-29 猎聘第 2 批终审 Critical 1：安全点应用移到 apply_safe_point_changes（按本执行器平台过滤），位置不变。
+    helper=inspect.getsource(autopilot.apply_safe_point_changes)
+    assert helper.index('apply_faq_answers(manager,platform=platform)')<helper.index('apply_job_changes(manager,job')
+    assert source.index('apply_safe_point_changes(manager,job,P.platform)')<source.index('for member in manager.account_execution.members()')<source.index('with recovery_pass(')
 
 
 def test_post_commit_failure_keeps_change_applied(setup,monkeypatch):
@@ -275,7 +277,7 @@ async def test_overview_reports_rows_quota_validation_and_changes(setup):
     view=jc.overview(s.m.db,s.m.definitions.get(s.task['id']),s.m.cases.list())
     assert {kind:[(r['id'],s.m.db.revision(kind,r['id'])) for r in s.m.db.list(kind)] for kind in before}==before
     assert view['validation']=='passed' and view['shared'] is True
-    assert view['quota']['account_cap']==20 and view['quota']['used']==0 and 'shares' not in view['quota']
+    assert view['quota']['account_cap']==8 and view['quota']['used']==0 and 'shares' not in view['quota']
     assert view['jobs']==[{'case_id':s.a['id'],'label':'交付顾问','weight':1,'outreach':'active','share':view['quota']['target'],'used':0,'open_conversations':1,'validated':True}]
     assert [(c['id'],c['action'],c['case_id'],c['label'],c['status']) for c in view['changes']]==[(record['id'],'add',s.b['id'],'数据顾问','testing')]
     # 加入生效、撤下后：撤下的岗位份额为 0、仍计入已用；新岗位带着自己的权重和验收
@@ -347,7 +349,7 @@ def test_overview_reports_per_job_limits_for_legacy_task_without_execution(setup
     # 没有任务级执行设置的旧任务：执行器按各岗位自己的上限，视图不给任务总额、目标与份额
     s=setup;task=copy.deepcopy(s.m.definitions.get(s.task['id']));task['config'].pop('execution',None)
     view=jc.overview(s.m.db,task,s.m.cases.list())
-    assert view['quota']=={'per_job':True,'account_used':0,'account_cap':20} and view['jobs'][0]['share'] is None and view['jobs'][0]['used']==0
+    assert view['quota']=={'per_job':True,'account_used':0,'account_cap':8} and view['jobs'][0]['share'] is None and view['jobs'][0]['used']==0
 
 
 def test_overview_context_is_shared_across_tasks(setup,monkeypatch):
@@ -452,3 +454,47 @@ async def test_must_haves_change_rejects_bad_input(setup):
     assert not s.m.db.list(jc.KIND)
     jc.request(s.m,s.task['id'],{'action':'must_haves','case_id':s.a['id'],'must_haves':MH})
     with pytest.raises(ValueError,match='等待生效'):jc.request(s.m,s.task['id'],{'action':'must_haves','case_id':s.a['id'],'must_haves':[]})
+
+
+async def test_liepin_run_does_not_hold_back_boss_change(setup):
+    # 11-29 猎聘第 2 批终审 Critical 1：只有猎聘执行器在跑时，BOSS 任务的撤下照常立即生效。
+    s=setup;s.m.busy=lambda platform=None:{'id':'lp-run'} if platform in (None,'liepin') else None
+    record=jc.request(s.m,s.task['id'],{'action':'withdraw','case_id':s.a['id']})
+    assert s.m.db.get(jc.KIND,record['id'])['status']=='applied'
+
+
+async def test_other_platform_safe_point_leaves_boss_change_pending(setup):
+    # 终审 Critical 1：猎聘执行器的安全点不应用 BOSS 任务的岗位变更，也不改写 BOSS 的生效版本。
+    s=setup;s.busy['job']={'id':'run'}
+    record=jc.request(s.m,s.task['id'],{'action':'withdraw','case_id':s.a['id']});before=s.m.db.get('agent_release',s.task['id'])
+    assert jc.apply_pending(s.m,platform='liepin')==[]
+    assert s.m.db.get(jc.KIND,record['id'])['status']=='pending' and s.m.db.get('agent_release',s.task['id'])==before
+    assert len(jc.apply_pending(s.m,platform='boss'))==1
+
+
+def _liepin_released(s):
+    """已发布的猎聘任务（一个猎聘岗位），执行器没在跑。"""
+    cases=s.m.cases;case=cases.create('https://h.liepin.com/job/showlistpage');cases.bind_job(case,{'title':'寻访顾问','requirements':'支持远程协作。'})
+    case['anonymous_job']={'role':'寻访顾问','requirements':['支持远程协作。']};cases.set_autonomy(case,True,source='test')
+    case.update(job_sourcing={'greeting':'您好，方便聊聊吗？','outreach_terms':[],'recommend_filters':[]},config_revision=1);cases.save(case)
+    task=s.m.definitions.save({'config':{'name':'猎聘寻访','website':'https://h.liepin.com/','scenario':'寻访','goal':'持续取得简历','engine':'liepin_sourcing','case_ids':[case['id']]}})
+    s.m.account_execution.set_task(task['id'],[case['id']],'paused',env='liepin:default')
+    draft=s.lab.draft(task['id'],{});test=passing_test(s.lab,draft);s.lab.publish(task['id'],{'draft_id':draft['id'],'expected_revision':1,'test_id':test['id']})
+    return task,cases.load(case['id'])
+
+
+def test_liepin_task_limit_goes_up_to_the_top_level_and_boss_stays_at_8(setup):
+    # 12-02 猎聘第 3b 批 Task 8（管理员 12-02 决定：猎聘每天最多 50，是平台额度）：猎聘任务的每日首聊总额可设到级别表最高一级（50），
+    # 51 拒绝并写明最大值；实际上限仍是 min(当前级别, 任务配置, 平台剩余)，第 1 级时配 50 也只按 5 算。BOSS 任务 9 照旧拒绝、文字不变。
+    from cloakup import job_quota as jq,outreach_level
+    from cloakup.autonomy import day_key
+    s=setup;task,case=_liepin_released(s);top=outreach_level.LEVELS['liepin'][-1].daily
+    assert top==50 and jq.limit_ceiling('liepin',8)==top and jq.limit_ceiling('boss',8)==8 and jq.limit_ceiling('boss',20)==20
+    for bad in (top+1,-1,True,'50'):
+        with pytest.raises(ValueError,match='每日首聊总额须为0至50的整数'):jc.request(s.m,task['id'],{'action':'limit','limit':bad})
+    assert jc.request(s.m,task['id'],{'action':'limit','limit':top})['status']=='applied'
+    cfg=s.m.definitions.get(task['id'])['config']
+    assert cfg['execution']['daily_new_limit']==50 and s.m.cases.load(case['id'])['autonomy']['daily_new_limit']==50
+    assert jq.task_target(task['id'],50,day_key(),**jq.cap_kw(s.m.db,'liepin'))==outreach_level.LEVELS['liepin'][0].daily==5
+    with pytest.raises(ValueError,match='每日首聊总额须为0至8的整数'):jc.request(s.m,s.task['id'],{'action':'limit','limit':9})
+    assert jc.request(s.m,s.task['id'],{'action':'limit','limit':8})['status'] in ('applied','pending')

@@ -1,10 +1,12 @@
 """Accept candidate-initiated phone/WeChat permission, independently of outreach."""
 import asyncio,time,uuid,re
 from . import boss_chat
+from .boss_selectors import inject
 from .sourcing import SourcingError,TERMINAL
+from .account_execution import case_env_kw
 from .action_gateway import ActionLedger,ActionBlocked,digest
 
-INSPECT_JS=r'''(()=>{
+INSPECT_JS=inject(r'''(()=>{
  const visible=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};
  const path=e=>{const a=[];for(;e&&e.nodeType===1;e=e.parentElement){if(e.id){a.unshift('#'+CSS.escape(e.id));break;}const s=e.parentElement?Array.from(e.parentElement.children).filter(n=>n.tagName===e.tagName):[];a.unshift(e.tagName.toLowerCase()+(s.length>1?':nth-of-type('+(s.indexOf(e)+1)+')':''));}return a.join(' > ')};
  const found=[];
@@ -13,16 +15,16 @@ INSPECT_JS=r'''(()=>{
   for(let i=0;e&&i<6;i++,e=e.parentElement){
    const text=(e.innerText||'').trim();if(text.length>260)break;
    const enabled=b=>visible(b)&&!b.disabled&&b.getAttribute('aria-disabled')!=='true'&&!/(^|[\s-])disabled([\s-]|$)/.test(b.className||'');
-   const buttons=Array.from(e.querySelectorAll('button,a,[role="button"],[class*="btn"]')).filter(enabled);
+   const buttons=Array.from(e.querySelectorAll('@@consent.button@@')).filter(enabled);
    const agree=buttons.filter(b=>(b.innerText||'').trim()==='同意'),refuse=buttons.filter(b=>(b.innerText||'').trim()==='拒绝');
-   if(agree.length===1&&refuse.length===1){found.push({kind:/交换微信/.test(text)?'accept_wechat':'accept_phone',text,selector:path(agree[0]),request_id:e.getAttribute('data-mid')||e.getAttribute('data-msgid')||e.id||'',history:!!e.closest('.message-item,.item-message')});break;}
+   if(agree.length===1&&refuse.length===1){found.push({kind:/交换微信/.test(text)?'accept_wechat':'accept_phone',text,selector:path(agree[0]),request_id:e.getAttribute('data-mid')||e.getAttribute('data-msgid')||e.id||'',history:!!e.closest('@@chat.message@@')});break;}
   }
  }
  const requests=[];
  for(const kind of ['accept_wechat','accept_phone']){const matches=Array.from(new Map(found.filter(r=>r.kind===kind).map(r=>[r.selector,r])).values()),footer=matches.filter(r=>!r.history);const chosen=footer.length?footer:matches;if(chosen.length===1)requests.push(chosen[0]);}
- const accepted=Array.from(document.querySelectorAll('.message-item,.item-message')).filter(e=>/已同意|已交换/.test(e.innerText||'')&&/微信|电话/.test(e.innerText||'')).map(e=>({text:(e.innerText||'').trim().slice(0,500),id:e.getAttribute('data-mid')||e.getAttribute('data-msgid')||e.id||''}));
+ const accepted=Array.from(document.querySelectorAll('@@chat.message@@')).filter(e=>/已同意|已交换/.test(e.innerText||'')&&/微信|电话/.test(e.innerText||'')).map(e=>({text:(e.innerText||'').trim().slice(0,500),id:e.getAttribute('data-mid')||e.getAttribute('data-msgid')||e.id||''}));
  return {contact_requests:requests,contact_accepted:accepted};
-})()'''
+})()''')
 
 
 def needs_sync(case,person,now=None):
@@ -74,7 +76,7 @@ async def execute(manager,job,session,case,person,kind):
  latest=manager.cases.load(case['id']);person=manager.cases.candidate(latest,person['id'])
  reconcile_contacts(manager.cases,latest,person,controls);reconcile(manager.cases,latest,person,controls)
  if not latest.get('autonomy',{}).get('enabled') or latest['autonomy']['revision']!=case['autonomy']['revision']:return 'blocked'
- if job.get('account_runner') and not manager.account_execution.can_send(case['id']):return 'blocked'
+ if job.get('account_runner') and not manager.account_execution.can_send(case['id'],**case_env_kw(case)):return 'blocked'
  if kind not in available(latest,person,controls):return 'not_available'
  request=next(r for r in controls['contact_requests'] if r['kind']==kind)
  fingerprint=digest([person['conversation']['chat_id'],kind,request['request_id'],request['text']])
@@ -89,7 +91,7 @@ async def execute(manager,job,session,case,person,kind):
   await boss_chat.read_conversation(session,**person['conversation'])
   check=manager.cases.load(case['id']);p=manager.cases.candidate(check,person['id'])
   if not check.get('autonomy',{}).get('enabled') or check['autonomy']['revision']!=case['autonomy']['revision'] or p['status'] in TERMINAL:raise SourcingError('同意前授权或候选人状态已变化')
-  if job.get('account_runner') and not manager.account_execution.can_send(case['id']):raise SourcingError('岗位已暂停，未同意交换')
+  if job.get('account_runner') and not manager.account_execution.can_send(case['id'],**case_env_kw(case)):raise SourcingError('岗位已暂停，未同意交换')
   current=await inspect_permissions(session)
   matches=[r for r in current.get('contact_requests',[]) if r==request]
   if len(matches)!=1:raise SourcingError('主动交换申请已变化，未同意')

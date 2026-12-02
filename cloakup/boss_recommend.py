@@ -9,7 +9,8 @@ import time
 from urllib.parse import parse_qs, urlparse
 
 from .boss import validate_job_url
-from .boss_contact import BossFirstContact, GREETING_URL, GREETING_FRAME, _click, _main_button, _frame_value, _observation, valid_message
+from .boss_contact import BossFirstContact, GREETING_URL, GREETING_FRAME, GREETING_ENABLED_JS, _click, _main_button, _frame_value, _observation, valid_message
+from .boss_selectors import inject, selector, job_option_for, observe as observe_locators, mark_healthy
 from .logbook import log
 from .pacing import jitter, lognormal
 from .sourcing import SourcingError
@@ -19,9 +20,42 @@ RECOMMEND_FRAME = '/web/frame/recommend/'
 ALLOWED_FILTERS = {'本科', '硕士', '博士', '5-10年', '10年以上'}
 GREETING_TTL = 300
 # 11-25 只读诊断：岗位下拉在推荐页 frame 的 .job-selecter-wrap，选项 li.job-item 的 value 即 encryptJobId（docs/design/boss-job-pages.md）
-SWITCH_LABEL = '.job-selecter-wrap .ui-dropmenu-label'
+SWITCH_LABEL = inject('@@recommend.job_switch@@')  # 经 inject 生成：第四批 Task 3 换用替换写法时随之重新生成
 JOB_ID = re.compile(r'[A-Za-z0-9_~-]{6,80}')
-CARD_IDS = "Array.from(document.querySelectorAll('.candidate-card-wrap .card-inner[data-geekid]')).map(e=>e.getAttribute('data-geekid'))"
+CARD_IDS = inject("Array.from(document.querySelectorAll('@@recommend.card@@')).map(e=>e.getAttribute('data-geekid'))")
+
+# 推荐卡片（只读本机）：称呼、经验、学历、在职状态、优势、期望、经历、卡片按钮文字。
+CARDS_JS = inject(r'''Array.from(document.querySelectorAll('@@recommend.card@@')).map(e=>{
+      const card=e.closest('@@recommend.card_wrap@@');
+      const base=Array.from(e.querySelectorAll('@@recommend.card_base@@')).map(x=>x.innerText.trim());
+      return {geek_id:e.getAttribute('data-geekid'), platform_label:e.querySelector('@@recommend.card_name@@')?.innerText.trim(),
+        experience:base.find(x=>/年/.test(x)&&!/岁|毕业|应届/.test(x))||'',
+        education:base.find(x=>/^(本科|硕士|博士|大专|高中|中专.*|初中.*)$/.test(x))||'',
+        availability:base.find(x=>/^(在职|离职)/.test(x))||'当前未展示',
+        summary:e.querySelector('@@recommend.card_desc@@')?.innerText.trim()||'',
+        expectation:e.querySelector('@@recommend.card_expect@@')?.innerText.trim()||'',
+        work_history:e.querySelector('@@recommend.card_work@@')?.innerText.trim()||'',
+        contact_label:card.querySelector('@@recommend.card_button@@')?.innerText.trim()||''};
+    })''')
+# 11-28 第四批 B：卡片读不出来时检查的登记项；岗位下拉一个选项都没有时检查的登记项。
+CARDS_CHECK = ('recommend.card', 'recommend.card_name', 'recommend.card_button')
+OPTIONS_CHECK = ('recommend.job_option',)
+FILTER_ACTIVE_JS = 'Array.from(document.querySelectorAll('+json.dumps(selector('recommend.filter_option_active'))+')).map(e=>e.innerText.trim())'
+GREETING_ROWS_JS = inject("Array.from(document.querySelectorAll('@@greeting.job_row@@')).map(e=>({title:e.querySelector('@@greeting.job_name@@')?.innerText.trim(),text:e.querySelector('@@greeting.job_text@@')?.innerText.trim()}))")
+
+
+def filter_option_js(label):
+    return 'Array.from(document.querySelectorAll('+json.dumps(selector('recommend.filter_option'))+')).filter(e=>e.innerText.trim()===' + json.dumps(label) + ').map(e=>e.classList.contains("active"))'
+
+
+def geek_owner_js(css):
+    return 'document.querySelector('+json.dumps(css)+')?.closest('+json.dumps(selector('recommend.geek_owner'))+')?.getAttribute("data-geekid")'
+
+
+async def check_recommend(session, names):
+    """推荐页内嵌页上一次只读检查这些登记项（读取类，只记录、不暂停）。"""
+    return await observe_locators(session, 'recommend', names, lambda expr: _frame_value(session, RECOMMEND_FRAME, expr))
+
 
 class GreetingVerificationError(SourcingError):pass
 
@@ -78,19 +112,21 @@ async def switch_job(session, job_id, title):
         return SourcingError('推荐页面未能切换到当前岗位（' + reason + '），已暂缓该岗位开聊')
     if frame is None:raise failed('推荐页面尚未加载')
     if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):raise failed('岗位标识格式不符')
-    option = '.job-selecter-wrap li.job-item[value="' + job_id + '"]'
+    option = job_option_for(job_id)
     try:
         # 切换前记下当前卡片：frame URL 可能先变、列表后刷新，不能拿旧岗位的推荐去联系
         before = await _frame_value(session, RECOMMEND_FRAME, CARD_IDS)
         await _frame_click(session, frame, SWITCH_LABEL)
         await asyncio.sleep(jitter(1.0, .2))
         count = await _frame_value(session, RECOMMEND_FRAME, 'document.querySelectorAll(' + json.dumps(option) + ').length')
+        if count == 0:await check_recommend(session, OPTIONS_CHECK)  # 11-28 第四批 B：下拉里一个都对不上时看下拉选项的定位是否失效
         if count != 1:raise failed('岗位下拉里没有该岗位' if not count else '岗位下拉选项不唯一')
         frame, _ = _recommend_job(session)
         if frame is None:raise failed('推荐页面在展开岗位下拉后消失')
         await _frame_click(session, frame, option)
     except SourcingError as exc:
-        if str(exc).startswith('推荐页面未能切换到当前岗位'):raise
+        # 11-29 Fix round 2：页面预算拒绝不是开聊入口坏了：原样抛出，上层按有类型的等待处理，不计入口失败。
+        if getattr(exc,'error_code',None)=='action_budget' or str(exc).startswith('推荐页面未能切换到当前岗位'):raise
         raise failed(str(exc)[:60]) from exc
     except (RuntimeError, TimeoutError) as exc:
         # frame 重载中读取或点击（frame_changed 等）也只算这个岗位的开聊入口问题
@@ -128,9 +164,9 @@ async def open_list(session, case):
     from . import page_health
     state = await page_health.heal(session, 'recommend')
     if state.get('reason') == 'login_required':
-        raise SourcingError('BOSS 已显示登录表单，请在专用窗口重新登录后继续；未执行联系')
+        raise SourcingError('BOSS 已显示登录表单，请在专用窗口重新登录后继续；未执行联系',error_level='page',error_code='login_required')
     if state.get('reason') == 'verification_required':
-        raise SourcingError('平台出现校验，自动沟通已停止')
+        raise SourcingError('平台出现校验，自动沟通已停止',error_level='page',error_code='verification_required')
     if not state.get('healthy'):
         raise SourcingError('推荐牛人页多次刷新和重置后仍未正常加载（' + str(state.get('cause') or state.get('reason')) + '）')
     await _click(session, '推荐', tag='li', frame=RECOMMEND_FRAME)
@@ -142,14 +178,12 @@ async def open_list(session, case):
         await _click(session, '筛选', tag='div', frame=RECOMMEND_FRAME)
         # Only toggle an option when its actual DOM state is not selected.
         for label in filters:
-            options = await _frame_value(session, RECOMMEND_FRAME,
-                'Array.from(document.querySelectorAll(".option")).filter(e=>e.innerText.trim()===' + json.dumps(label) + ').map(e=>e.classList.contains("active"))')
+            options = await _frame_value(session, RECOMMEND_FRAME, filter_option_js(label))
             if len(options) != 1:
                 raise SourcingError('岗位筛选项不唯一：' + label)
             if not options[0]:
                 await _click(session, label, tag='div', frame=RECOMMEND_FRAME)
-        selected = await _frame_value(session, RECOMMEND_FRAME,
-            'Array.from(document.querySelectorAll(".option.active")).map(e=>e.innerText.trim())')
+        selected = await _frame_value(session, RECOMMEND_FRAME, FILTER_ACTIVE_JS)
         # Availability/pay groups also use .option and default to "不限".
         # They must remain unlimited; compare the professional options alone.
         professional = [v for v in selected if v in ALLOWED_FILTERS]
@@ -165,26 +199,17 @@ async def open_list(session, case):
 
 
 async def read_cards(session):
-    expr = r'''Array.from(document.querySelectorAll('.candidate-card-wrap .card-inner[data-geekid]')).map(e=>{
-      const card=e.closest('.candidate-card-wrap');
-      const base=Array.from(e.querySelectorAll('.base-info > span')).map(x=>x.innerText.trim());
-      return {geek_id:e.getAttribute('data-geekid'), platform_label:e.querySelector('.name')?.innerText.trim(),
-        experience:base.find(x=>/年/.test(x)&&!/岁|毕业|应届/.test(x))||'',
-        education:base.find(x=>/^(本科|硕士|博士|大专|高中|中专.*|初中.*)$/.test(x))||'',
-        availability:base.find(x=>/^(在职|离职)/.test(x))||'当前未展示',
-        summary:e.querySelector('.geek-desc .content')?.innerText.trim()||'',
-        expectation:e.querySelector('.expect-wrap .content')?.innerText.trim()||'',
-        work_history:e.querySelector('.work-exps')?.innerText.trim()||'',
-        contact_label:card.querySelector('.button-list button')?.innerText.trim()||''};
-    })'''
+    expr = CARDS_JS
     for _ in range(6):
         cards = await _frame_value(session, RECOMMEND_FRAME, expr)
         if cards:
             ids = [c['geek_id'] for c in cards]
             if any(not v for v in ids) or len(set(ids)) != len(ids):
                 raise SourcingError('推荐卡片标识缺失或重复，不能用于联系')
+            mark_healthy(session, ('recommend.card',), keys={'recommend.card': ids})  # 修正轮 1：顺带记下标识样本，替换写法校验时比对
             return cards
         await asyncio.sleep(.6)
+    await check_recommend(session, CARDS_CHECK)  # 11-28 第四批 B：读不出卡片时看是不是卡片定位失效（读取类：只记录、连续 3 次出待办）
     raise SourcingError('当前普通推荐未展示候选资料，请检查平台页面')
 
 
@@ -221,7 +246,7 @@ async def open_profile(session, geek_id, job_id, title, *, reload_case=None):
             continue
         owner=session._observed_frames.get(el.raw.get('frame_key'))
         if owner is None: continue
-        expr='document.querySelector('+json.dumps(el.css)+')?.closest("[data-geekid]")?.getAttribute("data-geekid")'
+        expr=geek_owner_js(el.css)
         actual=await session.page._stealth_world._human.worlds.evaluate(owner._impl_obj,expr)
         if actual==geek_id: matches.append(el)
     if len(matches)!=1:
@@ -296,6 +321,21 @@ def current_greeting(session,title,text,job_id):
     return None
 
 
+def greeting_reusable(manager,job,session,case):
+    """11-28 第三批 D：首聊前能否复用招呼语凭证、不再打开设置页。凭证在 GREETING_TTL 内、岗位和话术没变、本任务上次核对已成功
+    （不是写入失败、不是保存结果待核实）才返回凭证；否则返回 None，照旧重读。"""
+    from .greeting_policy import key,render,stamp
+    try:text=render(case.get('desired_greeting',''),case)
+    except ValueError:return None
+    if not text:return None
+    task_id=case.get('task_policy',{}).get('task_id') or job.get('task_id') or 'legacy'
+    try:state=manager.db.get('greeting_readiness',key(task_id,case['id']))
+    except FileNotFoundError:return None
+    if (state.get('status')!='verified' or state.get('save_uncertain') or state.get('expected_hash')!=stamp(text)
+        or state.get('task_revision')!=case.get('task_policy',{}).get('revision',0) or state.get('job_id')!=job_identity(case)):return None
+    return current_greeting(session,case['job']['label'],text,job_identity(case))
+
+
 async def existing_greeting(session,title,text):
     valid_message(text)
     # This platform can keep login in the original tab while a new tab is
@@ -308,10 +348,8 @@ async def existing_greeting(session,title,text):
         await _click(session,'按职位设置招呼语',frame=GREETING_FRAME)
         for attempt in range(6):
             try:
-                enabled=await _frame_value(session,GREETING_FRAME,
-                    "!!document.querySelector('.greeting-header .ui-switch.ui-switch-checked')")
-                rows=await _frame_value(session,GREETING_FRAME,
-                    "Array.from(document.querySelectorAll('.job-content')).map(e=>({title:e.querySelector('.job-name span')?.innerText.trim(),text:e.querySelector('.job-greeting')?.innerText.trim()}))")
+                enabled=await _frame_value(session,GREETING_FRAME,GREETING_ENABLED_JS)
+                rows=await _frame_value(session,GREETING_FRAME,GREETING_ROWS_JS)
             except SourcingError:
                 if attempt==5:raise
                 await _observation(session);await asyncio.sleep(.5);continue

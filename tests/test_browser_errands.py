@@ -114,6 +114,40 @@ async def test_safe_point_skips_during_manual_takeover_or_a_held_browser_lock(en
         assert await be.at_safe_point(env.m,executor(),Session())==[]
 
 
+async def test_errands_wait_while_the_page_budget_is_used_up(env,monkeypatch):
+    # 11-28 第二批 D：管理员登记的浏览器代办也计入账号页面操作预算；预算用完时代办保持排队，不做一半、不记失败。
+    used={'exhausted':'hour','next_at':9e9,'hour_used':150,'day_used':150,'hour_limit':150,'day_limit':1500}
+    monkeypatch.setattr(env.m.account_execution,'action_budget',lambda now=None:used)
+    env.state['busy']=executor()
+    record=await be.request_refresh(env.m)
+    assert await be.at_safe_point(env.m,env.state['busy'],Session())==[]
+    assert env.db.get(be.KIND,record['id'])['status']=='pending'
+    env.state['busy']=None
+    result=await be.run_direct(env.m,{'id':'d'*32},Session())
+    assert result['status']=='succeeded' and '页面操作已达上限' in result['summary'] and result['errand_ids']==[]
+    assert env.db.get(be.KIND,record['id'])['status']=='pending'
+
+
+async def test_errands_wait_for_page_budget_headroom_and_a_budget_refusal_puts_the_errand_back(env,monkeypatch):
+    # 11-28 二批终审：代办要连着做完（读岗位列表、打开岗位、读 JD）。本小时或今天剩下的页面操作不到 ACTION_HEADROOM 次就不开始；
+    # 做到一半被预算拦下时放回排队（pending），不记失败、不生成失败待办。
+    from cloakup.account_execution import ACTION_HEADROOM,ActionBudgetExhausted
+    used={'exhausted':None,'next_at':None,'hour_used':150-ACTION_HEADROOM+1,'day_used':200,'hour_limit':150,'day_limit':1500}
+    monkeypatch.setattr(env.m.account_execution,'action_budget',lambda now=None:used)
+    env.state['busy']=executor()
+    record=await be.request_refresh(env.m)
+    assert await be.at_safe_point(env.m,env.state['busy'],Session())==[]
+    assert env.db.get(be.KIND,record['id'])['status']=='pending'
+    env.state['busy']=None
+    result=await be.run_direct(env.m,{'id':'d'*32},Session())
+    assert result['status']=='succeeded' and result['errand_ids']==[] and str(ACTION_HEADROOM) in result['summary']
+    used['hour_used']=0
+    env.state['read_error']=ActionBudgetExhausted('hour',9e9)
+    env.state['busy']=executor()
+    assert await be.at_safe_point(env.m,env.state['busy'],Session())==[]
+    assert env.db.get(be.KIND,record['id'])['status']=='pending' and not any('浏览器代办未完成' in e for e in env.state['events'])
+
+
 async def test_bind_accepts_only_recommendable_unbound_ids_from_the_latest_read(env):
     with pytest.raises(ValueError,match='刷新'):await be.request_bind(env.m,{'encrypt_ids':[ID_A]})
     await _read(env)
@@ -379,3 +413,643 @@ async def test_stuck_todo_waits_quietly_outside_the_window(env):
     for t in (env.task,env.task2):
         current=env.db.get('task',t['id']);env.db.put('task',t['id'],{**current,'config':{**current['config'],'schedule':CLOSED}})
     assert not [t for t in AttentionStore(env.db).reconcile([],env.m.cases.list()) if t['kind']=='browser_errand_stuck']
+
+
+def test_errands_wait_during_the_hard_risk_cooldown():
+    # 11-28 警告后降强度：硬风控冷静期内账号不做任何自动操作，浏览器代办同样不做（保持排队）。
+    import time
+    from types import SimpleNamespace as NS
+    members=[{'id':'t','status':'paused','platform_risk':{'text':'外挂','at':time.time(),'level':'hard'}}]
+    db=NS(list=lambda kind:members,get=lambda kind,key:{'config':{'schedule':{'enabled':False}}})
+    assert not be.window_open_db(db)
+    members[0]['platform_risk']['at']=time.time()-5*86400
+    assert be.window_open_db(db)
+
+
+def test_errand_summary_names_navigations_when_that_is_the_shortfall():
+    # 11-28 警告后降强度 Fix round 1：代办因整页跳转子预算不够而排队时，说明写的是“页面操作已达上限或剩下不到 10 次”，对不上。
+    from types import SimpleNamespace as NS
+    account=NS(navigation_room=lambda need:False,budget_shortfall=lambda need:None)
+    assert be.budget_exhausted(NS(account_execution=account))=='navigate'
+    import inspect
+    assert '整页跳转' in inspect.getsource(be.run_direct)
+
+
+# ---- 11-29 猎聘第 2 批 Task 8：代办按平台执行。记录上的 platform 默认 boss（旧记录不迁移）；执行器只做自己平台的代办，只读平台只做读取、绑定职位。 ----
+LP_A='12345678';LP_B='87654321'
+
+
+class LiepinSession:
+    platform='liepin'
+    def __init__(self):self.navigations=[];self.page=NS(url='https://h.liepin.com/im/showmsgnewpage',frames=[])
+    async def navigate(self,url):self.navigations.append(url);self.page.url=url
+
+
+@pytest.fixture
+def liepin(env,liepin_adapter,monkeypatch):
+    """猎聘替身：职位列表读两个职位，离开沟通页前的检查默认放行；记下读取次数。"""
+    import dataclasses
+    from cloakup import sourcing_platform as sp
+    calls={'reads':0,'blocker':None}
+    async def read_published(session):
+        calls['reads']+=1
+        return {'jobs':[{'encrypt_id':LP_A,'title':'测试职位A','city':'示例城市甲','detail':'示例城市甲','status':'正在发布','status_text':'正在发布','recommendable':True,'option_text':None},
+                        {'encrypt_id':LP_B,'title':'测试职位B','city':'','detail':None,'status':'正在发布','status_text':'正在发布','recommendable':True,'option_text':None}],
+                'read_at':time.time(),'truncated':False,'option_count':2,'row_count':2,'total_rows':2}
+    async def chat_blocker(session):return calls['blocker']
+    # 11-30 Task 3：职位详情（JD）读取替身；detail 可换成异常或别的快照。
+    calls.update(details=[],detail={'title':'测试职位A','company':'示例企业甲','location':'示例城市甲','requirements':'工作年限：5-10年\n岗位职责：负责示例业务'})
+    async def read_job_detail(session,encrypt_id):
+        calls['details'].append(encrypt_id)
+        if isinstance(calls['detail'],Exception):raise calls['detail']
+        return dict(calls['detail'])
+    from cloakup import liepin_jobs
+    jobs=NS(read_published=read_published,chat_blocker=chat_blocker,read_job_detail=read_job_detail,CHAT_URL=liepin_jobs.CHAT_URL,JOB_ID=liepin_jobs.JOB_ID)
+    monkeypatch.setitem(sp._ADAPTERS,'liepin',dataclasses.replace(liepin_adapter,jobs=jobs))
+    case=env.m.cases.create('https://h.liepin.com/job/showlistpage','猎聘岗位');case['platform']='liepin';env.m.cases.save(case)
+    # 终审 Important 3 起代办时段按平台看：猎聘执行器在跑意味着有一个运行中的猎聘任务（时段不限，与 BOSS 任务一样）。
+    lp_task={'id':'3'*32,'config':{'name':'猎聘任务','engine':'liepin_sourcing','case_ids':[case['id']],'schedule':{'enabled':False}}};env.db.put('task',lp_task['id'],lp_task)
+    env.m.account_execution.set_task(lp_task['id'],[case['id']],'running',env='liepin:default')
+    # 12-01 3a 终审 C1：可写猎聘的在跑成员没绑定发布版本按 release_changed 不放行；这里代表已发布的猎聘任务（发布门槛另有用例）。
+    member=env.db.get('account_task',lp_task['id']);env.db.put('account_task',lp_task['id'],{**member,'release_id':'w'*32})
+    return NS(calls=calls,case=case)
+
+
+def _record(env,kind='job_list',**fields):
+    record={'id':__import__('uuid').uuid4().hex,'kind':kind,'status':'pending','at':time.time(),'actor':'admin',**fields}
+    env.db.put(be.KIND,record['id'],record);return record
+
+
+async def test_boss_runner_skips_liepin_errand(env,liepin):
+    lp=_record(env,platform='liepin');old=_record(env)  # 旧记录没有 platform：按 BOSS
+    done=await be.at_safe_point(env.m,executor(),Session())
+    assert [r['id'] for r in done]==[old['id']] and liepin.calls['reads']==0
+    assert env.db.get(be.KIND,lp['id'])['status']=='pending'
+    assert await be.at_safe_point(env.m,executor(),Session())==[]  # BOSS 执行器再来也不碰猎聘代办
+
+
+async def test_liepin_runner_skips_boss_errand(env,liepin):
+    boss=_record(env);lp=_record(env,platform='liepin')
+    session=LiepinSession()
+    done=await be.read_errands_at_safe_point(env.m,executor(),session)
+    assert [r['id'] for r in done]==[lp['id']] and done[0]['status']=='done' and liepin.calls['reads']==1
+    assert env.db.get(be.KIND,boss['id'])['status']=='pending'
+    assert be.latest(env.db,'liepin')['jobs'][0]['encrypt_id']==LP_A
+    assert be.latest(env.db) is None  # BOSS 的岗位列表没被猎聘读取覆盖
+    assert session.navigations==[]  # 读取本身由 liepin_jobs.read_published 回沟通页（替身未跳转），代办不另外跳转
+    assert await be.read_errands_at_safe_point(env.m,executor(),session)==[]
+
+
+async def test_readonly_platform_runs_only_read_errands(env,liepin):
+    other=_record(env,kind='job_greeting',platform='liepin')  # 将来的写入类代办：只读平台不做
+    lp=_record(env,platform='liepin')
+    done=await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    assert [r['id'] for r in done]==[lp['id']]
+    assert env.db.get(be.KIND,other['id'])['status']=='pending'
+    assert be.READ_KINDS=={'job_list','job_bind','jd_read'}
+
+
+async def test_liepin_refresh_and_bind_queue_for_the_liepin_executor(env,liepin):
+    # 猎聘执行器在跑：登记后由它在安全点处理，不另起运行（11-29 Task 9b R3 起，没有猎聘执行器时才直接起 liepin_errand）。
+    env.state['busy']=executor()
+    record=await be.request_refresh(env.m,{'platform':'liepin'})
+    assert record['platform']=='liepin' and record['status']=='pending' and env.state['created']==[]
+    await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    with pytest.raises(ValueError,match='岗位'):await be.request_bind(env.m,{'platform':'liepin','encrypt_ids':[LP_A]})  # 猎聘绑定要指明工作台岗位
+    with pytest.raises(ValueError,match='格式'):await be.request_bind(env.m,{'platform':'liepin','case_id':liepin.case['id'],'encrypt_ids':['abc']})
+    with pytest.raises(ValueError,match='一个'):await be.request_bind(env.m,{'platform':'liepin','case_id':liepin.case['id'],'encrypt_ids':[LP_A,LP_B]})
+    with pytest.raises(ValueError,match='另一个'):await be.request_bind(env.m,{'platform':'liepin','case_id':env.bound['id'],'encrypt_ids':[LP_A]})  # BOSS 岗位不能绑猎聘职位
+    with pytest.raises(ValueError,match='平台'):await be.request_bind(env.m,{'platform':'zhaopin','case_id':liepin.case['id'],'encrypt_ids':[LP_A]})
+    [bind]=await be.request_bind(env.m,{'platform':'liepin','case_id':liepin.case['id'],'encrypt_ids':[LP_A]})
+    assert bind['platform']=='liepin' and bind['case_id']==liepin.case['id'] and bind['status']=='pending' and env.state['created']==[]
+    view=be.view(env.m,platform='liepin')
+    assert [j['binding'] for j in view['jobs']]==[True,False] and view['pending'][0]['id']==bind['id']
+    done=await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    assert [r['status'] for r in done]==['done']
+    case=env.m.cases.load(liepin.case['id'])
+    assert {k:case['platform_job'][k] for k in ('platform','encrypt_id','title','city')}=={'platform':'liepin','encrypt_id':LP_A,'title':'测试职位A','city':'示例城市甲'}
+    view=be.view(env.m,platform='liepin')
+    assert view['jobs'][0]['bound_case_id']==liepin.case['id'] and not view['jobs'][0]['bindable'] and view['jobs'][1]['bindable']
+    with pytest.raises(ValueError,match='已绑定'):await be.request_bind(env.m,{'platform':'liepin','case_id':liepin.case['id'],'encrypt_ids':[LP_B]})
+    assert be.view(env.m)['jobs']==[]  # BOSS 视图不显示猎聘职位
+
+
+async def test_liepin_bind_fails_only_that_errand_when_the_job_is_gone(env,liepin):
+    _record(env,platform='liepin');await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    record=_record(env,kind='job_bind',platform='liepin',case_id=liepin.case['id'],encrypt_id='99999999',title='已下线职位')
+    [done]=await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    assert done['id']==record['id'] and done['status']=='failed' and '正在发布' in done['error']
+    assert 'platform_job' not in env.m.cases.load(liepin.case['id'])
+
+
+async def test_liepin_draft_blocks_leaving_the_chat_page(env,liepin):
+    liepin.calls['blocker']='draft'
+    record=_record(env,platform='liepin')
+    [done]=await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    assert done['id']==record['id'] and done['status']=='failed' and liepin.calls['reads']==0
+
+
+async def test_liepin_bind_refuses_cases_without_a_liepin_mark(env,liepin):
+    # 复审 Important #1：没有记 platform 的岗位一律按 BOSS（裁定 5），不能绑猎聘职位——地址不是 BOSS 岗位也一样；只接受 platform=='liepin' 的岗位。
+    _record(env,platform='liepin');await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    plain=env.m.cases.create('https://h.liepin.com/job/showlistpage','未标平台的岗位')
+    plain.pop('platform');env.m.cases.save(plain)  # 旧记录：没有 platform，地址也不是 BOSS 岗位
+    with pytest.raises(ValueError,match='另一个'):await be.request_bind(env.m,{'platform':'liepin','case_id':plain['id'],'encrypt_ids':[LP_B]})
+    with pytest.raises(ValueError,match='另一个'):await be.request_bind(env.m,{'platform':'liepin','case_id':env.other['id'],'encrypt_ids':[LP_A]})
+    assert 'platform_job' not in env.m.cases.load(plain['id']) and not [r for r in env.db.list(be.KIND) if r['kind']=='job_bind']
+    [bind]=await be.request_bind(env.m,{'platform':'liepin','case_id':liepin.case['id'],'encrypt_ids':[LP_B]})
+    assert bind['case_id']==liepin.case['id']
+
+
+# ---- 11-29 猎聘第 2 批 Task 9b 裁定 R3：首次接入的死结（读职位、绑定只能由猎聘执行器做，启动执行器又要求已绑定职位）。
+# 没有猎聘执行器时，登记读取类代办直接起一次只读的 liepin_errand 运行（与 BOSS 的 boss_errand 同样过账号级闸）；被拦时记录保持排队并写明原因。
+async def test_liepin_request_starts_a_direct_errand_when_no_liepin_runner(env,liepin):
+    env.state['busy']=None
+    record=await be.request_refresh(env.m,{'platform':'liepin'})
+    assert record['status']=='pending' and not record.get('waiting') and env.state['created']==[{'mode':'liepin_errand','params':{}}]
+    env.state['created'].clear();await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    [bind]=await be.request_bind(env.m,{'platform':'liepin','case_id':liepin.case['id'],'encrypt_ids':[LP_A]})
+    assert bind['status']=='pending' and env.state['created']==[{'mode':'liepin_errand','params':{}}]
+
+
+async def test_liepin_direct_errand_runs_only_its_read_kinds(env,liepin):
+    boss=_record(env);write=_record(env,kind='job_greeting',platform='liepin');lp=_record(env,platform='liepin')
+    job={'id':'l'*32,'mode':'liepin_errand'}
+    result=await be.run_direct(env.m,job,LiepinSession())
+    assert result['status']=='succeeded' and result['errand_ids']==[lp['id']] and liepin.calls['reads']==1
+    assert env.db.get(be.KIND,lp['id'])['status']=='done' and env.db.get(be.KIND,write['id'])['status']=='pending' and env.db.get(be.KIND,boss['id'])['status']=='pending'
+    assert '平台内容未修改' in result['summary'] and env.state['created']==[]
+
+
+async def test_liepin_direct_errand_refused_keeps_the_record_pending_with_a_reason(env,liepin):
+    env.state['busy']=None
+    env.m.run_blocker=lambda mode,*,internal=False,platform='boss':('outside_window','没有在 猎聘 上执行：当前不在系统允许的执行时段')
+    record=await be.request_refresh(env.m,{'platform':'liepin'})
+    assert env.state['created']==[] and record['status']=='pending' and '执行时段' in record['waiting']['reason']
+    assert be.view(env.m,platform='liepin')['pending'][0]['waiting']==record['waiting']['reason']
+    # 页面操作预算（含整页跳转余量）不够时同样不起运行，留着排队并写明
+    env.m.run_blocker=lambda mode,*,internal=False,platform='boss':None
+    env.m.account_execution.navigation_room=lambda need,**kw:False
+    record=await be.request_refresh(env.m,{'platform':'liepin'})
+    assert env.state['created']==[] and record['status']=='pending' and '整页跳转' in record['waiting']['reason']
+    # 运行开始后再查一次：被拦就不碰页面
+    result=await be.run_direct(env.m,{'id':'l'*32,'mode':'liepin_errand'},LiepinSession())
+    assert result['errand_ids']==[] and liepin.calls['reads']==0 and env.db.get(be.KIND,record['id'])['status']=='pending'
+
+
+# ---- 11-29 猎聘第 2 批终审 Important 3：代办的时段与冷静期按平台看。 ----
+def _cool(env,platform):
+    from cloakup.access import note_hard_risk
+    note_hard_risk(env.db,'外挂',platform=platform)
+
+
+async def test_boss_cooldown_does_not_hold_liepin_read_errands(env,liepin):
+    _cool(env,'boss');assert not be.window_open_db(env.db)
+    assert be.window_open_db(env.db,platform='liepin')
+    lp=_record(env,platform='liepin')
+    done=await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    assert [r['id'] for r in done]==[lp['id']] and done[0]['status']=='done' and liepin.calls['reads']==1
+
+
+async def test_liepin_cooldown_holds_liepin_errands_with_a_reason(env,liepin):
+    _cool(env,'liepin');assert be.window_open_db(env.db) and not be.window_open_db(env.db,platform='liepin')
+    lp=_record(env,platform='liepin')
+    assert await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())==[]
+    saved=env.db.get(be.KIND,lp['id'])
+    assert saved['status']=='pending' and '冷静期' in saved['waiting']['reason'] and '猎聘' in saved['waiting']['reason'] and liepin.calls['reads']==0
+    at=saved['waiting']['at'];await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    assert env.db.get(be.KIND,lp['id'])['waiting']['at']==at  # 原因没变不重复写
+
+
+def test_liepin_stuck_todo_still_raised_during_boss_cooldown(env,liepin):
+    _cool(env,'boss')
+    _record(env,platform='liepin',at=time.time()-be.STUCK_SECONDS-5);_record(env,at=time.time()-be.STUCK_SECONDS-5)
+    stuck=[t for t in AttentionStore(env.db).reconcile([],env.m.cases.list()) if t['kind']=='browser_errand_stuck']
+    assert [t['title'] for t in stuck]==['【猎聘】岗位读取或绑定等待超时']  # BOSS 冷静期内 BOSS 代办排队是正常等待，不提醒
+
+
+async def test_boss_follow_up_errand_not_held_by_a_liepin_runner(env):
+    # 11-29 猎聘第 2 批终审 Minor 8：BOSS 代办运行结束后有新登记的 BOSS 代办，只看 BOSS 的运行；猎聘执行器在跑不挡再起一次。
+    env.m.busy=lambda platform=None:{'id':'l'*32,'account_runner':True,'status':'running','mode':'liepin_autopilot'} if platform in (None,'liepin') else None
+    late=_record(env)
+    await be.after_run(env.m,{'id':'r'*32,'mode':'boss_errand','errand_snapshot':[]})
+    assert env.state['created']==[{'mode':'boss_errand','params':{}}] and env.db.get(be.KIND,late['id'])['status']=='pending'
+
+
+# ---- 11-29 审阅修复 A4／A5（BOSS 11-28 被警告后）：猎聘浏览器代办的账号级闸原来只看冷静期、时段、休息和预算。
+# 猎聘任务因风险提示暂停、管理员还没恢复过，或因页面问题（登录、验证、草稿、看不懂的弹窗）暂停时，代办也不该再去碰猎聘页面。
+def _liepin_member(env):
+    return next(m for m in env.m.account_execution.members() if m.get('environment_id')=='liepin:default')
+
+
+async def test_liepin_errands_wait_while_a_liepin_risk_notice_is_unacknowledged(env,liepin):
+    env.state['busy']=None
+    member=_liepin_member(env)
+    env.m.account_execution.set_task(member['id'],member['case_ids'],'paused',actor='system',reason='platform_risk_notice')
+    member=_liepin_member(env);member['platform_risk']={'text':'操作过于频繁','at':time.time(),'level':'general'};env.db.put('account_task',member['id'],member)
+    record=await be.request_refresh(env.m,{'platform':'liepin'})
+    assert env.state['created']==[] and record['status']=='pending'
+    assert '风险提示' in record['waiting']['reason'] and '管理员' in record['waiting']['reason'] and '猎聘' in record['waiting']['reason']
+    # 直接代办运行开始后再查一次、待机的执行器在安全点也一样：都不碰页面，记录保持排队并写明原因。
+    result=await be.run_direct(env.m,{'id':'l'*32,'mode':'liepin_errand'},LiepinSession())
+    assert result['errand_ids']==[] and '风险提示' in result['summary'] and liepin.calls['reads']==0
+    assert await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())==[] and liepin.calls['reads']==0
+    assert env.db.get(be.KIND,record['id'])['status']=='pending' and '风险提示' in env.db.get(be.KIND,record['id'])['waiting']['reason']
+    # BOSS 的代办不受猎聘的风险提示影响。
+    assert be._platform_hold(env.m,'boss') is None
+    # 管理员恢复任务后（晚于风险提示）放行。
+    time.sleep(0.01);env.m.account_execution.set_task(member['id'],member['case_ids'],'running',actor='admin',reason='start_or_resume')
+    assert be._platform_hold(env.m,'liepin') is None
+    [done]=await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    assert done['status']=='done' and liepin.calls['reads']==1
+
+
+@pytest.mark.parametrize('reason,mark',[('selection_blocked:login_required',None),('selection_blocked:draft_present',None),('selection_blocked:unknown_dialog',None),('selection_blocked:editor_unavailable',None),
+                                        ('executor_error:SourcingError','unknown_dialog'),('executor_error:SourcingError','verification_required')])
+async def test_liepin_errands_wait_while_a_liepin_task_is_paused_for_a_page_problem(env,liepin,reason,mark):
+    env.state['busy']=None
+    member=_liepin_member(env)
+    item=env.m.account_execution.set_task(member['id'],member['case_ids'],'paused',actor='system',reason=reason)
+    if mark:item['page_pause']={'reason':mark,'at':item['history'][-1]['at'],'run_id':'run'};env.db.put('account_task',item['id'],item)
+    record=await be.request_refresh(env.m,{'platform':'liepin'})
+    assert env.state['created']==[] and record['status']=='pending' and '页面问题' in record['waiting']['reason'] and '管理员' in record['waiting']['reason']
+    result=await be.run_direct(env.m,{'id':'l'*32,'mode':'liepin_errand'},LiepinSession())
+    assert result['errand_ids']==[] and liepin.calls['reads']==0
+    assert await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())==[] and liepin.calls['reads']==0
+    # 管理员自己暂停的任务不算页面问题：照常可读。
+    env.m.account_execution.set_task(member['id'],member['case_ids'],'paused',actor='admin',reason='pause')
+    assert be._platform_hold(env.m,'liepin') is None
+
+
+async def test_liepin_direct_errand_binds_are_capped_like_boss(env,liepin):
+    # A5：没有猎聘执行器时一次直接运行最多做 direct_binds('liepin') 个绑定（11-30 Task 3 fix round 1：每个绑定重读职位列表并读职位详情，共 4 次整页跳转，只做 1 个），剩下的保持排队。
+    _record(env,platform='liepin');await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    cases=[]
+    assert be.direct_binds('liepin')==1 and be.direct_binds('boss')==be.DIRECT_BINDS
+    for i in range(be.direct_binds('liepin')+2):
+        case=env.m.cases.create('https://h.liepin.com/job/showlistpage','猎聘岗位'+str(i));case['platform']='liepin';env.m.cases.save(case);cases.append(case)
+        _record(env,kind='job_bind',platform='liepin',case_id=case['id'],encrypt_id='9000000'+str(i),title='职位'+str(i))
+    liepin.calls['reads']=0
+    result=await be.run_direct(env.m,{'id':'l'*32,'mode':'liepin_errand'},LiepinSession())
+    binds=[r for r in env.db.list(be.KIND) if r['kind']=='job_bind']
+    assert liepin.calls['reads']==1 and len(result['errand_ids'])==1
+    assert sum(r['status']=='pending' for r in binds)==2 and '最多做 1 个绑定' in result['summary']
+
+
+@pytest.mark.real_limits
+def test_liepin_errands_use_the_liepin_window(env):
+    # 11-30 18:22 管理员临时把猎聘上限放宽到工作日 23:30；12-01 验证结束改回 18:00。代办仍按平台取各自的上限。
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    evening=datetime(2026,11,30,20,tzinfo=ZoneInfo('Asia/Shanghai')).timestamp();afternoon=datetime(2026,11,30,17,tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
+    assert not be.window_open_db(env.db,evening,platform='liepin') and not be.window_open_db(env.db,evening)
+    assert be.window_open_db(env.db,afternoon,platform='liepin')
+
+
+# ---- 11-30 猎聘外联演练 Task 3：绑定职位时读职位详情（JD），写进岗位的 snapshot（CaseStore.bind_job）；已绑定的岗位可由管理员登记补读（jd_read）。
+async def _bind_liepin(env,liepin,session=None):
+    _record(env,platform='liepin');await be.read_errands_at_safe_point(env.m,executor(),session or LiepinSession())
+    [bind]=await be.request_bind(env.m,{'platform':'liepin','case_id':liepin.case['id'],'encrypt_ids':[LP_A]})
+    env.state['busy']=executor()
+    [done]=await be.read_errands_at_safe_point(env.m,executor(),session or LiepinSession())
+    assert done['id']==bind['id'];return done
+
+
+async def test_job_bind_reads_the_jd_after_confirming_the_job_is_published(env,liepin):
+    done=await _bind_liepin(env,liepin)
+    case=env.m.cases.load(liepin.case['id'])
+    assert done['status']=='done' and liepin.calls['details']==[LP_A] and liepin.calls['reads']==2  # 先重读职位列表核对仍在发布，再读详情
+    assert case['job']['snapshot']['requirements'].startswith('工作年限') and case['job']['snapshot']['title']=='测试职位A'
+    assert case['platform_job']['encrypt_id']==LP_A and case['platform_job']['title']=='测试职位A'
+    assert done['result']['jd_read'] is True
+
+
+async def test_jd_read_failure_does_not_undo_the_binding(env,liepin):
+    liepin.calls['detail']={'title':'测试职位A','company':'','location':'','requirements':''}
+    session=LiepinSession()
+    done=await _bind_liepin(env,liepin,session)
+    case=env.m.cases.load(liepin.case['id'])
+    assert done['status']=='done' and case['platform_job']['encrypt_id']==LP_A and not case['job'].get('snapshot')
+    assert done['result']['jd_read'] is False and 'JD 未读到，可在岗位页重读' in done['result']['jd_note']
+    assert any('JD 未读到，可在岗位页重读' in e for e in env.state['events'])
+    assert session.navigations==[]  # 读取函数自己回沟通页，代办不另外跳转
+    # 详情页读取出错（非页面级）也一样：绑定成立，不抛页面级问题。
+    liepin.calls['detail']=SourcingError('猎聘职位详情读取未完成');case['platform_job']=None;env.m.cases.save(case)
+    done=await _bind_liepin(env,liepin)
+    assert done['status']=='done' and env.m.cases.load(liepin.case['id'])['platform_job']['encrypt_id']==LP_A and done['result']['jd_read'] is False
+
+
+async def test_jd_read_failure_page_level_still_stops(env,liepin):
+    # 详情页掉登录、风险提示等页面级问题照常报出（绑定已记下，不撤销）。
+    liepin.calls['detail']=SourcingError('猎聘登录已失效',error_level='page',error_code='login_required')
+    _record(env,platform='liepin');await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    await be.request_bind(env.m,{'platform':'liepin','case_id':liepin.case['id'],'encrypt_ids':[LP_A]})
+    with pytest.raises(SourcingError):await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    assert env.m.cases.load(liepin.case['id'])['platform_job']['encrypt_id']==LP_A
+    # fix round 1：代办按失败记（任务停止），原因和事件里写明职位已绑定、JD 可在页面问题处理后重读。
+    [bind]=[r for r in env.db.list(be.KIND) if r['kind']=='job_bind']
+    assert bind['status']=='failed' and bind['error'].startswith('职位已绑定；JD 未读到，页面问题处理后可在岗位页重读') and '登录' in bind['error']
+    assert any('职位已绑定；JD 未读到' in e and '任务停止' in e for e in env.state['events'])
+
+
+async def test_jd_read_errand_for_an_already_bound_job(env,liepin):
+    liepin.calls['detail']={'title':'测试职位A','company':'','location':'','requirements':''}
+    await _bind_liepin(env,liepin)
+    with pytest.raises(ValueError,match='^岗位还没有绑定职位'):await be.request_jd_read(env.m,{'platform':'liepin','case_id':env.m.cases.create('https://h.liepin.com/job/showlistpage','未绑定')['id']})
+    with pytest.raises(ValueError,match='^岗位属于另一个招聘平台'):await be.request_jd_read(env.m,{'platform':'liepin','case_id':env.bound['id']})  # BOSS 岗位
+    with pytest.raises(ValueError,match='^BOSS 岗位绑定时已读取 JD'):await be.request_jd_read(env.m,{'platform':'boss','case_id':env.bound['id']})
+    with pytest.raises(ValueError,match='^工作台岗位不存在'):await be.request_jd_read(env.m,{'platform':'liepin','case_id':'nope'})
+    with pytest.raises(ValueError,match='^请先选择要读取 JD 的工作台岗位'):await be.request_jd_read(env.m,{'platform':'liepin'})
+    liepin.calls['detail']={'title':'测试职位A','company':'示例企业甲','location':'示例城市甲','requirements':'工作年限：5-10年'}
+    record=await be.request_jd_read(env.m,{'platform':'liepin','case_id':liepin.case['id']})
+    assert (record['kind'],record['platform'],record['case_id'],record['encrypt_id'],record['status'])==('jd_read','liepin',liepin.case['id'],LP_A,'pending')
+    with pytest.raises(ValueError,match='^岗位已有读取 JD 或绑定职位的代办等待执行'):await be.request_jd_read(env.m,{'platform':'liepin','case_id':liepin.case['id']})
+    reads=liepin.calls['reads']
+    [done]=await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    assert done['id']==record['id'] and done['status']=='done' and liepin.calls['reads']==reads  # 补读只读详情，不重读职位列表
+    assert env.m.cases.load(liepin.case['id'])['job']['snapshot']['requirements']=='工作年限：5-10年'
+    assert be.step_of(done)=='读取职位详情（JD）'
+    # 补读时详情页仍读不出：只标记这一条失败（待办可重试），岗位绑定不动。
+    liepin.calls['detail']={'title':'测试职位A','company':'','location':'','requirements':''}
+    await be.request_jd_read(env.m,{'platform':'liepin','case_id':liepin.case['id']})
+    session=LiepinSession()
+    [done]=await be.read_errands_at_safe_point(env.m,executor(),session)
+    assert done['status']=='failed' and 'JD 未读到' in done['error'] and session.navigations==[]
+    case=env.m.cases.load(liepin.case['id'])
+    assert case['platform_job']['encrypt_id']==LP_A and case['job']['snapshot']['requirements']=='工作年限：5-10年'
+
+
+async def test_job_bind_skips_the_jd_when_navigations_run_short(env,liepin,monkeypatch):
+    # 绑定本身已用 2 次整页跳转；本小时余量不够再去详情页并回来（2 次）时不去，绑定照样成立，结果写明可重读。
+    monkeypatch.setattr(env.m.account_execution,'navigation_room',lambda need,now=None,**kw:need!=2)  # 安全点的 3 次余量判定放行，只拦读详情前的 2 次
+    done=await _bind_liepin(env,liepin)
+    assert done['status']=='done' and liepin.calls['details']==[] and done['result']['jd_read'] is False and '整页跳转' in done['result']['jd_note']
+
+
+async def test_jd_read_errand_waits_when_navigations_run_short(env,liepin,monkeypatch):
+    # fix round 1 Important 1：补读也查整页跳转余量（2 次）；不够时放回排队（预算等待，不记失败），不去详情页。
+    await _bind_liepin(env,liepin)
+    record=await be.request_jd_read(env.m,{'platform':'liepin','case_id':liepin.case['id']})
+    monkeypatch.setattr(env.m.account_execution,'navigation_room',lambda need,now=None,**kw:need!=2)
+    details=list(liepin.calls['details'])
+    assert await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())==[]
+    assert env.db.get(be.KIND,record['id'])['status']=='pending' and liepin.calls['details']==details
+    assert any('暂缓' in e for e in env.state['events'])
+
+
+def test_step_of_tolerates_a_boss_jd_read_record():
+    # fix round 1 Minor 6：BOSS 记录（旧记录没有 platform）出现 jd_read 时不报 KeyError。
+    assert be.step_of({'kind':'jd_read'})=='读取职位 JD' and be.step_of({'kind':'odd'})=='odd'
+
+
+# ---- 11-30 猎聘外联演练 Task 4：JD 写进岗位快照后由模型拆出必须项草稿（job_sourcing.must_have_drafts），管理员核对保存后才生效。
+class _DraftLLM:
+    def __init__(self, result=None, error=None):
+        self.result, self.error, self.prompts, self.model = result, error, [], 'test-model'
+    async def json(self, *, system, content, schema, effort='low', structured=True):
+        self.prompts.append(content)
+        if self.error:raise self.error
+        return self.result
+
+
+DRAFTS_EVENT = '已读到职位 JD，并生成 2 条必须项草稿，请在岗位页核对后保存；保存后请在规划端为猎聘任务发起规划，没有计划时演练不会做决定。'
+
+
+async def test_jd_draft_is_saved_as_drafts_not_must_haves(env,liepin,monkeypatch):
+    from cloakup import screening
+    llm=_DraftLLM({'items':[{'text':'5-10 年相关工作经验'},{'text':'负责过示例业务'}]})
+    monkeypatch.setattr(screening,'_model',lambda manager,given:llm)
+    case=env.m.cases.load(liepin.case['id']);have=[{'id':'mh_keep','text':'已有条件','source':'client_feedback','note':'','added_at':1.0}]
+    case['job_sourcing']={'greeting':'您好','outreach_terms':[],'recommend_filters':[],'must_haves':have};env.m.cases.save(case)
+    done=await _bind_liepin(env,liepin)
+    case=env.m.cases.load(liepin.case['id'])
+    assert done['status']=='done' and done['result']['jd_read'] is True and done['result']['must_have_drafts']==2
+    assert case['job_sourcing']['must_haves']==have  # 不改已生效的必须项，初筛照旧
+    drafts=case['job_sourcing']['must_have_drafts']
+    assert [d['text'] for d in drafts]==['5-10 年相关工作经验','负责过示例业务'] and {d['source'] for d in drafts}=={'jd'} and all(not d['note'] for d in drafts)
+    assert DRAFTS_EVENT in env.state['events']
+    # 草稿不进寻访配置校验与快照（job_sourcing.resolve 只认四项），也不参与初筛。
+    from cloakup import job_sourcing
+    assert 'must_have_drafts' not in job_sourcing.resolve(case) and job_sourcing.resolve(case)['must_haves']==have
+
+
+async def test_jd_draft_failure_leaves_a_retry_note(env,liepin,monkeypatch):
+    from cloakup import screening
+    monkeypatch.setattr(screening,'_model',lambda manager,given:_DraftLLM(error=RuntimeError('gateway down')))
+    done=await _bind_liepin(env,liepin)
+    case=env.m.cases.load(liepin.case['id'])
+    assert done['status']=='done' and done['result']['jd_read'] is True and case['job']['snapshot']['title']=='测试职位A'
+    assert done['result']['draft_note']=='必须项草稿暂未生成，可在岗位页重试'
+    assert any('必须项草稿暂未生成，可在岗位页重试' in e for e in env.state['events'])
+    assert not (case.get('job_sourcing') or {}).get('must_have_drafts')
+
+
+async def test_jd_reread_errand_also_drafts_must_haves(env,liepin,monkeypatch):
+    # 岗位页“重读 JD”（jd_read 代办）读到 JD 后同样生成草稿；重读失败时不动已有草稿。
+    from cloakup import screening
+    llm=_DraftLLM({'items':[{'text':'5-10 年相关工作经验'},{'text':'负责过示例业务'}]})
+    monkeypatch.setattr(screening,'_model',lambda manager,given:llm)
+    await _bind_liepin(env,liepin)
+    env.state['events'].clear()
+    await be.request_jd_read(env.m,{'platform':'liepin','case_id':liepin.case['id']})
+    [done]=await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    assert done['status']=='done' and done['result']['must_have_drafts']==2 and DRAFTS_EVENT in env.state['events']
+    assert len(env.m.cases.load(liepin.case['id'])['job_sourcing']['must_have_drafts'])==2
+
+
+
+async def test_jd_draft_does_not_run_boss_config_checks_on_a_liepin_job(env,liepin,monkeypatch):
+    # 11-30 Task 4 fix round 1 Minor 4：草稿落在不经校验的原样配置上（raw_profile，不跑 BOSS 首聊、推荐条件校验），且配置在调模型之前备好：
+    # 备配置出错时不调模型（不为必然失败的写入付一次模型调用），代办照常完成并写明可重试。
+    import sys
+    from cloakup import screening, job_sourcing
+    llm=_DraftLLM({'items':[{'text':'5-10 年相关工作经验'}]})
+    monkeypatch.setattr(screening,'_model',lambda manager,given:llm)
+    real_resolve=job_sourcing.resolve
+    def resolve(*a,**k):
+        assert sys._getframe(1).f_code.co_name!='_draft_must_haves','草稿不应走 resolve 校验'
+        return real_resolve(*a,**k)
+    monkeypatch.setattr(job_sourcing,'resolve',resolve)
+    done=await _bind_liepin(env,liepin)
+    case=env.m.cases.load(liepin.case['id'])
+    assert done['result']['must_have_drafts']==1 and [d['text'] for d in case['job_sourcing']['must_have_drafts']]==['5-10 年相关工作经验'] and case['job_sourcing']['must_haves']==[]
+    real=job_sourcing.raw_profile
+    def broken(case,*a):
+        if sys._getframe(1).f_code.co_name=='_draft_must_haves':raise ValueError('配置读不出')
+        return real(case,*a)
+    monkeypatch.setattr(job_sourcing,'raw_profile',broken)
+    calls=len(llm.prompts)
+    await be.request_jd_read(env.m,{'platform':'liepin','case_id':liepin.case['id']})
+    [done]=await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    assert done['status']=='done' and done['result']['draft_note']=='必须项草稿暂未生成，可在岗位页重试' and len(llm.prompts)==calls
+
+
+# ---- 11-30 猎聘外联演练 Task 6：演练代办（outreach_rehearsal）只由猎聘执行器在安全点做，一轮最多一条；没有执行器时保持排队并写明原因，不另起运行。 ----
+def _bound_liepin(env,liepin,title='测试职位A',eid=LP_A):
+    case=env.m.cases.load(liepin.case['id']);case['platform_job']={'platform':'liepin','encrypt_id':eid,'title':title};env.m.cases.save(case);return case
+
+
+async def test_rehearsal_errand_waits_for_the_executor(env,liepin):
+    case=_bound_liepin(env,liepin)
+    record=await be.request_rehearsal(env.m,{'case_id':case['id']})
+    assert record['kind']=='outreach_rehearsal' and record['platform']=='liepin' and record['status']=='pending' and env.state['created']==[]
+    assert '执行器没有在运行' in record['waiting']['reason'] and '保持排队' in record['waiting']['reason']
+    with pytest.raises(ValueError,match='演练'):await be.request_rehearsal(env.m,{'case_id':case['id']})  # 同一岗位只排一批
+    with pytest.raises(ValueError,match='猎聘'):await be.request_rehearsal(env.m,{'case_id':env.bound['id']})  # BOSS 岗位不演练
+    unbound=env.m.cases.create('https://h.liepin.com/job/showlistpage','未绑定')
+    with pytest.raises(ValueError,match='绑定职位'):await be.request_rehearsal(env.m,{'case_id':unbound['id']})
+    # 没有执行器时起的直接代办运行只做读取类代办，不做演练。
+    result=await be.run_direct(env.m,{'id':'d'*32},LiepinSession())
+    assert result['errand_ids']==[] and env.db.get(be.KIND,record['id'])['status']=='pending'
+    assert be.label(record)=='首聊演练「猎聘岗位」'
+
+
+async def test_rehearsal_runs_at_the_liepin_executor_safe_point_one_per_round(env,liepin,monkeypatch):
+    from cloakup import autopilot as ap
+    case=_bound_liepin(env,liepin)
+    other=env.m.cases.create('https://h.liepin.com/job/showlistpage','猎聘岗位二');other['platform_job']={'platform':'liepin','encrypt_id':LP_B,'title':'测试职位B'};env.m.cases.save(other)
+    lp_task=env.db.get('task','3'*32);lp_task['config']['case_ids'].append(other['id']);env.db.put('task',lp_task['id'],lp_task)
+    env.m.account_execution.set_task(lp_task['id'],[case['id'],other['id']],'running',env='liepin:default')
+    env.state['busy']=executor()
+    calls=[]
+    async def rehearse(manager,job,session,record):
+        calls.append(record['case_id'])
+        return {'summary':'演练完成：搜索 1 次，看了 1 位，建议联系 1 位；未开聊、未发送','searches':1,'opened':1,'contact':1,'ended':'完成'}
+    monkeypatch.setattr(ap,'run_outreach_rehearsal',rehearse)
+    first=await be.request_rehearsal(env.m,{'case_id':case['id']});second=await be.request_rehearsal(env.m,{'case_id':other['id']})
+    assert 'waiting' not in first
+    assert await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())==[]  # 读取类代办的安全点不做演练
+    assert await be.at_safe_point(env.m,executor(),Session())==[]  # BOSS 执行器不碰
+    done=await be.rehearsal_at_safe_point(env.m,executor(),LiepinSession())
+    assert [r['id'] for r in done]==[first['id']] and done[0]['status']=='done' and calls==[case['id']]
+    assert env.db.get(be.KIND,second['id'])['status']=='pending'
+    assert any(e.startswith('浏览器代办已完成：首聊演练「猎聘岗位」；演练完成：') for e in env.state['events'])
+
+
+async def test_rehearsal_stays_queued_while_the_task_cannot_operate(env,liepin,monkeypatch):
+    from cloakup import autopilot as ap
+    case=_bound_liepin(env,liepin)
+    env.state['busy']=executor()
+    record=await be.request_rehearsal(env.m,{'case_id':case['id']})
+    env.m.account_execution.set_task('3'*32,[case['id']],'paused',env='liepin:default')
+    async def rehearse(*a):raise AssertionError('任务暂停时不演练')
+    monkeypatch.setattr(ap,'run_outreach_rehearsal',rehearse)
+    assert await be.rehearsal_at_safe_point(env.m,executor(),LiepinSession())==[]
+    current=env.db.get(be.KIND,record['id'])
+    assert current['status']=='pending' and '演练保持排队' in current['waiting']['reason']
+
+
+async def test_rehearsal_precondition_failure_marks_only_that_errand(env,liepin,monkeypatch):
+    from cloakup import autopilot as ap
+    case=_bound_liepin(env,liepin)
+    env.state['busy']=executor()
+    record=await be.request_rehearsal(env.m,{'case_id':case['id']})
+    async def rehearse(manager,job,session,record):raise SourcingError('岗位还没有生效的必须项，演练不开批',error_level='item',error_code='rehearsal_precondition')
+    monkeypatch.setattr(ap,'run_outreach_rehearsal',rehearse)
+    session=LiepinSession()
+    [done]=await be.rehearsal_at_safe_point(env.m,executor(),session)
+    assert done['id']==record['id'] and done['status']=='failed' and '必须项' in done['error'] and session.navigations==[]
+
+
+async def test_writable_platform_safe_point_never_takes_a_rehearsal(env,liepin,monkeypatch):
+    # 12-01 3a Task 1 修正轮 1：可写但不首聊的平台（任务 7 后的猎聘）每轮先做 at_safe_point：它不能取走演练，
+    # 否则演练绕过 rehearsal_at_safe_point 的 can_send 闸（暂停、时段外、休息、预算、规划中仍会演练），同一轮还可能做两条。
+    import dataclasses
+    from cloakup import autopilot as ap, sourcing_platform as sp
+    monkeypatch.setitem(sp._ADAPTERS,'liepin',dataclasses.replace(sp.adapter_for('liepin'),writes_enabled=True,outreach_enabled=False))
+    case=_bound_liepin(env,liepin)
+    other=env.m.cases.create('https://h.liepin.com/job/showlistpage','猎聘岗位二');other['platform_job']={'platform':'liepin','encrypt_id':LP_B,'title':'测试职位B'};env.m.cases.save(other)
+    lp_task=env.db.get('task','3'*32);lp_task['config']['case_ids'].append(other['id']);env.db.put('task',lp_task['id'],lp_task)
+    env.state['busy']=executor()
+    calls=[]
+    async def rehearse(manager,job,session,record):
+        calls.append(record['case_id'])
+        return {'summary':'演练完成：搜索 1 次，看了 1 位，建议联系 1 位；未开聊、未发送','searches':1,'opened':1,'contact':1,'ended':'完成'}
+    monkeypatch.setattr(ap,'run_outreach_rehearsal',rehearse)
+    first=await be.request_rehearsal(env.m,{'case_id':case['id']});second=await be.request_rehearsal(env.m,{'case_id':other['id']})
+    # 任务暂停：一轮（at_safe_point 再 rehearsal_at_safe_point）都不演练，演练保持排队并写明原因。
+    env.m.account_execution.set_task(lp_task['id'],[case['id'],other['id']],'paused',env='liepin:default')
+    assert await be.at_safe_point(env.m,executor(),LiepinSession())==[] and await be.rehearsal_at_safe_point(env.m,executor(),LiepinSession())==[]
+    current=env.db.get(be.KIND,first['id'])
+    assert calls==[] and current['status']=='pending' and '演练保持排队' in current['waiting']['reason']
+    # 任务在跑：一轮只做一条演练。
+    env.m.account_execution.set_task(lp_task['id'],[case['id'],other['id']],'running',env='liepin:default')
+    done=await be.at_safe_point(env.m,executor(),LiepinSession())+await be.rehearsal_at_safe_point(env.m,executor(),LiepinSession())
+    assert [r['id'] for r in done]==[first['id']] and calls==[case['id']] and env.db.get(be.KIND,second['id'])['status']=='pending'
+
+
+# ---- 11-30 猎聘外联演练终审修复 ----
+async def test_platform_failure_returns_to_chat_only_through_the_leave_check(env,liepin,monkeypatch):
+    # 终审 Important 6：BOSS 以外平台的代办失败后回沟通页走平台自己的 _back（跳转前再查一次页面，状态读不出来就不跳转），不直接整页跳转。
+    from cloakup.sourcing_platform import adapter_for
+    jobs=adapter_for('liepin').jobs;backs=[]
+    async def back(session):backs.append(session.page.url);return 'unreadable'
+    async def read_published(session):session.page.url='https://h.liepin.com/job/showlistpage';raise SourcingError('猎聘职位列表读取未完成')
+    monkeypatch.setattr(jobs,'_back',back,raising=False);monkeypatch.setattr(jobs,'read_published',read_published)
+    _record(env,platform='liepin');session=LiepinSession()
+    [done]=await be.read_errands_at_safe_point(env.m,executor(),session)
+    assert done['status']=='failed' and backs==['https://h.liepin.com/job/showlistpage'] and session.navigations==[]
+
+
+async def test_cancelled_rehearsal_is_finished_as_cancelled_not_requeued(env,liepin,monkeypatch):
+    # 终审 Minor 11：任务暂停或停止取消了演练：记为已取消（失败），不放回排队、不在恢复后自动重做。
+    from cloakup import autopilot as ap
+    case=_bound_liepin(env,liepin);env.state['busy']=executor()
+    record=await be.request_rehearsal(env.m,{'case_id':case['id']})
+    async def rehearse(*a):raise asyncio.CancelledError()
+    monkeypatch.setattr(ap,'run_outreach_rehearsal',rehearse)
+    with pytest.raises(asyncio.CancelledError):await be.rehearsal_at_safe_point(env.m,executor(),LiepinSession())
+    current=env.db.get(be.KIND,record['id'])
+    assert current['status']=='failed' and current['error']=='任务暂停或停止，演练已取消'
+
+
+async def test_rehearsal_short_of_page_budget_goes_back_to_the_queue(env,liepin,monkeypatch):
+    # 终审 Important 5：开批前页面预算不够（有类型的等待）：放回排队，不记失败（不出待办），预算恢复后重做。
+    from cloakup import autopilot as ap
+    from cloakup.account_execution import ActionBudgetExhausted
+    case=_bound_liepin(env,liepin);env.state['busy']=executor()
+    record=await be.request_rehearsal(env.m,{'case_id':case['id']})
+    async def rehearse(*a):raise ActionBudgetExhausted('hour',None,need=ap.REHEARSAL_ACTION_NEED)
+    monkeypatch.setattr(ap,'run_outreach_rehearsal',rehearse)
+    assert await be.rehearsal_at_safe_point(env.m,executor(),LiepinSession())==[]
+    assert env.db.get(be.KIND,record['id'])['status']=='pending'
+
+
+async def test_jd_draft_does_not_overwrite_changes_saved_during_the_model_call(env,liepin,monkeypatch):
+    # 终审 Minor 10：拆草稿前载入的岗位在读 JD、调模型期间可能已被改过（管理员保存必须项等）：调完模型重新载入，只合入 must_have_drafts。
+    from cloakup import screening
+    have=[{'id':'mh_new','text':'模型调用期间保存的条件','source':'client_feedback','note':'','added_at':2.0}]
+    class LLM(_DraftLLM):
+        async def json(self,**kw):
+            current=env.m.cases.load(liepin.case['id']);current['job_sourcing']={**(current.get('job_sourcing') or {'greeting':'','outreach_terms':[],'recommend_filters':[]}),'must_haves':have}
+            current['note_saved_meanwhile']=True;env.m.cases.save(current)
+            return await super().json(**kw)
+    llm=LLM({'items':[{'text':'5-10 年相关工作经验'}]})
+    monkeypatch.setattr(screening,'_model',lambda manager,given:llm)
+    done=await _bind_liepin(env,liepin)
+    case=env.m.cases.load(liepin.case['id'])
+    assert done['result']['must_have_drafts']==1 and case['job_sourcing']['must_haves']==have and case.get('note_saved_meanwhile') is True
+    assert [d['text'] for d in case['job_sourcing']['must_have_drafts']]==['5-10 年相关工作经验']
+
+
+@pytest.mark.parametrize('outreach',[True,False])
+async def test_rehearsal_errand_still_available_when_outreach_enabled(env,liepin,monkeypatch,outreach):
+    # 12-01 3a 任务 7：真猎聘适配打开写入后（不首聊），首聊演练照常排队、在猎聘执行器的安全点做一条；常规代办安全点不取演练。
+    # 12-02 第 3b 批 Task 8：真适配放开首聊后演练仍可登记、仍由执行器在安全点做（不会因为闸只看首聊开关而一直排队没人做）；
+    # 给管理员看的步骤写明不占首聊额度。首聊关着的替身（3a 的状态）行为相同。
+    import dataclasses
+    from cloakup import autopilot as ap, sourcing_platform as sp
+    adapter=sp.adapter_for('liepin')
+    assert adapter.writes_enabled is True and adapter.outreach_enabled is True
+    if not outreach:monkeypatch.setitem(sp._ADAPTERS,'liepin',dataclasses.replace(adapter,outreach_enabled=False))
+    assert '不占首聊额度' in be.PLATFORM_STEPS[be.REHEARSAL] and '不开聊' in be.PLATFORM_STEPS[be.REHEARSAL]
+    case=_bound_liepin(env,liepin);env.state['busy']=executor()
+    calls=[]
+    async def rehearse(manager,job,session,record):
+        calls.append(record['case_id'])
+        return {'summary':'演练完成：搜索 1 次，看了 1 位，建议联系 1 位；未开聊、未发送','searches':1,'opened':1,'contact':1,'ended':'完成'}
+    monkeypatch.setattr(ap,'run_outreach_rehearsal',rehearse)
+    record=await be.request_rehearsal(env.m,{'case_id':case['id']})
+    assert await be.at_safe_point(env.m,executor(),LiepinSession())==[] and calls==[]
+    [done]=await be.rehearsal_at_safe_point(env.m,executor(),LiepinSession())
+    assert done['id']==record['id'] and done['status']=='done' and calls==[case['id']]

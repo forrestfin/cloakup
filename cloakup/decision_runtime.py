@@ -4,10 +4,11 @@ Only approved job facts and finite state cross the model boundary. Native SDK
 file/shell/browser tools stay disabled; a proposal never authorizes execution.
 """
 import asyncio,hashlib,json,random,re,time,uuid
-from . import boss_chat
+from .sourcing_platform import adapter_for,adapter_of
 from .autonomy import intent_labels,local_brief,validate_reply,day_key
 from .answering import answer_question,UNCERTAIN,SENSITIVE
-from .sourcing import SourcingError,TERMINAL
+from .sourcing import SourcingError,TERMINAL,page_level
+from .access import PlatformRiskNotice
 from .recruiting_ai import APPROVED_HOST
 from .pacing import jitter
 from urllib.parse import urlparse
@@ -22,8 +23,8 @@ plan是边界和上下文，不是固定步骤。上一步未得到回执不能�
 只输出action、reason、fact_index三个字段的JSON。'''
 
 
-def latest_incoming(person):
-    from .boss_resume import is_permission_text
+def latest_incoming(person,platform:str='boss'):
+    is_permission_text=adapter_for(platform).resume.is_permission_text
     return next((m for m in reversed(person.get('inbox',[])) if not m.get('platform_control') and not is_permission_text(m.get('text',''))),None)
 
 
@@ -32,12 +33,12 @@ def _resume_card(message):
     return bool(message.get('resume') or message.get('attachment') or '点击预览附件简历' in text)
 
 
-def reply_target(person):
+def reply_target(person,platform:str='boss'):
     """简历附件紧跟在问题后面时，仍回应那个问题。附件本身不当成最后一句。"""
-    incoming=latest_incoming(person)
+    incoming=latest_incoming(person,platform)
     if not incoming or not _resume_card(incoming):
         return incoming
-    from .boss_resume import is_permission_text
+    is_permission_text=adapter_for(platform).resume.is_permission_text
     earlier=[m for m in person.get('inbox',[]) if m is not incoming and not m.get('platform_control') and not is_permission_text(m.get('text','')) and not _resume_card(m)]
     if not earlier:
         return incoming
@@ -51,7 +52,8 @@ def plan_context(manager,case_id):
     task=next((m['id'] for m in members if case_id in m['case_ids'] and m['status']!='stopped'),None)
     if not task:
         task=next((t['id'] for t in manager.definitions.list() if case_id in t['config'].get('case_ids',[])),None)
-    record=next((p for p in manager.task_plan_records() if p.get('task_id')==task and not p.get('stale') and p.get('origin') in ('llm','validated_release')),None)
+    # 12-02：岗位变更（job_changes._refresh_plan）按新任务修订号重写的同内容已验证计划（origin job_change）同样有效，否则任何岗位变更后首聊都被挡住。
+    record=next((p for p in manager.task_plan_records() if p.get('task_id')==task and not p.get('stale') and p.get('origin') in ('llm','validated_release','job_change')),None)
     return {'id':record['id'],'plan':record['plan']} if record else None
 
 
@@ -61,16 +63,28 @@ def effective_answer(case,person):
     if semantic:
         return {**semantic['answer'],'policy_version':'harness-context-v1','config_revision':case.get('config_revision',0)}
     from .autopilot import can_revisit_question
-    incoming=reply_target(person)
+    incoming=reply_target(person,case.get('platform') or 'boss')
     pending=next((m for m in person.get('inbox',[]) if m['external_id']==person.get('pending_question_id')),None)
     question=pending if pending and can_revisit_question(case,person) else incoming
     return answer_question(case,question['text'],person=person) if question else {'action':'continue','source':'conversation','fact_indices':[]}
 
 
-def capabilities(case,person,snapshot,controls):
+# 12-01 3a 设计 5.6：等管理员在猎聘会话里亲手点一次要简历（platform_actions 有 admin_pending）期间，不再给平台申请和文字版要简历，免得候选人先收到文字邀请、再收到按钮请求；回答问题照常。
+# 复审修正 1（控制方裁定）：普通追聊话术也会顺带要简历（followup.py），所以所有 nudge_* 追聊一并暂缓，到确认、页面线索或过期解除后照常。
+RESUME_ASKS=('ask_resume','request_resume','invite_resume','request_both')
+
+
+def capabilities(case,person,snapshot,controls,platform:str='boss'):
     """Action admission, never model-selected safeguards."""
+    actions,answer,labels=_capabilities(case,person,snapshot,controls,platform)
+    if any(a.get('kind')=='ask_resume' and a.get('status')=='admin_pending' for a in person.get('platform_actions',[])):
+        for key in [k for k in actions if k in RESUME_ASKS or k.startswith('nudge_')]:actions.pop(key)
+    return actions,answer,labels
+
+
+def _capabilities(case,person,snapshot,controls,platform:str='boss'):
     from .autopilot import can_revisit_question
-    ex=case.get('execution',{});incoming=reply_target(person)
+    ex=case.get('execution',{});incoming=reply_target(person,platform)
     labels=intent_labels(incoming['text']) if incoming else []
     fresh=bool(incoming and (incoming['external_id']!=person.get('handled_reply_id') or can_revisit_question(case,person)))
     answer=effective_answer(case,person)
@@ -85,8 +99,7 @@ def capabilities(case,person,snapshot,controls):
     if 'decline' in labels:
         if fresh:actions['stop']='记录拒绝并停止联系'
         return actions,answer,labels
-    from .boss_contact_consent import available as contact_permissions
-    actions.update(contact_permissions(case,person,controls))
+    actions.update(adapter_for(platform).consent.available(case,person,controls))
     if any(k in actions for k in ('accept_wechat','accept_phone')):return actions,answer,labels
     if 'later' in labels:return actions,answer,labels
     if person.get('resumes') and incoming and (fresh or person.get('pending_question_id')==incoming['external_id']) and answer['action'] in ('answer','defer'):
@@ -112,8 +125,7 @@ def capabilities(case,person,snapshot,controls):
         actions['handoff']='简历已取得，转交顾问；联系方式可选，不再索要';return actions,answer,labels
     if unknown:
         from .receipt_policy import continuation
-        from .boss_requests import available
-        admitted=available(case,person,controls)
+        admitted=adapter_for(platform).requests.available(case,person,controls)
         actions.update({k:admitted[k] for k in continuation(person,snapshot) if k in admitted})
         return actions,answer,labels
     if fresh and 'identity' in labels:
@@ -125,16 +137,15 @@ def capabilities(case,person,snapshot,controls):
     if fresh and not case.get('execution',{}).get('request_resume',True) and not person.get('online_resume_checked_at') and not person.get('online_resume'):
         actions['read_online_resume']='读取平台可见职业资料，仅保存在本机'
     from .followup import evaluate as followup_evaluate
-    if not fresh and followup_evaluate(case,person)['state']=='exhausted':return actions,answer,labels
-    from .boss_requests import available
-    native=available(case,person,controls) if ex.get('follow_up',True) and answer.get('resume_readiness')!='understand_first' and (answer['action']=='continue' or (not fresh and (not person.get('pending_question_id') or any(m.get('decision',{}).get('pending_ack') and m['decision'].get('reply_id')==person.get('pending_question_id') and m['status']=='sent' for m in person.get('outbox',[]))))) else {}
+    if not fresh and followup_evaluate(case,person,platform=platform)['state']=='exhausted':return actions,answer,labels
+    native=adapter_for(platform).requests.available(case,person,controls) if ex.get('follow_up',True) and answer.get('resume_readiness')!='understand_first' and (answer['action']=='continue' or (not fresh and (not person.get('pending_question_id') or any(m.get('decision',{}).get('pending_ack') and m['decision'].get('reply_id')==person.get('pending_question_id') and m['status']=='sent' for m in person.get('outbox',[]))))) else {}
     count=sum(1 for m in person.get('outbox',[]) if m.get('claimed_at') and day_key(m['claimed_at'])==day_key())+sum(1 for a in person.get('platform_actions',[]) if a.get('at') and day_key(a['at'])==day_key())
     if count>=case.get('autonomy',{}).get('max_messages_per_candidate_day',6):native={}
     actions.update(native)
     if ex.get('follow_up',True) and incoming and answer['action']=='defer' and person.get('pending_question_id')==incoming['external_id'] and not any(m.get('decision',{}).get('pending_ack') and m['decision'].get('reply_id')==incoming['external_id'] and m['status'] in ('sending','delivery_unknown','sent') for m in person.get('outbox',[])) and count<case.get('autonomy',{}).get('max_messages_per_candidate_day',6):actions['acknowledge_pending']='确认收到待核实问题，不编造答案、不承诺时间；每个问题只回应一次，管理员待办保持未解决'
     if not fresh and ex.get('follow_up',True):
         from .followup import evaluate
-        followup=evaluate(case,person)
+        followup=evaluate(case,person,platform=platform)
         if followup['due']:
             for variant in followup['variants']:
                 if variant=='resume_after_interest':actions['nudge_'+variant]='候选人已有正向回复但尚未给出简历：可温和文字索要一次简历，不重复点击平台申请'
@@ -200,7 +211,7 @@ def payload(case,person,plan,actions,answer,labels,feedback):
             'reference_plan':plan['plan'] if plan else None,'job':brief['job'],'professional_context':brief['candidate'],
             'observation':{'has_unhandled_reply':fresh,'conversation_bound':bool(person.get('conversation')),'authorization_enabled':bool(case.get('autonomy',{}).get('enabled')),'candidate_question_detected':answer['action'] in ('answer','defer'),'intents':labels,'has_resume':bool(person.get('resumes')),'has_contact':bool(person.get('contacts')),
                            'has_online_profile':bool(person.get('online_resume',{}).get('sections')),'platform_requests':[{'kind':a['kind'],'status':a['status']} for a in person.get('platform_actions',[])],
-                           'followup':{k:v for k,v in __import__('cloakup.followup',fromlist=['evaluate']).evaluate(case,person).items() if k!='anchor'},
+                           'followup':{k:v for k,v in __import__('cloakup.followup',fromlist=['evaluate']).evaluate(case,person,platform=case.get('platform') or 'boss').items() if k!='anchor'},
                            'answer_route':answer['action'],'answer_source':answer['source'],
                            'has_pending_question':bool(person.get('pending_question_id'))},
             'available_actions':actions,'optional_fact_indices':optional,'previous_results':feedback[-4:]}
@@ -266,43 +277,44 @@ def reply_step(case,person,action,answer,labels,index):
 
 async def run_conversation(manager,job,session,case_id,candidate_id,snapshot):
     from .autopilot import sync_snapshot,revisit_question,dispatch_reply
-    from .boss_resume import inspect_permissions,reconcile_permission,accept_resume_request
+    P=adapter_of(session);inspect_permissions,reconcile_permission,accept_resume_request=P.resume.inspect_permissions,P.resume.reconcile_permission,P.resume.accept_resume_request
     cycle=uuid.uuid4().hex;feedback=[];seen=set();tool_attempts=set()
     initial=manager.cases.load(case_id)
+    # 12-01 3a 设计 5.2：准入与回复对象按岗位所属平台判断（BOSS 不传环境，调用形状与原来相同）。
+    from .account_execution import case_env_kw
+    plat=initial.get('platform') or 'boss';ekw=case_env_kw(initial)
     history=manager.cases.candidate(initial,candidate_id).get('harness_memory',[])
     turns=initial.get('execution',{}).get('decision_max_turns',3)
     for turn in range(min(4,max(1,turns))):
         await manager.checkpoint(job)
         case=manager.cases.load(case_id);person=manager.cases.candidate(case,candidate_id)
-        if not case.get('autonomy',{}).get('enabled') or (job.get('account_runner') and not manager.account_execution.can_send(case_id)):return
+        if not case.get('autonomy',{}).get('enabled') or (job.get('account_runner') and not manager.account_execution.can_send(case_id,**ekw)):return
         controls=await inspect_permissions(session)
         case=manager.cases.load(case_id);person=manager.cases.candidate(case,candidate_id)
         reconcile_permission(manager.cases,case,person,snapshot,controls)
-        from .boss_requests import reconcile as reconcile_requests
-        reconcile_requests(manager.cases,case,person,controls)
-        from .boss_contact_consent import reconcile as reconcile_contact_permissions
-        reconcile_contact_permissions(manager.cases,case,person,controls)
+        P.requests.reconcile(manager.cases,case,person,controls)
+        P.consent.reconcile(manager.cases,case,person,controls)
         # Platform permission cards use the verified UI, independent of dialogue inference.
         if len(controls.get('requests',[]))==1 and not person.get('resumes') and not any(
             a.get('kind')=='accept_resume' for a in person.get('platform_actions',[])
         ) and case.get('execution',{}).get('accept_resume_requests',True):
             await accept_resume_request(manager,job,session,case,person,snapshot)
-            snapshot=await boss_chat.read_conversation(session,**person['conversation'])
+            snapshot=await P.chat.read_conversation(session,**person['conversation'])
             fresh=manager.cases.load(case_id)
-            sync_snapshot(manager.cases,fresh,manager.cases.candidate(fresh,candidate_id),snapshot)
+            sync_snapshot(manager.cases,fresh,manager.cases.candidate(fresh,candidate_id),snapshot,platform=P.platform)
             from .resume_archive import capture
             await capture(manager,job,session,case_id,candidate_id,snapshot)
             return
         elif case.get('execution',{}).get('accept_resume_requests',True) and not person.get('resumes') and not any(a.get('kind')=='accept_resume' for a in person.get('platform_actions',[])):
             from .autopilot import _resume_offer_pending
-            if _resume_offer_pending(person):
+            if _resume_offer_pending(person,P.platform):
                 hint=str((controls.get('debug') or []))[:160]
                 manager.event(job,'step','已打开简历接收申请，页面上没有唯一的同意按钮，本轮未点击 文案%s个 申请%s个 %s'%(controls.get('phrase_nodes'),len(controls.get('requests') or []),hint))
         # Understanding precedes semantic action admission. Model errors or
         # privacy blocks never become a fabricated "missing job fact" reply.
         from .conversation_semantics import ensure,consent,current as semantic_current,PrivacyReviewRequired
         restore_owed_answer(manager.cases,case,person)
-        incoming=reply_target(person)
+        incoming=reply_target(person,plat)
         # 隐私暂缓只挡模型理解与模型回复；不需要理解对话的程序事务（收到简历的致谢）照常执行。
         privacy_hold=False
         semantic_required=bool(consent(manager) and incoming and person['status'] not in TERMINAL and
@@ -315,7 +327,7 @@ async def run_conversation(manager,job,session,case_id,candidate_id,snapshot):
             semantic_key=semantic_fingerprint(case,person)
             held=person.get('decision_hold',{})
             semantic=None
-            if held.get('retry_at',0)>time.time() and held.get('config_revision')==case.get('config_revision',0):
+            if hold_pending(person,case):
                 if not is_privacy_hold(held):return
                 privacy_hold=True
             else:
@@ -328,7 +340,7 @@ async def run_conversation(manager,job,session,case_id,candidate_id,snapshot):
                     hold(manager,case,person,'Harness 对话理解未完成或回复未通过依据校验：'+type(exc).__name__+'；未生成岗位事实缺失回复',exc=exc);return
             await manager.checkpoint(job)
             case=manager.cases.load(case_id);person=manager.cases.candidate(case,candidate_id)
-            if semantic_fingerprint(case,person)!=semantic_key or job.get('takeover_epoch',0)!=semantic_epoch or job.get('manual_takeover') or not case.get('autonomy',{}).get('enabled') or job.get('account_runner') and not manager.account_execution.can_send(case_id):return
+            if semantic_fingerprint(case,person)!=semantic_key or job.get('takeover_epoch',0)!=semantic_epoch or job.get('manual_takeover') or not case.get('autonomy',{}).get('enabled') or job.get('account_runner') and not manager.account_execution.can_send(case_id,**ekw):return
             if semantic and not semantic_current(case,person):
                 person['conversation_semantics']=semantic
                 person.pop('decision_hold',None)
@@ -341,7 +353,7 @@ async def run_conversation(manager,job,session,case_id,candidate_id,snapshot):
                 manager.cases.save(case)
         revisit_question(manager.cases,case,person,snapshot)
         plan=plan_context(manager,case_id)
-        actions,answer,labels=capabilities(case,person,snapshot,controls)
+        actions,answer,labels=capabilities(case,person,snapshot,controls,platform=plat)
         actions={k:v for k,v in actions.items() if k not in tool_attempts}
         if privacy_hold:
             actions={k:v for k,v in actions.items() if k in PRIVACY_HOLD_ACTIONS or k=='wait'}
@@ -357,7 +369,7 @@ async def run_conversation(manager,job,session,case_id,candidate_id,snapshot):
         if not direct and not feedback and cache.get('state_key')==key and cache.get('next_review_at',0)>time.time():return
         if len(actions)==1 and not feedback and not person.get('harness_feedback_pending'):return
         pending_hold=person.get('decision_hold',{})
-        if not direct and pending_hold.get('retry_at',0)>time.time() and pending_hold.get('config_revision')==case.get('config_revision',0):return
+        if not direct and pending_hold and hold_pending(person,case):return
         epoch=job.get('takeover_epoch',0)
         if direct:
             decision=direct;trace=None
@@ -377,20 +389,22 @@ async def run_conversation(manager,job,session,case_id,candidate_id,snapshot):
         # No model output is executed against a stale observation or authority.
         await manager.checkpoint(job)
         fresh=manager.cases.load(case_id);person=manager.cases.candidate(fresh,candidate_id)
-        current=await boss_chat.read_conversation(session,**person['conversation'])
+        current=await P.chat.read_conversation(session,**person['conversation'])
         current_controls=await inspect_permissions(session)
         fresh=manager.cases.load(case_id);person=manager.cases.candidate(fresh,candidate_id)
         current_plan=plan_context(manager,case_id)
-        if job.get('takeover_epoch',0)!=epoch or job.get('manual_takeover') or not fresh.get('autonomy',{}).get('enabled') or (job.get('account_runner') and not manager.account_execution.can_send(case_id)) or state_key(fresh,person,current,None if direct else current_plan,current_controls)!=key:
+        if job.get('takeover_epoch',0)!=epoch or job.get('manual_takeover') or not fresh.get('autonomy',{}).get('enabled') or (job.get('account_runner') and not manager.account_execution.can_send(case_id,**ekw)) or state_key(fresh,person,current,None if direct else current_plan,current_controls)!=key:
             manager.cases.audit(fresh,'harness_decision_rejected',candidate_id=candidate_id,cycle_id=cycle,reason='观察、配置、计划或操作权已变化，未执行旧决策',harness_trace=trace,proposal=decision,model_input=content)
             return
-        allowed,answer,labels=capabilities(fresh,person,current,current_controls)
+        allowed,answer,labels=capabilities(fresh,person,current,current_controls,platform=plat)
         if decision['action'] not in allowed:
             manager.cases.audit(fresh,'harness_decision_rejected',candidate_id=candidate_id,cycle_id=cycle,reason='动作不再可用');return
         action=decision['action'];ident=uuid.uuid4().hex
         job['autopilot_stage']='harness_executing'
         if hasattr(manager,'event'):manager.event(job,'decision',('程序直接处理：' if direct else 'Harness已选择动作：')+action)
-        if not privacy_hold:person.pop('decision_hold',None)
+        # 11-28 第三批 F：Harness 对未处理来信选“等待”时先不清暂缓计数，连续等待的挂起才能按次数退避；不挂起时在下面照常清除。
+        unhandled_wait=action=='wait' and not direct and bool(latest_incoming(person)) and latest_incoming(person)['external_id']!=person.get('handled_reply_id')
+        if not privacy_hold and not unhandled_wait:person.pop('decision_hold',None);person.pop('decision_hold_count',None);person.pop('decision_hold_reply',None);person.pop('decision_hold_waits',None)
         person['last_decision']={'actor':'program' if direct else 'harness','id':ident,'action':action,'reason':decision['reason'],'at':time.time()}
         if not direct:person['harness_decision']={'id':ident,'cycle_id':cycle,'action':action,'reason':decision['reason'],'state_key':key,'next_review_at':time.time()+jitter(300),'at':time.time()}
         manager.cases.audit(fresh,'program_decision' if direct else 'harness_decision',candidate_id=candidate_id,decision_id=ident,cycle_id=cycle,turn=turn+1,model_input=content,proposal=decision,harness_trace=trace,plan_id=plan['id'] if plan else None)
@@ -398,9 +412,11 @@ async def run_conversation(manager,job,session,case_id,candidate_id,snapshot):
             if direct and 'later' in labels and latest_incoming(person):person['handled_reply_id']=latest_incoming(person)['external_id']
             if not direct and latest_incoming(person) and latest_incoming(person)['external_id']!=person.get('handled_reply_id'):
                 person['harness_wait_count']=person.get('harness_wait_count',0)+1
+                # 11-28 第三批 F：连续等待的挂起按退避重开（kind=harness_wait），同一位连续满 6 次才由 attention 生成待办；待答问题等管理员补答时仍不按时重开。
                 if person['harness_wait_count']>=2:
-                    hold(manager,fresh,person,'Harness连续选择等待但仍有未处理来信，请检查任务规划或请求重新决策',trace)
+                    hold(manager,fresh,person,'Harness连续选择等待但仍有未处理来信，请检查任务规划或请求重新决策',trace,kind='harness_wait')
                     return
+                if not privacy_hold:person.pop('decision_hold',None);person.pop('decision_hold_count',None);person.pop('decision_hold_reply',None);person.pop('decision_hold_waits',None)
             person['harness_feedback_pending']=False
             person['decision_wait_until']=time.time()+jitter(300);person['decision_wait_revision']=fresh.get('config_revision',0);manager.cases.save(fresh);return
         person['harness_wait_count']=0
@@ -408,7 +424,7 @@ async def run_conversation(manager,job,session,case_id,candidate_id,snapshot):
         tool_attempts.add(action)
         try:
             if action in ('stop','handoff','escalate'):
-                incoming=reply_target(person)
+                incoming=reply_target(person,plat)
                 if action=='stop':
                     manager.cases._invalidate(person);person['status']='do_not_contact'
                     manager.cases.audit(fresh,'candidate_opt_out',candidate_id=candidate_id,reason='尊重候选人拒绝')
@@ -427,7 +443,7 @@ async def run_conversation(manager,job,session,case_id,candidate_id,snapshot):
                 msg=next((m for m in reversed(saved['outbox']) if m.get('decision',{}).get('harness_decision_id')==ident),None)
                 result='verified' if msg and msg['status']=='sent' else 'awaiting_verification' if msg and msg['status'] in ('sending','delivery_unknown') else 'not_executed'
             elif action=='acknowledge_pending':
-                pending_target=reply_target(person)
+                pending_target=reply_target(person,plat)
                 if pending_target and person.get('pending_question_id')!=pending_target['external_id']:
                     person['pending_question_id']=pending_target['external_id']
                     manager.cases.save(fresh)
@@ -441,11 +457,9 @@ async def run_conversation(manager,job,session,case_id,candidate_id,snapshot):
                 saved=manager.cases.candidate(manager.cases.load(case_id),candidate_id)
                 result='verified' if any(a['status']=='accepted' for a in saved.get('platform_actions',[])) else 'awaiting_verification'
             elif action in ('accept_wechat','accept_phone'):
-                from .boss_contact_consent import execute
-                result=await execute(manager,job,session,fresh,person,action)
+                result=await P.consent.execute(manager,job,session,fresh,person,action)
             elif action in ('ask_resume','exchange_phone','exchange_wechat'):
-                from .boss_requests import execute
-                result=await execute(manager,job,session,fresh,person,action)
+                result=await P.requests.execute(manager,job,session,fresh,person,action)
             elif action=='read_online_resume':
                 from .resume_capture import capture_online_resume
                 await capture_online_resume(manager,job,session,case_id,candidate_id)
@@ -460,8 +474,9 @@ async def run_conversation(manager,job,session,case_id,candidate_id,snapshot):
                 result='verified' if message and message['status']=='sent' else 'awaiting_verification' if message and message['status'] in ('sending','delivery_unknown') else 'not_executed'
         except asyncio.CancelledError:raise
         except SourcingError as exc:
-            if any(t in str(exc) for t in ('登录','校验','过于频繁','账号存在异常')):raise
+            if page_level(exc,('登录','校验','过于频繁','账号存在异常'),'decision_runtime.execute'):raise
             result='blocked'
+        except PlatformRiskNotice:raise  # 平台风险提示即停，不记成这条会话 not_verified
         except Exception:
             result='not_verified'
         fresh=manager.cases.load(case_id);person=manager.cases.candidate(fresh,candidate_id)
@@ -470,10 +485,10 @@ async def run_conversation(manager,job,session,case_id,candidate_id,snapshot):
         manager.cases.audit(fresh,'harness_tool_result',candidate_id=candidate_id,decision_id=ident,cycle_id=cycle,action=action,result=result)
         feedback.append({'action':action,'result':result})
         if action in ('stop','handoff'):return
-        if not fresh.get('autonomy',{}).get('enabled') or (job.get('account_runner') and not manager.account_execution.can_send(case_id)):return
-        snapshot=await boss_chat.read_conversation(session,**person['conversation'])
+        if not fresh.get('autonomy',{}).get('enabled') or (job.get('account_runner') and not manager.account_execution.can_send(case_id,**ekw)):return
+        snapshot=await P.chat.read_conversation(session,**person['conversation'])
         fresh=manager.cases.load(case_id);person=manager.cases.candidate(fresh,candidate_id)
-        sync_snapshot(manager.cases,fresh,person,snapshot)
+        sync_snapshot(manager.cases,fresh,person,snapshot,platform=P.platform)
         # The attachment can first appear in this post-action snapshot.
         # Archive it before handing control back to the account scheduler.
         if any(m.get('resume') and m['direction']=='in' and m.get('resume_selector') for m in snapshot['messages']):
@@ -494,12 +509,12 @@ def answer_sent(person,reply_id,statuses=('sent','sending','delivery_unknown')):
     return False
 
 
-def owed_question(person):
+def owed_question(person,platform:str='boss'):
     """最后一条来信若只发过“确认收到、等待核实”、还没有真正回答，返回这条来信。
 
     我方之后又发过其他消息（人工接续）时不算，避免盖过人工。
     """
-    incoming=reply_target(person)
+    incoming=reply_target(person,platform)
     if not incoming or person.get('handled_reply_id')!=incoming['external_id']:return None
     acks=[m for m in person.get('outbox',[]) if m.get('status')=='sent' and (m.get('decision') or {}).get('pending_ack') and m['decision'].get('reply_id')==incoming['external_id']]
     if not acks or answer_sent(person,incoming['external_id']):return None
@@ -526,7 +541,7 @@ def restore_owed_answer(store,case,person):
     指针为空或指向更早的来信时才改，幂等。
     """
     if person.get('status') in TERMINAL:return False
-    incoming=owed_question(person)
+    incoming=owed_question(person,case.get('platform') or 'boss')
     if not incoming:return False
     current=person.get('pending_question_id')
     if current==incoming['external_id'] or (current and later_question(person,current,incoming['external_id'])==current):return False
@@ -545,6 +560,28 @@ def is_privacy_hold(record):
     return bool(record) and (record.get('kind')=='privacy' or str(record.get('reason','')).startswith('对话含无法可靠脱敏'))
 
 
+HOLD_STEPS=(300,900,3600,14400)
+# 同一位候选人 Harness 连续选“等待”导致的挂起满这么多次（按退避约一天）才生成待办（11-28 第三批 F）。
+HARNESS_WAIT_TODO_HOLDS=6
+
+
+def hold_pending(person,case=None,now=None):
+    """暂缓是否仍挡着这位候选人：未到重试时间（等管理员答复的没有重试时间），且候选人没有新来信、配置未变。"""
+    held=(person or {}).get('decision_hold') or {}
+    if not held:return False
+    if case is not None and held.get('config_revision')!=case.get('config_revision',0):return False
+    if 'reply_id' in held and held['reply_id']!=(latest_incoming(person) or {}).get('external_id'):return False
+    retry=held.get('retry_at',0)
+    return retry is None or retry>(time.time() if now is None else now)
+
+
+def release_admin_hold(person):
+    """管理员补答后放开“等管理员答复”的暂缓，下一轮重新处理。"""
+    held=(person or {}).get('decision_hold') or {}
+    if held.get('retry_at',0) is not None:return False
+    held['retry_at']=0;person.pop('decision_wait_until',None);return True
+
+
 def hold(manager,case,person,reason,trace=None,exc=None,kind=None):
     ident=person['id'];case=manager.cases.load(case['id']);person=manager.cases.candidate(case,ident)
     from .logbook import exception as log_exception, log
@@ -552,10 +589,18 @@ def hold(manager,case,person,reason,trace=None,exc=None,kind=None):
                 trace={k:(trace or {}).get(k) for k in ('session_id','finish_reason','elapsed_ms','gateway_requests','correction_rounds','error')} if trace else None)
     if exc is not None:log_exception('model',exc,**fields)
     else:log('model',**fields)
-    # 暂缓时长随机抖动，避免所有暂缓候选人都在整 5 分钟后被重新访问。
-    retry_at=time.time()+jitter(300)
-    person['decision_wait_until']=retry_at;person['decision_wait_revision']=case.get('config_revision',0)
-    person['decision_hold']={'reason':reason,'at':time.time(),'retry_at':retry_at,'config_revision':case.get('config_revision',0),**({'kind':kind} if kind else {})}
+    # 11-28：同一位连续暂缓时每次固定约 5 分钟重开会话并再调模型。改为按连续次数退避（约 5 分钟 → 15 分钟 → 1 小时 → 4 小时封顶），随机抖动；
+    # 候选人来新消息（最后一条来信变了）或配置变更时重新计数。等管理员答复待答问题的暂缓（非调用异常）不按时重开，补答写入 FAQ、重规划或手动恢复时放开。
+    reply=(latest_incoming(person) or {}).get('external_id')
+    same=person.get('decision_hold_reply')==reply and (person.get('decision_hold') or {}).get('config_revision',case.get('config_revision',0))==case.get('config_revision',0)
+    count=(person.get('decision_hold_count',0) if same else 0)+1
+    person['decision_hold_count']=count;person['decision_hold_reply']=reply
+    # 11-28 三批终审：其中 Harness 选“等待”的次数单独计（模型调用异常的暂缓不算），attention 的等待待办按它判断和显示。
+    person['decision_hold_waits']=(person.get('decision_hold_waits',0) if same else 0)+(kind=='harness_wait')
+    awaiting=bool(exc is None and kind in (None,'harness_wait') and person.get('pending_question_id') and person['pending_question_id']==(reply_target(person,case.get('platform') or 'boss') or {}).get('external_id'))
+    retry_at=None if awaiting else time.time()+jitter(HOLD_STEPS[min(count,len(HOLD_STEPS))-1])
+    person['decision_wait_until']=retry_at or 0;person['decision_wait_revision']=case.get('config_revision',0)
+    person['decision_hold']={'reason':reason,'at':time.time(),'retry_at':retry_at,'config_revision':case.get('config_revision',0),'reply_id':reply,**({'kind':kind} if kind else {}),**({'awaiting_admin':True} if awaiting else {})}
     manager.cases.audit(case,'harness_decision_held',candidate_id=person['id'],reason=reason,harness_trace=trace)
 
 
@@ -566,9 +611,13 @@ async def initial_contact_decision(manager,job,case,person):
     调用方继续看下一张卡片；None 表示授权、计划、调用异常等全局条件不满足，应结束本批。
     """
     await manager.checkpoint(job)
-    if person.get('decision_hold',{}).get('retry_at',0)>time.time():return False
+    if hold_pending(person):return False
     if person.get('decision_wait_until',0)>time.time():return False
-    if not case.get('autonomy',{}).get('enabled') or (job.get('account_runner') and not manager.account_execution.can_send(case['id'])):return None
+    # 11-30 猎聘外联演练 Task 6：按岗位所属平台的执行环境核对（BOSS 不传环境，调用形状与原来相同；猎聘岗位原来按 BOSS 环境找不到任务，总是不放行）。
+    from .account_execution import _env_kw
+    from .sourcing_platform import adapter_for
+    ekw=_env_kw(adapter_for(case.get('platform') or 'boss').environment_id)
+    if not case.get('autonomy',{}).get('enabled') or (job.get('account_runner') and not manager.account_execution.can_send(case['id'],**ekw)):return None
     plan=plan_context(manager,case['id'])
     if not plan:
         hold(manager,case,person,'缺少当前有效的任务计划，请重规划后继续');return None
@@ -581,8 +630,8 @@ async def initial_contact_decision(manager,job,case,person):
         hold(manager,case,person,'Harness首聊决策未完成：'+type(exc).__name__,getattr(exc,'harness_trace',None),exc=exc);return None
     await manager.checkpoint(job)
     fresh=manager.cases.load(case['id']);person=manager.cases.candidate(fresh,person['id']);current_plan=plan_context(manager,case['id'])
-    if (fresh['job']['revision'],fresh.get('config_revision',0),fresh['autonomy']['revision'],person['context_revision'])!=revision or not fresh.get('autonomy',{}).get('enabled') or job.get('takeover_epoch',0)!=epoch or job.get('manual_takeover') or current_plan!=plan or (job.get('account_runner') and not manager.account_execution.can_send(case['id'])):return None
-    ident=uuid.uuid4().hex;person.pop('decision_hold',None)
+    if (fresh['job']['revision'],fresh.get('config_revision',0),fresh['autonomy']['revision'],person['context_revision'])!=revision or not fresh.get('autonomy',{}).get('enabled') or job.get('takeover_epoch',0)!=epoch or job.get('manual_takeover') or current_plan!=plan or (job.get('account_runner') and not manager.account_execution.can_send(case['id'],**ekw)):return None
+    ident=uuid.uuid4().hex;person.pop('decision_hold',None);person.pop('decision_hold_count',None);person.pop('decision_hold_reply',None);person.pop('decision_hold_waits',None)
     manager.cases.audit(fresh,'harness_decision',candidate_id=person['id'],decision_id=ident,cycle_id=ident,turn=1,model_input=content,proposal=decision,harness_trace=trace,plan_id=plan['id'])
     if decision['action']!='contact':
         # 冷却时长随机化，避免被跳过者总在固定间隔后被重新打开详情。

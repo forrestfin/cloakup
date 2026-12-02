@@ -8,3 +8,4 @@ downloads/
 data/
 .env.*
 .tmp_incident/
+.DS_Store

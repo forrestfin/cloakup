@@ -26,16 +26,16 @@ SCENARIOS = {
         'default_scenario': '候选人寻访与跟进',
         'page_adapter': 'boss',
     },
-    # 与 BOSS 寻访同一套任务和岗位设施，网站、场景和任务分开。页面动作尚未接入。
+    # 与 BOSS 寻访同一套任务和岗位设施，网站、场景和任务分开。11-29 第 2 批 Task 9：页面适配已登记（只读接入，写入在第 3 批）。
     'liepin_sourcing': {
         'engine': 'liepin_sourcing',
         'kind': 'sourcing',
         'label': '猎聘 · 脱敏寻访',
         'hosts': ('liepin.com',),
         'platform': 'liepin',
-        'default_website': 'https://www.liepin.com/',
+        'default_website': 'https://h.liepin.com/',
         'default_scenario': '候选人寻访与跟进',
-        'page_adapter': None,
+        'page_adapter': 'liepin',
     },
 }
 

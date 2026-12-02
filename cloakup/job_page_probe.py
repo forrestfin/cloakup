@@ -1,3 +1,4 @@
+# BOSS 专用：直接使用 boss_* 页面模块，不经平台适配（猎聘第 2 批再按需拆分）。
 """只读采集 BOSS 职位管理页与推荐页岗位切换控件的页面结构（多岗位任务的页面观察用）。
 
 只做三件事：跳转到这两个页面、读取结构、在推荐页展开一次岗位下拉（不选任何选项，回沟通页时自然收起）。
@@ -147,7 +148,8 @@ async def _frame_click(session, frame, css):
 def _permitted(manager):
     if any(m['status'] not in ('paused','stopped','completed') for m in manager.account_execution.members()):
         raise ValueError('读取职位页面前，请先暂停该账号全部任务')
-    owner=manager.busy()
+    from .sourcing_platform import busy_on
+    owner=busy_on(manager,'boss')
     if owner and (not owner.get('account_runner') or owner.get('manual_takeover')):
         raise ValueError('浏览器正被其他操作或管理员接管')
     if owner and owner.get('active_case_id'):
@@ -285,11 +287,14 @@ def _write_capture(manager, capture):
 
 async def read_job_pages(manager, task_id, now=None):
     from .boss_recommend import job_identity
-    from .task_policy import window_status
+    from .task_policy import boss_window_status as window_status  # 11-28 警告后降强度：受执行时段上限约束
     from . import page_health
     definition=manager.definitions.get(task_id)
     if definition['config']['engine']!='boss_sourcing':raise ValueError('仅支持 BOSS 寻访任务')
     _permitted(manager)
+    # 11-29 Fix round 2：硬风控冷静期、执行器休息期间同样不读（与单次运行同一道账号级闸）。
+    from .browser_diagnostics import refuse_if_blocked
+    refuse_if_blocked(manager,'read_job_pages')
     if not window_status(definition['config'].get('schedule'), now)['allowed']:raise ValueError('当前不在任务执行时段，不操作网站')
     session=manager.boss_session
     if not manager.browser_alive(session):raise ValueError('没有可用的执行浏览器')

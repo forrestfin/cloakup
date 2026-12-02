@@ -184,3 +184,94 @@ def test_abort_after_status_changed_only_fails_ledger(case_data):
     message['status'] = 'stale'
     store.abort_send(case, 'person-1', m['id'], 'not_authorized')
     assert _ledger_state(store, op) == ('failed', None)
+
+
+# 11-28 第三批 E：暂停整单还是只放下一条、看护能不能重启、页面问题原因码，改为按错误类型判断（重构，行为不变）。
+# 下表的期望值是改动前在旧代码上实跑记录的（未带类型的同一条文字跑 autopilot 三处关键词、workbench.error_needs_admin、page_problem_of），
+# 带类型后必须一致。SYNC/BATCH = autopilot 收件同步与分岗位批处理的关键词；OUTREACH = 开聊批次（多一个“验证”）；GREETING = greeting_policy。
+def _error_table():
+    from cloakup.access import PlatformRiskNotice
+    from cloakup.boss_chat import ChatSelectionUnavailable, SendAborted
+    from cloakup.boss_contact import ObservationUnavailable
+    login = 'BOSS 已显示登录表单，请在专用窗口重新登录后继续；未执行联系'
+    # (错误, 分类, SYNC/BATCH 暂停整单, OUTREACH 暂停整单, GREETING 暂停整单, 看护不重启, 页面问题原因码)
+    return [
+        (SourcingError(login, error_level='page', error_code='login_required'), ('page', 'login_required'), True, True, True, True, 'login_required'),
+        (SourcingError('平台出现校验，自动沟通已停止', error_level='page', error_code='verification_required'), ('page', 'verification_required'), True, True, None, True, 'verification_required'),
+        (ObservationUnavailable('沟通页面读取超时，等待下轮重新读取；本次未继续执行后续动作'), ('item', 'read_timeout'), False, False, False, False, None),
+        (ObservationUnavailable('岗位内嵌页面尚未加载；未读取或修改'), ('item', 'read_timeout'), False, False, False, False, None),
+        (PlatformRiskNotice('操作过于频繁'), ('page', 'platform_risk_notice'), True, True, True, True, None),
+        # 没有类型的旧错误：按原关键词表兜底。
+        (SourcingError('沟通页尚未就绪，未执行读写；请查看浏览器和登录待办'), (None, None), True, True, True, True, 'login_required'),
+        (SourcingError('未找到唯一的实际页面控件：发送'), (None, None), False, False, False, False, None),
+        (SendAborted('输入框已有人工草稿，自动沟通未覆盖', reason='existing_draft', typed=False, cleared=False), (None, None), False, False, False, True, 'draft_present'),
+        (ChatSelectionUnavailable('平台要求验证，未刷新页面', stage='recover_guard', reason='verification_required'), (None, None), False, True, True, True, 'verification_required'),
+        (ChatSelectionUnavailable('发现未发送的草稿，已保留原内容，未刷新页面', stage='recover_guard', reason='draft_present'), (None, None), False, False, False, True, 'draft_present'),
+        (SourcingError('页面出现账号存在异常'), (None, None), True, True, True, True, None),
+        (RuntimeError('Target closed'), (None, None), False, False, False, False, None),
+    ]
+
+
+SYNC = ('登录', '校验', '过于频繁', '账号存在异常')
+OUTREACH = ('登录', '校验', '验证', '过于频繁', '账号存在异常')
+GREETING = ('登录', '账号存在异常', '过于频繁', '平台要求验证')
+
+
+def test_error_types_keep_pause_restart_and_page_problem_decisions(monkeypatch):
+    from cloakup import sourcing
+    from cloakup.workbench import error_needs_admin, page_problem_of
+    monkeypatch.setattr(sourcing, '_UNTYPED_SEEN', set())
+    for exc, kind, sync, outreach, greeting, needs_admin, problem in _error_table():
+        assert sourcing.classify(exc) == kind, exc
+        assert sourcing.page_level(exc, SYNC, 'test') is sync, exc
+        assert sourcing.page_level(exc, OUTREACH, 'test') is outreach, exc
+        # 平台校验（带类型）不会走到 greeting_policy 的容错里（话术设置页只读内嵌页面和控件），这一格不适用。
+        if greeting is not None:assert sourcing.page_level(exc, GREETING, 'test') is greeting, exc
+        assert error_needs_admin(exc) is needs_admin, exc
+        assert page_problem_of(exc) == problem, exc
+
+
+def test_typed_page_errors_pause_even_if_reworded():
+    # 改措辞不再改变行为：带类型的页面级错误不看文字。
+    from cloakup.sourcing import page_level
+    from cloakup.workbench import error_needs_admin, page_problem_of
+    for code in ('login_required', 'verification_required', 'draft_present', 'page_changed'):
+        exc = SourcingError('页面状态异常', error_level='page', error_code=code)
+        assert page_level(exc, SYNC, 'test') and page_level(exc, OUTREACH, 'test') and error_needs_admin(exc)
+        assert page_problem_of(exc) == (None if code == 'page_changed' else code)
+    for code in ('chat_unavailable', 'identity_mismatch', 'read_timeout'):
+        exc = SourcingError('登录 校验 过于频繁', error_level='item', error_code=code)
+        assert not page_level(exc, OUTREACH, 'test') and not error_needs_admin(exc) and page_problem_of(exc) is None
+    with pytest.raises(ValueError):SourcingError('x', error_level='page', error_code='read_timeout')
+
+
+def test_untyped_errors_log_fallback_once_per_message(monkeypatch):
+    from cloakup import sourcing
+    logs = []
+    monkeypatch.setattr(sourcing, '_UNTYPED_SEEN', set())
+    monkeypatch.setattr('cloakup.logbook.log', lambda category, **fields: logs.append((category, fields)))
+    old = SourcingError('平台出现校验，自动沟通已停止')
+    assert sourcing.page_level(old, SYNC, 'autopilot.sync') and sourcing.page_level(old, SYNC, 'autopilot.sync')
+    assert not sourcing.page_level(SourcingError('未找到唯一的实际页面控件：发送'), SYNC, 'autopilot.sync')
+    assert sourcing.page_level(SourcingError('平台出现校验，自动沟通已停止', error_level='page', error_code='verification_required'), SYNC, 'autopilot.sync')
+    assert [(c, f['type'], f['where'], f['page_level']) for c, f in logs] == [('state', 'untyped_error_fallback', 'autopilot.sync', True), ('state', 'untyped_error_fallback', 'autopilot.sync', False)]
+
+
+def test_page_level_raise_sites_carry_types():
+    # 登录表单、平台校验的报错点直接带类型；文字不变（给管理员的报错与旧记录里的文字保持一致）。
+    import pathlib
+    import re
+    root = pathlib.Path(__file__).parent.parent / 'cloakup'
+    for name in ('boss_chat.py', 'boss_recommend.py', 'boss_contact.py'):
+        for line in (root / name).read_text().splitlines():
+            if re.search(r"raise SourcingError\('(BOSS 已显示登录表单|平台出现校验)", line):assert "error_level='page'" in line, (name, line)
+    for name in ('autopilot.py', 'decision_runtime.py', 'greeting_policy.py'):
+        assert not re.search(r"any\((t|word) in str\(exc\)", (root / name).read_text()), name
+
+
+def test_attention_failure_marks_follow_error_type():
+    from cloakup.attention import failure_needs_admin
+    assert failure_needs_admin({'error': 'SourcingError: 平台出现校验，自动沟通已停止', 'error_class': {'level': 'page', 'code': 'verification_required'}})
+    assert not failure_needs_admin({'error': 'ObservationUnavailable: 登录', 'error_class': {'level': 'item', 'code': 'read_timeout'}})
+    # 没有类型的旧记录仍按 FAILURE_MARKS。
+    assert failure_needs_admin({'error': 'SourcingError: BOSS 已显示登录表单'}) and not failure_needs_admin({'error': 'SourcingError: 平台出现校验，自动沟通已停止'})

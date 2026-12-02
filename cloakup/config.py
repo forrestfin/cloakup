@@ -7,6 +7,18 @@ from dataclasses import dataclass, field
 from typing import Literal, Optional
 
 
+# 11-28 外挂警告加固：150/1500 → 120/1000；配置只能更严。
+# 11-28 警告后降强度（管理员选定低强度自动）：120/1000 → 40/250；整页跳转（navigate：打开网址、刷新、后退）另设每小时 6 次的子预算。
+ACTION_BUDGET_CEILING = {"hour": 40, "day": 250, "navigate_hour": 6}
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+
+
 @dataclass
 class BrowserConfig:
     # A persistent profile keeps cookies, history and the fingerprint seed across
@@ -21,6 +33,8 @@ class BrowserConfig:
     timezone: Optional[str] = None
     license_key: Optional[str] = field(default_factory=lambda: os.environ.get("CLOAKBROWSER_LICENSE_KEY"))
     extra_args: list[str] = field(default_factory=list)
+    # 浏览器显示在哪块虚拟屏幕（X DISPLAY，如 ":100"）；None 用进程自己的 DISPLAY。12-02：每个平台一块屏幕，互不覆盖。
+    display: Optional[str] = None
 
 
 @dataclass
@@ -34,12 +48,23 @@ class PacingConfig:
     think_max: float = 6.0
     min_interval: float = 0.8
     max_actions_per_minute: int = 18
+    # 11-28 第二批 D：账号每小时、每天最多多少次页面操作（点击、输入、跳转刷新、打开会话、程序滚动列表一段各计 1 次）。
+    # 11-24..27 实测每天 556–1430 次、最忙一小时 404 次。可用环境变量调低，只能更严：超过上限按上限算。
+    max_actions_per_hour: int = field(default_factory=lambda: _env_int("CLOAKUP_MAX_ACTIONS_PER_HOUR", ACTION_BUDGET_CEILING["hour"]))
+    max_actions_per_day: int = field(default_factory=lambda: _env_int("CLOAKUP_MAX_ACTIONS_PER_DAY", ACTION_BUDGET_CEILING["day"]))
+    # 11-28 警告后降强度：账号每小时最多多少次整页跳转（已计入上面的页面操作次数）；只能更严。
+    max_navigations_per_hour: int = field(default_factory=lambda: _env_int("CLOAKUP_MAX_NAVIGATIONS_PER_HOUR", ACTION_BUDGET_CEILING["navigate_hour"]))
     # Dwell after a page load, proportional to the amount of visible text.
     read_chars_per_sec: float = 60.0
     read_min: float = 1.5
     read_max: float = 9.0
     # Chance per dwell slice of an idle mouse drift (people move the mouse while reading).
     idle_move_chance: float = 0.45
+
+    def __post_init__(self) -> None:
+        self.max_actions_per_hour = max(0, min(int(self.max_actions_per_hour), ACTION_BUDGET_CEILING["hour"]))
+        self.max_actions_per_day = max(0, min(int(self.max_actions_per_day), ACTION_BUDGET_CEILING["day"]))
+        self.max_navigations_per_hour = max(0, min(int(self.max_navigations_per_hour), ACTION_BUDGET_CEILING["navigate_hour"]))
 
 
 @dataclass

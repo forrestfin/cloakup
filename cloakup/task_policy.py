@@ -4,13 +4,25 @@ from datetime import datetime,timedelta
 from zoneinfo import ZoneInfo,ZoneInfoNotFoundError
 
 DEFAULT_SCHEDULE={'enabled':True,'timezone':'Asia/Shanghai','weekdays':[0,1,2,3,4],
- 'windows':[{'start':'09:00','end':'12:00'},{'start':'13:30','end':'18:00'}],
- 'work_minutes':50,'rest_min_minutes':5,'rest_max_minutes':10}
+ 'windows':[{'start':'09:00','end':'12:00'},{'start':'13:30','end':'18:00'}]}
+# 11-29 管理员决定去掉：休息由系统统一安排（account_execution.duty_tick），按任务的“连续工作／休息分钟”早已不起作用。
+# 旧配置和旧页面还会带着这三项提交：照常接受，只是不再保存。
+LEGACY_SCHEDULE_KEYS=('work_minutes','rest_min_minutes','rest_max_minutes')
+
+# 11-28 警告后降强度（管理员选定低强度自动）；11-30 管理员把下午起点从 14:00 提前到 13:30：BOSS 账号任务的执行时段上限——工作日 9:30–12:00、13:30–18:00（上海时间），周末不运行。
+# 实际执行时段是任务自己配置的时段与它的交集（boss_window_status），现有任务配置不用改；时段外不操作网站。只能改得更严（更短）。
+BOSS_WINDOW_CEILING_DEFAULT={'enabled':True,'timezone':'Asia/Shanghai','weekdays':[0,1,2,3,4],'windows':[{'start':'09:30','end':'12:00'},{'start':'13:30','end':'18:00'}]}
+BOSS_WINDOW_CEILING=BOSS_WINDOW_CEILING_DEFAULT
+BOSS_WINDOW_REASON='当前不在系统允许的执行时段（工作日 9:30–12:00、13:30–18:00，周末不运行），保留登录资料，不操作网站'
+# 11-30 18:22 管理员为尽快验证猎聘全流程临时放宽到 23:30；12-01 验证结束改回与 BOSS 相同。仍按平台各自取上限（以后可单独调）。
+LIEPIN_WINDOW_CEILING_DEFAULT={'enabled':True,'timezone':'Asia/Shanghai','weekdays':[0,1,2,3,4],'windows':[{'start':'09:30','end':'12:00'},{'start':'13:30','end':'18:00'}]}
+LIEPIN_WINDOW_CEILING=LIEPIN_WINDOW_CEILING_DEFAULT
+LIEPIN_WINDOW_REASON='当前不在系统允许的执行时段（工作日 9:30–12:00、13:30–18:00，周末不运行），保留登录资料，不操作网站'
 
 
 def checked_schedule(value):
  if not isinstance(value,dict):raise ValueError('任务时间窗口必须为对象')
- cfg={**copy.deepcopy(DEFAULT_SCHEDULE),**value}
+ cfg={**copy.deepcopy(DEFAULT_SCHEDULE),**{k:v for k,v in value.items() if k not in LEGACY_SCHEDULE_KEYS}}
  if set(cfg)!=set(DEFAULT_SCHEDULE) or type(cfg['enabled']) is not bool:raise ValueError('任务时间窗口字段不合法')
  try:ZoneInfo(cfg['timezone'])
  except (ZoneInfoNotFoundError,TypeError):raise ValueError('请选择有效时区')
@@ -24,17 +36,16 @@ def checked_schedule(value):
   spans.append((window['start'],window['end']))
  spans.sort()
  if any(b[0]<a[1] for a,b in zip(spans,spans[1:])):raise ValueError('工作时间段不能重叠')
- for k,low,high in [('work_minutes',10,180),('rest_min_minutes',1,60),('rest_max_minutes',1,90)]:
-  if type(cfg[k]) is not int or not low<=cfg[k]<=high:raise ValueError('连续工作与休息分钟数不合法')
- if cfg['rest_min_minutes']>cfg['rest_max_minutes']:raise ValueError('休息最短时间不能大于最长时间')
  cfg['windows']=[{'start':a,'end':b} for a,b in spans]
  return cfg
 
 
 def normalize_config(db,cfg):
  """Normalize operational rules; legacy business fields remain compatibility only."""
- from .job_config import DEFAULT_EXECUTION,EXECUTION_SCHEMA
- from .boss_recommend import checked_filters
+ from .job_config import DEFAULT_EXECUTION,execution_schema,limit_error
+ from .agent_workspace import platform_for
+ from .sourcing_platform import adapter_for
+ checked_filters=adapter_for('boss').recommend.checked_filters  # 推荐筛选条件目前只有 BOSS 一套校验
  from .autonomy import validate_reply
  import jsonschema
  cfg['execution']={**copy.deepcopy(DEFAULT_EXECUTION),**copy.deepcopy(cfg.get('execution',{}))}
@@ -42,8 +53,10 @@ def normalize_config(db,cfg):
  from .followup import limits
  cfg['execution'].update(limits(cfg['execution']))
  if 'execution' not in cfg:raise ValueError('缺少执行策略')
- try:jsonschema.validate(cfg['execution'],EXECUTION_SCHEMA)
- except jsonschema.ValidationError as e:raise ValueError('任务执行策略格式不合法：'+e.message) from e
+ # 12-02 第 3b 批 Task 8：每日首聊上限的最大值按任务所在平台（平台取自 engine）；BOSS 的校验与报错不变。
+ platform=platform_for(cfg.get('engine'))
+ try:jsonschema.validate(cfg['execution'],execution_schema(platform))
+ except jsonschema.ValidationError as e:raise ValueError(limit_error(e,platform) or '任务执行策略格式不合法：'+e.message) from e
  if cfg['execution']['nudge_start_hour']>=cfg['execution']['nudge_end_hour']:raise ValueError('追聊开始时间必须早于结束时间')
  validate_reply(cfg['execution']['resume_receipt_message'],[],[])
  cfg['schedule']=checked_schedule(cfg.get('schedule',{}))
@@ -111,3 +124,29 @@ def window_status(schedule,now=None):
    h,m=map(int,w['start'].split(':'));start=day.replace(hour=h,minute=m,second=0,microsecond=0).timestamp()
    if start>now:starts.append(start)
  return {'allowed':False,'state':'outside_window','reason':'当前不在任务执行时段，保留登录资料，不操作网站','next_at':min(starts) if starts else None}
+
+
+def window_status_for(platform,schedule,now=None):
+ """按平台取执行时段：BOSS 用 BOSS_WINDOW_CEILING，猎聘用 LIEPIN_WINDOW_CEILING（12-01 起与 BOSS 相同）；未登记的平台抛 KeyError。"""
+ return {'boss':boss_window_status,'liepin':liepin_window_status}[platform](schedule,now)
+
+
+def liepin_window_status(schedule,now=None):
+ """猎聘账号任务此刻能否操作网站：与 boss_window_status 同一算法，上限换成 LIEPIN_WINDOW_CEILING。"""
+ return boss_window_status(schedule,now,ceiling=LIEPIN_WINDOW_CEILING,ceiling_reason=LIEPIN_WINDOW_REASON)
+
+
+def boss_window_status(schedule,now=None,*,ceiling=None,ceiling_reason=None):
+ """BOSS 账号任务此刻能否操作网站：任务自己的时段（schedule，None 按默认时段）与 BOSS_WINDOW_CEILING 都放行才放行；
+ 不放行时 next_at 为两者同时放行的最早时刻（永远不相交时为 None）。"""
+ now=time.time() if now is None else now;at=now;reason=None
+ for _ in range(64):
+  own=window_status(schedule,at);cap=window_status(BOSS_WINDOW_CEILING if ceiling is None else ceiling,at)
+  if own['allowed'] and cap['allowed']:break
+  reason=reason or (own['reason'] if not own['allowed'] else ceiling_reason or BOSS_WINDOW_REASON)
+  waits=[s['next_at'] for s in (own,cap) if not s['allowed']]
+  if None in waits:at=None;break
+  at=max(waits)
+ else:at=None
+ if at==now:return {'allowed':True,'state':'open','next_at':None}
+ return {'allowed':False,'state':'outside_window','reason':reason,'next_at':at}

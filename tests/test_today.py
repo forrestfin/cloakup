@@ -137,6 +137,8 @@ def test_waiting_now_counts_conversations_not_messages(env):
     ([{'state': 'open'}], 'running', '运行中'),
     ([{'state': 'outside_window', 'next_at': at('13:30'), 'reason': '当前不在任务执行时段'}], 'outside_window', '等待执行时段'),
     ([{'state': 'resting', 'next_at': at('15:08'), 'reason': '执行器休息中'}], 'resting', '休息中'),
+    # 11-28 第二批 D：页面操作预算用完按“休息中”显示，并写明是页面操作上限和何时继续。
+    ([{'state': 'action_budget_hour', 'next_at': at('15:00'), 'reason': '本小时页面操作已达上限，等到下一个整点'}], 'resting', '休息中'),
     ([{'state': 'release_changed', 'reason': '发布版本已变化，请暂停并恢复任务以绑定新版本'}, {'state': 'open'}], 'blocked', '受阻'),
     ([{'state': 'job_not_validated', 'reason': '该岗位验收已失效，只停这个岗位'}] * 2, 'blocked', '受阻'),
     ([{'state': 'planning', 'reason': '等待任务规划完成'}, {'state': 'open'}], 'blocked', '受阻'),
@@ -151,7 +153,7 @@ def test_status_mapping(env, states, state, label):
     assert (task['state'], task['label']) == (state, label)
     assert task['windows'] == '09:00–12:00、13:30–23:30' and task['in_window'] is True and task['name'] == '寻访任务'
     if state == 'outside_window':assert '13:30' in task['detail'] and task['next_at'] == at('13:30')
-    if state == 'resting':assert '15:08' in task['detail']
+    if state == 'resting':assert ('15:08' in task['detail']) if states[0]['state'] == 'resting' else ('页面操作' in task['detail'] and '15:00' in task['detail'])
     if state == 'blocked':assert task['detail'] == states[0]['reason']
 
 

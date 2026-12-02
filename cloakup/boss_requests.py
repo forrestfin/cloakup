@@ -1,28 +1,30 @@
 """Once-only native resume/contact requests. All page/contact data stays local."""
 import asyncio,time,uuid,re
 from . import boss_chat
+from .boss_selectors import inject
 from .sourcing import SourcingError,TERMINAL
+from .account_execution import case_env_kw
 from .action_gateway import ActionLedger,ActionBlocked
 
 BUTTONS={'ask_resume':'求简历','exchange_phone':'换电话','exchange_wechat':'换微信'}
 FIELDS={'ask_resume':'resume','exchange_phone':'phone','exchange_wechat':'wechat'}
-INSPECT_JS=r'''(()=>{
+INSPECT_JS=inject(r'''(()=>{
  const visible=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};
  const path=e=>{const a=[];for(;e&&e.nodeType===1;e=e.parentElement){if(e.id){a.unshift('#'+CSS.escape(e.id));break;}const s=e.parentElement?Array.from(e.parentElement.children).filter(n=>n.tagName===e.tagName):[];a.unshift(e.tagName.toLowerCase()+(s.length>1?':nth-of-type('+(s.indexOf(e)+1)+')':''));}return a.join(' > ')};
  const buttons={};
  for(const [kind,label] of Object.entries({ask_resume:'求简历',exchange_phone:'换电话',exchange_wechat:'换微信'})){
-  const matches=Array.from(document.querySelectorAll('button,a,[role="button"],[class*="btn"]')).filter(e=>visible(e)&&(e.innerText||'').trim()===label&&!e.closest('.message-item,.item-message,.geek-item,[role="dialog"],.dialog,.modal'));
+  const matches=Array.from(document.querySelectorAll('@@requests.button@@')).filter(e=>visible(e)&&(e.innerText||'').trim()===label&&!e.closest('@@chat.message@@,@@chat.row_any@@,@@requests.dialog_short@@'));
   if(matches.length===1){const e=matches[0];buttons[kind]={selector:path(e),enabled:!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&!/(^|[\s-])disabled([\s-]|$)/.test(e.className||'')};}
  }
- const cards=Array.from(document.querySelectorAll('.message-item,.item-message')).filter(e=>!e.querySelector('.message-item,.item-message')).filter(e=>!e.querySelector('.text-content,.message-text')||e.querySelector('.card,.exchange-card,.phone-card,.wechat-card,.resume-card')).map(e=>({id:e.getAttribute('data-mid')||e.getAttribute('data-msgid')||e.id||'',text:(e.innerText||'').trim().slice(0,1000),out:!!e.querySelector('.item-myself')||/(^|\s)(sent|self|mine|right|item-myself)(\s|$)/.test((e.className||'')+' '+(e.parentElement?.className||'')),incoming:!!e.querySelector('.item-friend')||/(^|\s)(received|other|left|item-friend)(\s|$)/.test((e.className||'')+' '+(e.parentElement?.className||''))}));
- const dialogs=Array.from(document.querySelectorAll('[role="dialog"],.dialog,.modal,.dialog-wrap,.dialog-container')).filter(e=>visible(e)&&!e.querySelector('[role="dialog"],.dialog,.modal,.dialog-wrap,.dialog-container'));
+ const cards=Array.from(document.querySelectorAll('@@chat.message@@')).filter(e=>!e.querySelector('@@chat.message@@')).filter(e=>!e.querySelector('@@requests.message_text@@')||e.querySelector('@@requests.card@@')).map(e=>({id:e.getAttribute('data-mid')||e.getAttribute('data-msgid')||e.id||'',text:(e.innerText||'').trim().slice(0,1000),out:!!e.querySelector('@@chat.message_out@@')||/(^|\s)(sent|self|mine|right|item-myself)(\s|$)/.test((e.className||'')+' '+(e.parentElement?.className||'')),incoming:!!e.querySelector('@@chat.message_in@@')||/(^|\s)(received|other|left|item-friend)(\s|$)/.test((e.className||'')+' '+(e.parentElement?.className||''))}));
+ const dialogs=Array.from(document.querySelectorAll('@@requests.dialog@@')).filter(e=>visible(e)&&!e.querySelector('@@requests.dialog@@'));
  const confirmations={};
  for(const [kind,word] of Object.entries({ask_resume:'简历',exchange_phone:'电话',exchange_wechat:'微信'})){
   const matches=dialogs.filter(e=>(e.innerText||'').includes(word)&&!/购买|支付|充值|开通|消耗|扣除/.test(e.innerText||''));
-  if(matches.length===1){const buttons=Array.from(matches[0].querySelectorAll('button,a,[role="button"],[class*="btn"]')).filter(e=>visible(e)&&!e.disabled&&/^(确定|确认|发送|发送请求|确认交换|立即交换|交换电话|交换微信|索要简历|求简历)$/.test((e.innerText||'').trim()));if(buttons.length===1)confirmations[kind]={selector:path(buttons[0])};}
+  if(matches.length===1){const buttons=Array.from(matches[0].querySelectorAll('@@requests.button@@')).filter(e=>visible(e)&&!e.disabled&&/^(确定|确认|发送|发送请求|确认交换|立即交换|交换电话|交换微信|索要简历|求简历)$/.test((e.innerText||'').trim()));if(buttons.length===1)confirmations[kind]={selector:path(buttons[0])};}
  }
  return {buttons,cards,confirmations};
-})()'''
+})()''')
 
 async def inspect(session):return await boss_chat.evaluate(session,INSPECT_JS)
 
@@ -87,6 +89,10 @@ def available(case,person,observed):
   if observed.get('buttons',{}).get(kind,{}).get('enabled'):result[kind]='通过平台'+BUTTONS[kind]+'按钮发起一次申请；等待同意，实际资料到达才计入结果'
  return result
 
+# 一次资料申请最多的页面点击数（申请、确认）。
+REQUEST_ACTIONS=2
+
+
 async def execute(manager,job,session,case,person,kind):
  if kind not in BUTTONS:raise SourcingError('未知资料申请动作')
  await manager.checkpoint(job)
@@ -95,13 +101,16 @@ async def execute(manager,job,session,case,person,kind):
  fresh=manager.cases.load(case['id']);person=manager.cases.candidate(fresh,person['id'])
  from .autonomy import intent_labels
  if not fresh.get('autonomy',{}).get('enabled') or fresh.get('config_revision')!=case.get('config_revision'):return 'blocked'
- if job.get('account_runner') and not manager.account_execution.can_send(case['id']):return 'blocked'
+ if job.get('account_runner') and not manager.account_execution.can_send(case['id'],**case_env_kw(case)):return 'blocked'
  if person.get('inbox') and any(x in intent_labels(person['inbox'][-1]['text']) for x in ('decline','later')):return 'blocked'
  reconcile(manager.cases,fresh,person,controls)
  if kind not in available(fresh,person,controls):return 'not_available'
  from .receipt_policy import continuation
  has_unknown=any(m['status'] in ('sending','delivery_unknown') for m in person.get('outbox',[]))
  if has_unknown and kind not in continuation(person,snapshot):return 'blocked'
+ # 11-28 二批终审：申请最多两次点击（申请、确认）。开始前本小时和今天都要够这两次，免得点了申请却因预算点不了确认。
+ headroom=getattr(session,'page_budget_headroom',None)
+ if headroom and not headroom(REQUEST_ACTIONS):return 'blocked'
  # The old send lease remains locked. A distinct, explicitly requested contact
  # exchange uses its own lease and can never authorize another text send.
  resource='candidate:'+person['id']+':platform-request'
@@ -116,7 +125,7 @@ async def execute(manager,job,session,case,person,kind):
   current_snapshot=await boss_chat.read_conversation(session,**person['conversation'])
   latest=manager.cases.load(case['id']);p=manager.cases.candidate(latest,person['id'])
   if not latest.get('autonomy',{}).get('enabled') or latest.get('config_revision')!=case.get('config_revision') or p['status'] in TERMINAL:raise SourcingError('申请授权或状态已变化')
-  if job.get('account_runner') and not manager.account_execution.can_send(case['id']):raise SourcingError('岗位已暂停')
+  if job.get('account_runner') and not manager.account_execution.can_send(case['id'],**case_env_kw(case)):raise SourcingError('岗位已暂停')
   if any(m['status'] in ('sending','delivery_unknown') for m in p.get('outbox',[])) and kind not in continuation(p,current_snapshot):raise SourcingError('后续意向已变化，保留旧消息防重发保护')
   current=await inspect(session);button=current.get('buttons',{}).get(kind)
   if not button or not button['enabled']:raise SourcingError('申请按钮不可用')
@@ -134,13 +143,14 @@ async def execute(manager,job,session,case,person,kind):
     await boss_chat.read_conversation(session,**person['conversation'])
     latest=manager.cases.load(case['id'])
     if latest.get('config_revision')!=case.get('config_revision') or not latest.get('autonomy',{}).get('enabled'):raise SourcingError('确认前授权发生变化')
-    if job.get('account_runner') and not manager.account_execution.can_send(case['id']):raise SourcingError('确认前任务已暂停')
+    if job.get('account_runner') and not manager.account_execution.can_send(case['id'],budget=False,**case_env_kw(case)):raise SourcingError('确认前任务已暂停')
     now=(await inspect(session)).get('confirmations',{}).get(kind)
     if now!=confirmation:raise SourcingError('申请确认框已变化')
     loc=session.page.locator(now['selector'])
     if await loc.count()!=1:raise SourcingError('申请确认按钮不唯一')
     await asyncio.wait_for(loc.click(timeout=5000),timeout=12)
-   await session._act('click',confirm)
+   # 确认是收尾已经点出去的申请：照常计数，不被页面预算拦下（与发送后的回执滚动相同）。
+   await (getattr(session,'act_exempt',None) or session._act)('click',confirm)
   for _ in range(3):
    await boss_chat.read_conversation(session,**person['conversation']);current=await inspect(session)
    latest=manager.cases.load(case['id']);p=manager.cases.candidate(latest,person['id']);reconcile(manager.cases,latest,p,current)

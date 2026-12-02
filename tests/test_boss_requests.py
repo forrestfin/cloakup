@@ -89,3 +89,58 @@ def test_resume_only_default_disables_optional_contact_requests():
  assert set(available(c,p,controls()))=={'ask_resume'}
  p['resumes']=['actual-file']
  assert not available(c,p,controls())
+
+
+def _request_world(tmp_path,monkeypatch,*,confirm=True):
+ from cloakup.sourcing import CaseStore
+ import cloakup.boss_requests as br
+ store=CaseStore(tmp_path);c=store.create('https://www.zhipin.com/web/chat/job/edit?encryptId=j')
+ store.bind_job(c,{'title':'岗位','requirements':'要求'});store.set_autonomy(c,True,source='test');c['execution']={'request_contacts':True}
+ p=store.add_candidate(c,'person','https://www.zhipin.com/web/chat/index',{'summary':'招聘经历'})
+ p['conversation']={'chat_id':'12-0','receiver':'甲','job_title':'岗位'};store.receive(c,p['id'],'hi','你好');store.save(c)
+ calls=[]
+ class Locator:
+  def __init__(self,sel):self.sel=sel
+  async def count(self):return 1
+  async def click(self,**kw):calls.append(self.sel)
+ async def checkpoint(*a):pass
+ async def read(*a,**kw):return {'valid':True,'messages':[]}
+ async def inspect(*a):
+  o=controls();o['buttons']['exchange_phone']['selector']='#request'
+  if calls==['#request'] and confirm:o['confirmations']={'exchange_phone':{'selector':'#confirm'}}
+  if '#confirm' in calls or (calls and not confirm):o['cards']=[{'id':'receipt','text':'请求交换电话','out':True}]
+  return o
+ monkeypatch.setattr(br,'inspect',inspect);monkeypatch.setattr(br.boss_chat,'read_conversation',read)
+ return br,store,c,p,calls,NS(cases=store,checkpoint=checkpoint)
+
+
+async def test_two_click_request_needs_room_for_both_clicks_before_starting(tmp_path,monkeypatch):
+ # 11-28 二批终审：申请是“申请 + 确认”两次点击。预算只够一次时原来会点出申请、确认被拦，留下一个结果不明的申请。现在开始前不够两次就不占位、不点击。
+ br,store,c,p,calls,manager=_request_world(tmp_path,monkeypatch)
+ asked=[]
+ class Session:
+  page=NS(locator=lambda sel:None)
+  def page_budget_headroom(self,need):asked.append(need);return False
+  async def _act(self,kind,fn):return await fn()
+ assert await br.execute(manager,{'id':'run'},Session(),c,p,'exchange_phone')=='blocked'
+ assert asked==[2] and calls==[] and not store.candidate(store.load(c['id']),p['id']).get('platform_actions')
+
+
+async def test_confirm_click_that_completes_a_started_request_is_not_refused_by_the_budget(tmp_path,monkeypatch):
+ # 11-28 二批终审：申请已点出去，确认点击是收尾，和发送后的回执滚动一样照常计数但不被预算拦下。
+ from cloakup.account_execution import ActionBudgetExhausted
+ br,store,c,p,calls,manager=_request_world(tmp_path,monkeypatch)
+ class Locator:
+  def __init__(self,sel):self.sel=sel
+  async def count(self):return 1
+  async def click(self,**kw):calls.append(self.sel)
+ exempt=[]
+ class Session:
+  page=NS(locator=lambda sel:Locator(sel))
+  def page_budget_headroom(self,need):return True
+  async def _act(self,kind,fn):
+   if calls:raise ActionBudgetExhausted('hour',9e9)  # 申请点出去后预算刚好用完
+   return await fn()
+  async def act_exempt(self,kind,fn):exempt.append(kind);return await fn()
+ assert await br.execute(manager,{'id':'run'},Session(),c,p,'exchange_phone')=='verified_request'
+ assert calls==['#request','#confirm'] and exempt==['click']

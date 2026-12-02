@@ -237,7 +237,7 @@ async def test_forced_heal_skips_the_cooldown(world, monkeypatch):
 async def test_environment_page_check_visits_both_pages_and_returns_to_chat(monkeypatch):
     # 11-24 20:40 沟通页卡在启动页：环境检查实际打开沟通页、推荐牛人页各一次（打开由 heal 自己完成），最后回到沟通页
     seen = []
-    async def heal(session, kind, *, force=False):
+    async def heal(session, kind, *, force=False, **kw):
         seen.append((kind, session.page.url, force));session.page.url = ph.PAGES[kind][0]
         return {'healthy': True, 'reason': None, 'needs_admin': False, 'has_draft': False, **({'healed_by': 'menu_entry'} if kind == 'recommend' else {})}
     navs = []
@@ -251,7 +251,7 @@ async def test_environment_page_check_visits_both_pages_and_returns_to_chat(monk
 
 
 async def test_environment_page_check_never_leaves_a_draft_or_login(monkeypatch):
-    async def heal(session, kind, *, force=False):
+    async def heal(session, kind, *, force=False, **kw):
         return {'healthy': True, 'reason': None, 'needs_admin': False, 'has_draft': True}
     navs = []
     async def navigate(url):navs.append(url)
@@ -269,7 +269,7 @@ async def test_environment_page_check_from_another_page_with_a_draft_does_not_na
 
 async def test_environment_page_check_has_a_time_budget_per_page(monkeypatch):
     # 复审：自愈最坏耗时可能超过环境检查 300 秒上限，每页有时间预算，超时干净地报告并停止
-    async def slow(session, kind, *, force=False):await asyncio.Event().wait()
+    async def slow(session, kind, *, force=False, **kw):await asyncio.Event().wait()
     monkeypatch.setattr(ph, 'heal', slow);monkeypatch.setattr(ph, 'PAGE_CHECK_SECONDS', 0.01)
     navs = []
     async def navigate(url):navs.append(url)
@@ -292,3 +292,44 @@ async def test_exhausted_record_lists_the_steps_actually_taken(world):
     b.manager = NS(db=NS(put=lambda kind, ident, doc: saved.update({ident: doc})));world.install(b)
     result = await ph.heal(b, 'chat')
     assert result['steps'] == ['reload', 'reload', 'tab_reset', 'menu_entry'] and saved['boss']['steps'] == result['steps']
+
+
+# ---- 11-28 第一批 D 修正轮 1。页面检查把“操作过于频繁／环境存在异常／账号存在异常”混进 challenge（平台要求验证），
+# 暂停中的自愈等提示消失后就会由系统恢复任务。改为单独的 risk_notice：命中即走平台风险提示即停。 ----
+def test_health_probe_reports_risk_notice_apart_from_captcha():
+    from cloakup.access import RISK_NOTICES
+    challenge = ph.HEALTH_JS.split('challenge:')[1]
+    assert all(t not in challenge for t in RISK_NOTICES) and 'risk_notice:' in ph.HEALTH_JS and all(t in ph.HEALTH_JS for t in RISK_NOTICES)
+    v = ph.verdict('chat', CHAT, [frame(chat_rows=20, risk_notice='操作过于频繁')])
+    assert v['reason'] == 'platform_risk_notice' and v['needs_admin'] and v['notice'] == '操作过于频繁'
+
+
+async def test_heal_stops_the_task_on_a_risk_notice_instead_of_reporting_verification(world):
+    from cloakup.access import PlatformRiskNotice
+    stops = []
+    b = Browser([[frame(chat_rows=20, risk_notice='环境存在异常')]]);world.install(b)
+    b.job = {'id': 'run'};b.manager = NS(platform_risk_stop=lambda job, notice, **kw: stops.append((job['id'], notice)))
+    with pytest.raises(PlatformRiskNotice):await ph.heal(b, 'chat', force=True)
+    assert stops == [('run', '环境存在异常')] and b.navs == 0 and b.reset == 0
+
+
+async def test_risk_notice_after_a_tab_reset_or_during_menu_entry_is_not_swallowed(world, monkeypatch):
+    # 11-28 终审：heal 里“重置标签页”“从菜单进入”两步的宽泛 except 把 PlatformRiskNotice 吞成 tab_reset_failed／menu_entry_failed，接着照常自愈。
+    from cloakup.access import PlatformRiskNotice
+    stops = []
+    b = Browser([[frame(text_len=10, loading=True)]], reset_states=[frame(chat_rows=20, risk_notice='操作过于频繁')]);world.install(b)
+    b.job = {'id': 'run'};b.manager = NS(platform_risk_stop=lambda job, notice, **kw: stops.append(notice))
+    with pytest.raises(PlatformRiskNotice):await ph.heal(b, 'chat', force=True)
+    assert stops == ['操作过于频繁'] and b.reset == 1
+    b = Browser([[frame(text_len=10, loading=True)]], reset_states=[frame(text_len=10, loading=True)]);world.install(b)
+    async def menu(session, kind):raise PlatformRiskNotice('账号存在异常')
+    monkeypatch.setattr(ph, '_menu_entry', menu)
+    with pytest.raises(PlatformRiskNotice):await ph.heal(b, 'chat', force=True)
+
+
+def test_flash_hit_from_the_recorder_is_a_risk_notice_with_its_source():
+    # 11-28 外挂警告加固 Fix round 1：记录器取出的词（risk_flash）同样即停，带来源；同时有一般与硬风控时报硬风控。
+    v = ph.verdict('chat', CHAT, [frame(chat_rows=5, editor_count=1, risk_flash='外挂'), frame(risk_notice='操作过于频繁')])
+    assert v['reason'] == 'platform_risk_notice' and v['notice'] == '外挂' and v['source'] == 'flash'
+    v = ph.verdict('chat', CHAT, [frame(chat_rows=5, editor_count=1, risk_notice='操作过于频繁')])
+    assert v['notice'] == '操作过于频繁' and v['source'] == 'surface'

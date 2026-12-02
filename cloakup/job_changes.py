@@ -16,6 +16,7 @@ import uuid
 
 from . import job_members
 from .sourcing import TERMINAL
+from .sourcing_platform import busy_on
 
 KIND='job_change'
 ACTIONS={'add':'加入岗位','withdraw':'撤下岗位','resume':'恢复首聊','remove':'移除岗位','weights':'调整岗位权重','limit':'调整每日首聊总额','must_haves':'更新必须项'}
@@ -71,6 +72,7 @@ def request(manager,task_id,body):
     task=manager.definitions.get(task_id)
     from .scenarios import is_sourcing
     if not is_sourcing(task['config'].get('engine')):raise ValueError('仅寻访任务可以变更岗位')
+    if action=='must_haves' and _exempt(manager,task_id):return _request_exempt_must_haves(manager,task_id,body)
     release,base=_current(manager,task_id);members=_members(base['bundle'])
     member_ids=[m['case_id'] for m in members]
     cid=body.get('case_id') if action not in ('weights','limit') else None
@@ -97,7 +99,11 @@ def request(manager,task_id,body):
         payload={'weights':{k:_weight(v) for k,v in weights.items()}}
     elif action=='limit':
         limit=body.get('limit')
-        if type(limit) is not int or not 0<=limit<=20:raise ValueError('每日首聊总额须为0至20的整数')
+        from .agent_workspace import platform_for
+        from .job_quota import ACCOUNT_DAILY_CAP,limit_ceiling
+        # 12-02 第 3b 批 Task 8：上限按任务所在平台；BOSS 仍是 ACCOUNT_DAILY_CAP，猎聘到级别表最高一级（实际由当前级别压住）。
+        top=limit_ceiling(platform_for(task['config'].get('engine')),ACCOUNT_DAILY_CAP)
+        if type(limit) is not int or not 0<=limit<=top:raise ValueError(f'每日首聊总额须为0至{top}的整数')
         payload={'limit':limit}
     now=time.time()
     record={'id':uuid.uuid4().hex,'task_id':task_id,'action':action,'case_id':cid,'payload':payload,'base_version_id':release['version_id'],'status':'pending','at':now}
@@ -124,14 +130,56 @@ def request(manager,task_id,body):
         return db.get(KIND,record['id'])
     db.put(KIND,record['id'],record)
     # 没有活动运行时没有其他写入方，可以立即生效；否则由执行器在下一轮开始时应用。
-    if not manager.busy():apply_pending(manager)
+    # 11-29 猎聘第 2 批终审 Critical 1：只看该任务所在平台的运行，也只应用该平台的变更。
+    platform=_platform(manager,task_id)
+    if not busy_on(manager,platform):apply_pending(manager,platform=platform)
     return db.get(KIND,record['id'])
+
+
+def _exempt(manager,task_id):
+    from .agent_workspace import task_release_exempt
+    return task_release_exempt(manager.db,task_id)
+
+
+def _request_exempt_must_haves(manager,task_id,body):
+    """11-30 猎聘外联演练 Task 4：只读接入平台的任务本批不过发布门槛（没有版本工作空间）：必须项保存不验收，
+    该平台执行器不在跑就立即生效，在跑就排到它的安全点（apply_pending）；生效时清空 JD 必须项草稿。"""
+    from .job_sourcing import checked_must_haves
+    db=manager.db;cid=body.get('case_id')
+    if not isinstance(cid,str) or not cid:raise ValueError('请选择岗位')
+    if cid not in (manager.definitions.get(task_id)['config'].get('case_ids') or []):raise ValueError('岗位不在任务中')
+    if any(r['task_id']==task_id and r.get('case_id')==cid and r['status'] in OPEN for r in db.list(KIND)):raise ValueError('该岗位已有变更等待生效，请等待完成')
+    record={'id':uuid.uuid4().hex,'task_id':task_id,'action':'must_haves','case_id':cid,'payload':{'must_haves':checked_must_haves(body.get('must_haves'))},'release_exempt':True,'status':'pending','at':time.time()}
+    db.put(KIND,record['id'],record)
+    platform=_platform(manager,task_id)
+    if not busy_on(manager,platform):apply_pending(manager,platform=platform)
+    return db.get(KIND,record['id'])
+
+
+def _apply_exempt_must_haves(manager,record):
+    from .job_sourcing import DRAFTS,raw_profile
+    from .logbook import log
+    # fix round 1：排队到安全点期间情况可能变了，生效前重新核对；不符就由 apply_pending 把这一条记为失败，不写岗位。
+    if not _exempt(manager,record['task_id']):raise ValueError('任务已纳入验证后发布，必须项需走本岗位隔离验收，请重新提交')
+    if record['case_id'] not in (manager.definitions.get(record['task_id'])['config'].get('case_ids') or []):raise ValueError('岗位不在任务中，必须项未生效')
+    case=manager.cases.load(record['case_id']);profile=raw_profile(case)
+    profile.pop(DRAFTS,None);profile['must_haves']=copy.deepcopy(record['payload']['must_haves'])
+    case['job_sourcing']=profile;manager.cases.save(case)
+    record={**record,'status':'applied','applied_at':time.time()};manager.db.put(KIND,record['id'],record)
+    log('state',type='job_change',task_id=record['task_id'],case_id=record['case_id'],action='must_haves',step='applied',actor='admin',reason='job_change:must_haves:release_exempt')
+    return record
+
+
+def _platform(manager,task_id):
+    from .agent_workspace import task_platform
+    return task_platform(manager.db,task_id)
 
 
 def _after_test(manager,ident):
     try:
         settle(manager)
-        if not manager.busy():apply_pending(manager)
+        platform=_platform(manager,manager.db.get(KIND,ident)['task_id'])
+        if not busy_on(manager,platform):apply_pending(manager,platform=platform)
     except Exception:
         from .logbook import log
         log('error',type='job_change',step='settle_failed',job_change_id=ident)
@@ -162,17 +210,18 @@ def _fail(record,reason):
     log('state',type='job_change',task_id=record['task_id'],case_id=record.get('case_id'),action=record['action'],step='failed',actor='admin',reason=record['error'])
 
 
-def apply_pending(manager,params=None):
+def apply_pending(manager,params=None,platform=None):
     """执行器安全点调用：依次应用排队的变更，返回已生效的记录。单条失败只标记该条，不影响执行器。
 
     恢复核验轮次（autopilot.recovery_pass）只读，不应用任何变更。
+    platform：只应用该平台任务的变更（11-29 猎聘第 2 批终审 Critical 1：执行器只在自己平台的安全点写自己平台的岗位与发布）；None 为全部。
     """
     db=getattr(manager,'db',None)
     if db is None or not hasattr(db,'list'):return []
     if params and params.get('inbound_resume_accept'):return []
     settle(manager)
     applied=[]
-    for record in sorted((r for r in db.list(KIND) if r['status']=='pending'),key=lambda r:r['at']):
+    for record in sorted((r for r in db.list(KIND) if r['status']=='pending' and (platform is None or _platform(manager,r['task_id'])==platform)),key=lambda r:r['at']):
         try:applied.append(apply(manager,record))
         except Exception as exc:
             # 已提交的记录不再改写：只有提交前出错（记录仍为 pending）才标记失败。
@@ -183,9 +232,10 @@ def apply_pending(manager,params=None):
 
 def apply(manager,record):
     """基于当前生效版本重新组装并原子提交：发布包、生效版本、任务、受影响岗位、运行中任务的绑定。"""
-    from .agent_workspace import digest,incomplete_validation,runtime_signature,signature,source_digest,source_check_digest,task_digest
+    from .agent_workspace import bundle_platform,digest,incomplete_validation,runtime_signature,signature,source_digest,source_check_digest,task_digest
     from .autonomy import day_key
     from .task_policy import overlay
+    if record.get('release_exempt'):return _apply_exempt_must_haves(manager,record)
     db=manager.db;now=time.time();task_id=record['task_id'];action=record['action'];cid=record.get('case_id')
     release,base=_current(manager,task_id);task=manager.definitions.get(task_id)
     bundle=copy.deepcopy(base['bundle']);cfg=bundle['config'];members=job_members.normalize(copy.deepcopy(cfg))
@@ -227,8 +277,8 @@ def apply(manager,record):
     if action in ('add','must_haves'):
         # 该岗位的验收必须对应应用时的运行时、任务设置与这份岗位快照，并通过与发布相同的门槛。
         covered=test.get('covered') or {}
-        if (covered.get('runtime')!=runtime_signature() or covered.get('task')!=task_digest(bundle) or (covered.get('sources') or {}).get(cid)!=source_check_digest(item)
-                or test.get('signature')!=signature(test['bundle']) or incomplete_validation(test,test['bundle'],[cid])):
+        if (covered.get('runtime')!=runtime_signature(bundle_platform(bundle)) or covered.get('task')!=task_digest(bundle) or (covered.get('sources') or {}).get(cid)!=source_check_digest(item)
+                or test.get('signature')!=signature(test['bundle'],platform=bundle_platform(test['bundle'])) or incomplete_validation(test,test['bundle'],[cid])):
             if action=='must_haves':raise ValueError('验收之后任务设置、岗位资料、执行代码或模型已变化，必须项的验收不再有效，请重新提交必须项')
             raise ValueError('验收之后任务设置、执行代码或模型已变化，新岗位的验收不再有效，请重新发起加入')
     prepared=manager.definitions.save({'expected_revision':task['revision'],'config':copy.deepcopy(cfg)},task_id,validate_only=True)
@@ -253,6 +303,7 @@ def apply(manager,record):
                     if msg['status'] in ('draft','approved'):msg.update(status='stale',approved_fingerprint=None)
         elif c==cid and action=='must_haves':
             case['job_sourcing']={**copy.deepcopy(case.get('job_sourcing') or item['sourcing']),'must_haves':copy.deepcopy(item['sourcing']['must_haves'])}
+            case['job_sourcing'].pop('must_have_drafts',None)  # 11-30 Task 4：保存后的清单生效即清空 JD 必须项草稿
         overlay(case,prepared);case['agent_release_id']=version_id;case['updated_at']=now
         items.append(('case',c,case,db.revision('case',c),True))
     record={**record,'status':'applied','applied_at':now,'version_id':version_id}
@@ -302,14 +353,16 @@ def describe(manager,record):
 
 
 def overview_context(db,cases,day=None):
-    """各任务岗位视图共用的账号级读取（每次状态轮询只做一次）：变更记录、隔离验收状态、执行器任务状态、各岗位与账号当天首聊占位。"""
+    """各任务岗位视图共用的账号级读取（每次状态轮询只做一次）：变更记录、隔离验收状态、执行器任务状态、各岗位与账号当天首聊占位。
+    账号当天已用按平台分开：account_used 是 BOSS 的，platform_used 是各平台的（12-02 猎聘第 3b 批，两个平台各数各的）。"""
     from types import SimpleNamespace
     from .autonomy import day_key
     from .autopilot import daily_attempts
-    from .job_quota import usage_by_case
-    day=day or day_key();store=SimpleNamespace(list=lambda:cases)
+    from .job_quota import case_platform,usage_by_case
+    day=day or day_key();store=SimpleNamespace(list=lambda:cases);usage=usage_by_case(store,[c['id'] for c in cases],day);platform_used={}
+    for c in cases:platform_used[case_platform(c)]=platform_used.get(case_platform(c),0)+usage[c['id']]
     return {'day':day,'changes':db.list(KIND),'tests':{t['id']:t.get('status') for t in db.list('agent_test')},'members':{m['id']:m.get('status') for m in db.list('account_task')},
-            'usage':usage_by_case(store,[c['id'] for c in cases],day),'account_used':daily_attempts(store,'first_contact',day)}
+            'usage':usage,'account_used':daily_attempts(store,'first_contact',day,platform='boss'),'platform_used':platform_used}
 
 
 def overview(db,task,cases,context=None):
@@ -318,9 +371,10 @@ def overview(db,task,cases,context=None):
     验收已结束但还未结算的加入请求（如服务重启中断）显示为 interrupted，不当作仍在验收。额度只对账号执行器里运行或暂停的任务计算；
     没有任务级执行设置的旧任务按各岗位自己的上限执行，只给账号已用。
     """
-    from .agent_workspace import validation_state
-    from .job_quota import ACCOUNT_DAILY_CAP,task_quota
+    from .agent_workspace import platform_for,validation_state
+    from .job_quota import account_cap,task_quota
     ctx=context or overview_context(db,cases)
+    platform=platform_for(task['config'].get('engine'));account_used=ctx['account_used'] if platform=='boss' else (ctx.get('platform_used') or {}).get(platform,0)
     tid=task['id'];by_id={c['id']:c for c in cases}
     def label(cid):return (by_id.get(cid) or {}).get('job',{}).get('label') or cid
     try:release=db.get('agent_release',tid)
@@ -337,9 +391,9 @@ def overview(db,task,cases,context=None):
     except ValueError as exc:return {**view,'error':str(exc)}
     shares=usage=None;quota=None
     if 'execution' not in task['config']:
-        quota={'per_job':True,'account_used':ctx['account_used'],'account_cap':ACCOUNT_DAILY_CAP};usage=ctx['usage']
+        quota={'per_job':True,'account_used':account_used,'account_cap':account_cap(db,platform)};usage=ctx['usage']
     elif ctx['members'].get(tid) in ('running','paused'):
-        quota=task_quota(None,task,ctx['day'],usage=ctx['usage'],account_used=ctx['account_used']);shares,usage=quota.pop('shares'),quota.pop('usage')
+        quota=task_quota(None,task,ctx['day'],usage=ctx['usage'],account_used=account_used,db=db);shares,usage=quota.pop('shares'),quota.pop('usage')
     count=lambda case:sum(p.get('status') not in TERMINAL and bool(p.get('conversation')) and not p.get('alias_of') for p in case['candidates'].values())
     view['jobs']=[{'case_id':m['case_id'],'label':label(m['case_id']),'weight':m['weight'],'outreach':m['outreach'],'share':shares.get(m['case_id'],0) if shares is not None else None,
                    'used':usage.get(m['case_id'],0) if usage is not None else None,'open_conversations':count(by_id[m['case_id']]) if m['case_id'] in by_id else 0,

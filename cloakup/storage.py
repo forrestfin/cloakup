@@ -61,6 +61,11 @@ class Database:
         with self.engine.connect() as c:
             return [copy.deepcopy(r[0]) for r in c.execute(select(documents.c.payload).where(documents.c.kind == kind).order_by(documents.c.updated_at.desc()))]
 
+    def delete(self, kind, key):
+        """删除一条文档（第四批 Task 3：撤销自动换用的页面定位）；返回是否删到了。"""
+        with self.engine.begin() as c:
+            return c.execute(documents.delete().where(documents.c.kind == kind, documents.c.id == key)).rowcount > 0
+
     def put(self, kind, key, payload, *, expected=None, history=False):
         """CAS makes editable configuration revisions safe across HTTP clients."""
         with self.engine.begin() as c:

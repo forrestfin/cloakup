@@ -4,6 +4,7 @@ from .greeting_policy import render
 
 KEYS={'greeting','outreach_terms','recommend_filters','must_haves'}
 MUST_HAVE_SOURCES={'jd','client_feedback'}
+DRAFTS='must_have_drafts'
 
 def checked_must_haves(items):
  if not isinstance(items,list):raise ValueError('岗位必须项需为列表')
@@ -27,8 +28,10 @@ def must_haves_revision(items):
  return hashlib.sha256(json.dumps(sorted([str(v['id']),v['text']] for v in items),ensure_ascii=False).encode()).hexdigest()[:16]
 
 def checked(value,case):
- from .boss_recommend import checked_filters
+ from .sourcing_platform import adapter_for
+ checked_filters=adapter_for('boss').recommend.checked_filters  # 推荐筛选条件目前只有 BOSS 一套校验
  if isinstance(value,dict) and 'must_haves' not in value:value={**value,'must_haves':[]} # 旧版本已发布配置无必须项
+ if isinstance(value,dict) and DRAFTS in value:value={k:v for k,v in value.items() if k!=DRAFTS} # 11-30 Task 4：JD 必须项草稿只在本机岗位里等管理员核对，不进寻访配置与快照
  if not isinstance(value,dict) or set(value)!=KEYS:raise ValueError('岗位寻访配置需包含首聊、职业关键词与推荐条件')
  result=copy.deepcopy(value)
  result['must_haves']=checked_must_haves(result['must_haves'])
@@ -40,16 +43,22 @@ def checked(value,case):
  checked_filters(result['recommend_filters'])
  return result
 
-def resolve(case,legacy=None):
- if case.get('job_sourcing') is not None:return checked(case['job_sourcing'],case)
+def raw_profile(case,legacy=None):
+ """岗位寻访配置原样（不校验）：有 job_sourcing 用它，没有就按旧字段投影。resolve 在此之上做校验；
+ 11-30 Task 4 fix round 1：给猎聘岗位写 JD 必须项草稿时只用它，不在别的平台岗位上跑 BOSS 的首聊、推荐条件校验。"""
+ if case.get('job_sourcing') is not None:return copy.deepcopy(case['job_sourcing'])
  # Explicit compatibility projection only; new task saves never copy job A into B.
  legacy=legacy or {}
- return checked({'greeting':case.get('desired_greeting') or case.get('greeting_draft') or legacy.get('greeting') or case.get('platform_greeting_text',''),
-  'outreach_terms':case.get('execution',{}).get('outreach_terms') or legacy.get('execution',{}).get('outreach_terms',[]),
-  'recommend_filters':case.get('recommend_filters') or legacy.get('recommend_filters',[]),'must_haves':(case.get('job_sourcing') or {}).get('must_haves',[])},case)
+ return {'greeting':case.get('desired_greeting') or case.get('greeting_draft') or legacy.get('greeting') or case.get('platform_greeting_text',''),
+  'outreach_terms':list(case.get('execution',{}).get('outreach_terms') or legacy.get('execution',{}).get('outreach_terms',[])),
+  'recommend_filters':list(case.get('recommend_filters') or legacy.get('recommend_filters',[])),'must_haves':[]}
+
+def resolve(case,legacy=None):
+ return checked(raw_profile(case,legacy),case)
 
 def apply(case,value):
- profile=checked(value,case);case['job_sourcing']=profile
+ profile=checked(value,case);drafts=(case.get('job_sourcing') or {}).get(DRAFTS)
+ case['job_sourcing']={**profile,DRAFTS:drafts} if drafts else profile  # 保存寻访配置不丢未核对的 JD 必须项草稿
  case['desired_greeting']=render(profile['greeting'],case)
  case['recommend_filters']=copy.deepcopy(profile['recommend_filters'])
  case.setdefault('execution',{})['outreach_terms']=copy.deepcopy(profile['outreach_terms'])

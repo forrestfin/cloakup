@@ -173,8 +173,7 @@ def test_preflight_real_checks_with_fake_components(tmp_path,monkeypatch,pages):
     finally:m.close()
 
 
-@pytest.mark.parametrize('target,expected_status,expected_calls',[(1,'succeeded',1),(2,'failed',2)])
-def test_boss_satisfied_goal_does_not_start_more_outreach(tmp_path,monkeypatch,target,expected_status,expected_calls):
+def test_unmanaged_boss_sourcing_run_only_explores_read_only(tmp_path,monkeypatch,target=1):
     monkeypatch.setenv('ANTHROPIC_API_KEY','test')
     m=Workbench(tmp_path)
     c=m.cases.create('https://www.zhipin.com/web/chat/job-list')
@@ -195,13 +194,17 @@ def test_boss_satisfied_goal_does_not_start_more_outreach(tmp_path,monkeypatch,t
         async def close(self):pass
     monkeypatch.setattr('cloakup.autopilot.run_autopilot',autopilot)
     monkeypatch.setattr('cloakup.workbench.WebSession',Browser)
+    # 11-28 警告后降强度 Fix round 1：未托管的寻访运行（旧的持续循环，不经过账号任务的各道闸）不再从运行入口启动；只读探索照常。
+    from cloakup.agent_workspace import StartBlocked
     async def scenario():
-        r=await m.create({'mode':'automation_task','task_id':t['id'],'params':{}})
+        with pytest.raises(StartBlocked) as caught:await m.create({'mode':'automation_task','task_id':t['id'],'params':{}})
+        assert caught.value.code=='account_task_required' and not called
+        r=await m.create({'mode':'automation_task','task_id':t['id'],'params':{'explore_only':True}})
         await m.tasks[r['id']]
-        assert m.jobs[r['id']]['status']==expected_status
+        assert m.jobs[r['id']]['status']=='succeeded'
     try:
         m.call(scenario())
-        assert len(called)==expected_calls and called[0]['read_only'] and not called[0]['new_contacts']
+        assert len(called)==1 and called[0]['read_only'] and not called[0]['new_contacts']
     finally:m.close()
 
 
@@ -305,3 +308,105 @@ def test_task_form_resave_without_members_keeps_weight_and_outreach(tmp_path):
     t=store.save({'config':config(website='https://www.zhipin.com/',engine='boss_sourcing',members=members)})
     again=store.save({'expected_revision':t['revision'],'config':config(website='https://www.zhipin.com/',engine='boss_sourcing',case_ids=['a','b','c'])},t['id'])
     assert again['config']['members']==[*members,{'case_id':'c','weight':1,'outreach':'active'}]
+
+
+@pytest.mark.parametrize('replies,expected,calls',[(['CLOAKUP_OK'],'passed',1),(['OK?','CLOAKUP_OK'],'passed',2),([TimeoutError,'CLOAKUP_OK'],'passed',2),(['OK?','OK?'],'failed',2)])
+def test_preflight_reruns_only_the_model_check_once(tmp_path,monkeypatch,replies,expected,calls):
+    # 11-28 快速测试“模型网关响应”偶发失败 3 次，每次管理员只重跑这一项就通过。改为这一项自动只重跑一次，仍不过才判失败；不重跑其他项。
+    from cloakup.platform import preflight
+    monkeypatch.setenv('ANTHROPIC_API_KEY','test')
+    m=Workbench(tmp_path);seen=[]
+    class Client:
+        async def create(self,**kw):
+            reply=replies[len(seen)];seen.append(kw)
+            if reply is TimeoutError:raise TimeoutError()
+            return SimpleNamespace(content=[SimpleNamespace(type='text',text=reply)])
+    monkeypatch.setattr(m,'model_client',lambda:Client())
+    reuse={k:{'key':k,'title':k,'status':'passed','checked_at':time.time()} for k in ('database','storage','harness','browser','executor','boss_pages')}
+    report={'id':'e'*32,'status':'running','started_at':time.time(),'signature':environment_signature(),'checks':[]}
+    try:
+        m.call(preflight(m,report,reuse=reuse))
+        item=next(c for c in report['checks'] if c['key']=='model')
+        assert report['status']==expected and item['status']==expected and len(seen)==calls
+        assert len([c for c in report['checks'] if c['key']=='model'])==1
+        assert bool(item.get('retried'))==(calls==2)
+        if expected=='failed':assert '已自动重跑一次' in item['detail']
+    finally:m.close()
+
+
+@pytest.mark.real_limits
+@pytest.mark.parametrize('state',['cooldown','rest','ceiling'])
+def test_boss_page_check_opens_nothing_during_cooldown_rest_or_outside_the_ceiling(tmp_path,monkeypatch,state):
+    # 11-28 警告后降强度 Fix round 1：环境检查的“BOSS 页面可用”会打开沟通页、推荐页；冷静期、执行器休息、执行时段上限外（没有时段设置的任务也算）都不打开。
+    import time
+    from cloakup import platform,task_policy as tp
+    import cloakup.account_execution as ae
+    m=Workbench(tmp_path)
+    m.boss_session=SimpleNamespace(page=SimpleNamespace(is_closed=lambda:False,url='https://www.zhipin.com/web/chat/index'),context=SimpleNamespace(pages=[]))
+    opened=[]
+    async def check_pages(session):opened.append(1);return []
+    monkeypatch.setattr('cloakup.page_health.check_pages',check_pages)
+    monkeypatch.setattr(tp,'BOSS_WINDOW_CEILING',{**tp.BOSS_WINDOW_CEILING_DEFAULT,'weekdays':[]} if state=='ceiling' else {'enabled':False})
+    m.account_execution.set_task('task',['case'],'paused')
+    if state=='cooldown':
+        member=m.account_execution.members()[0];member['platform_risk']={'text':'外挂','at':time.time(),'level':'hard'};m.db.put('account_task','task',member)
+    if state=='rest':m.db.put(ae.DUTY,ae.BOSS_ENV,{'id':ae.BOSS_ENV,'rest_until':time.time()+600})
+    try:
+        text=m.call(platform.boss_pages(m))
+        assert not opened and {'cooldown':'冷静期','rest':'休息','ceiling':'执行时段'}[state] in text and '未打开 BOSS 页面' in text
+    finally:m.boss_session=None;m.close()
+
+
+def test_boss_page_check_opens_nothing_while_a_boss_risk_notice_is_unacknowledged(tmp_path,monkeypatch):
+    # 11-29 审阅修复 B1（BOSS 11-28 被警告后）：BOSS 任务因平台风险提示暂停（一般风控，没有冷静期）、管理员还没恢复过时，
+    # 环境检查的“BOSS 页面可用”（自动重启、重启后恢复、自动发布都会带起）原来照样打开沟通页、推荐页。现在不打开，只说明原因；管理员恢复任务后照常检查。
+    # 猎聘成员的风险提示不影响 BOSS 页面检查；已停止的任务不算。
+    import time
+    from cloakup import platform
+    m=Workbench(tmp_path)
+    m.boss_session=SimpleNamespace(page=SimpleNamespace(is_closed=lambda:False,url='https://www.zhipin.com/web/chat/index'),context=SimpleNamespace(pages=[]))
+    opened=[]
+    async def check_pages(session):opened.append(1);return [{'healthy':True,'has_draft':False,'kind':'chat'},{'healthy':True,'has_draft':False,'kind':'recommend'}]
+    monkeypatch.setattr('cloakup.page_health.check_pages',check_pages);monkeypatch.setattr('cloakup.page_health.describe',lambda results:'页面正常')
+    def risk(tid,**kw):
+        m.account_execution.set_task(tid,['case-'+tid],'running',actor='admin',reason='start_or_resume',**kw)
+        m.account_execution.set_task(tid,['case-'+tid],'paused',actor='system',reason='platform_risk_notice',**kw)
+        member=next(x for x in m.account_execution.members() if x['id']==tid);member['platform_risk']={'text':'操作过于频繁','at':time.time(),'level':'general'};m.db.put('account_task',tid,member)
+    try:
+        risk('lp',env='liepin:default')
+        assert m.call(platform.boss_pages(m))=='页面正常' and len(opened)==1  # 只有猎聘成员有风险提示：BOSS 页面检查照常
+        risk('task')
+        text=m.call(platform.boss_pages(m))
+        assert len(opened)==1 and '风险提示' in text and '管理员' in text and '未打开 BOSS 页面' in text
+        m.account_execution.set_task('task',['case-task'],'stopped',actor='admin',reason='stop')
+        assert m.call(platform.boss_pages(m))=='页面正常' and len(opened)==2  # 已停止的任务不会再恢复，不算
+        risk('task2')
+        assert '未打开 BOSS 页面' in m.call(platform.boss_pages(m)) and len(opened)==2
+        time.sleep(0.01);m.account_execution.set_task('task2',['case-task2'],'running',actor='admin',reason='start_or_resume')
+        m.account_execution.set_task('task2',['case-task2'],'paused',actor='admin',reason='pause')
+        assert m.call(platform.boss_pages(m))=='页面正常' and len(opened)==3  # 管理员恢复过：照常检查
+    finally:m.boss_session=None;m.close()
+
+
+# ---- 11-29 猎聘第 2 批 Task 9：任务范围按场景登记的平台比对，不再精确比较主机名。 ----
+def test_scope_matches_by_platform_hosts(tmp_path):
+    store=TaskStore(Database(tmp_path))
+    lp=dict(name='猎聘寻访',scenario='候选人寻访与跟进',goal='持续取得简历',engine='liepin_sourcing',case_ids=['a'*32])
+    first=store.save({'config':{**lp,'website':'https://www.liepin.com/'}})
+    for website in ('https://h.liepin.com/','https://liepin.com/'):
+        with pytest.raises(ValueError,match='同一网站与场景已有任务「猎聘寻访」'):store.save({'config':{**lp,'website':website,'name':'另一个'}})
+    assert TaskStore._scope(first)==TaskStore._scope({'config':{'website':'https://h.liepin.com/x','scenario':'候选人寻访与跟进'}})
+    # 不同平台、不同场景各是一个范围；BOSS 照旧。
+    assert TaskStore._scope(first)!=TaskStore._scope({'config':{'website':'https://www.zhipin.com/','scenario':'候选人寻访与跟进'}})
+    assert TaskStore._scope(first)!=TaskStore._scope({'config':{'website':'https://h.liepin.com/','scenario':'别的场景'}})
+    assert TaskStore._scope({'config':{'website':'https://www.zhipin.com/','scenario':'s'}})==TaskStore._scope({'config':{'website':'https://zhipin.com/','scenario':'s'}})
+    # 没登记的网站仍按主机名精确比较。
+    assert TaskStore._scope({'config':{'website':'https://books.toscrape.com/','scenario':'s'}})!=TaskStore._scope({'config':{'website':'https://www.books.toscrape.com/','scenario':'s'}})
+
+
+def test_import_cases_joins_the_liepin_task_whatever_its_host(tmp_path):
+    # 导入岗位按平台范围找任务：猎聘任务网站写的是 www.liepin.com，场景登记的是 h.liepin.com，也并入同一任务。
+    db=Database(tmp_path);store=TaskStore(db)
+    task=store.save({'config':dict(name='猎聘寻访',website='https://www.liepin.com/',scenario='候选人寻访与跟进',goal='持续取得简历',engine='liepin_sourcing',case_ids=['a'*32])})
+    case={'id':'c'*32,'platform':'liepin','job':{'url':'https://h.liepin.com/job/showlistpage','label':'寻访顾问','snapshot':{'title':'寻访顾问'}}}
+    assert store.import_cases([case])==[] and store.get(task['id'])['config']['case_ids']==['a'*32,'c'*32] and len(db.list('task'))==1

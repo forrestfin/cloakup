@@ -36,10 +36,11 @@ CATEGORIES = {
     'isolation': ('隔离会话暂缓新开聊', 'partial', '到期只读复核通过后自动解除；长期复核不过需管理员核对原会话或允许开聊例外'),
     'outreach': ('岗位推荐页暂无可联系的人', 'auto', '当天不再为该岗位首聊，剩余额度按权重让给其他岗位；次日自动恢复'),
     'outreach_screened': ('岗位本批审阅的人不符合必须项或初筛暂不可用', 'auto', '先让其他岗位开聊，约 30 分钟后再看该岗位；不让出当天额度'),
-    'profile_views': ('打开资料到当天上限', 'auto', '该岗位当天不再打开推荐资料，剩余首聊额度让给其他岗位，次日自动恢复；账号每天合计 80 份，按岗位权重分'),
+    'outreach_pacing': ('首聊每小时上限', 'auto', '每小时首聊不超过 当天额度÷当天执行时段小时数×1.5，且最多 2 次（账号每天最多 8 次），两批之间约隔 15 分钟，被拦后约 10–15 分钟再试；到上限等下一个整点，收件和回复照常；额度没用完也不在傍晚加速'),
+    'profile_views': ('打开资料到当天上限', 'auto', '该岗位当天不再打开推荐资料，剩余首聊额度让给其他岗位，次日自动恢复；账号每天合计 24 份、每批最多 3 份，按岗位权重分'),
     'screening': ('首聊前初筛暂不可用', 'auto', '只放下这一位约 30 分钟，其他候选人照常；持续失败检查模型网关'),
     'outreach_entry': ('开聊入口暂不可用', 'auto', '推荐页没加载出来时先重开一次；仍不行只暂缓开聊约 15 分钟，收件照常'),
-    'page_read': ('沟通页读取超时', 'auto', '按收件间隔重读；连续 3 次才停止本轮'),
+    'page_read': ('沟通页读取超时', 'auto', '按收件间隔重读；单个岗位连续 3 次只放下该岗位约 30 分钟，其他岗位照常；所有岗位都连续 3 次才按页面级问题停止本轮'),
     'profile_changed': ('推荐资料两次打开不一致', 'auto', '放下该候选人、作废未发送草稿，下一批继续'),
     'release_changed': ('发布版本与任务绑定不一致', 'partial', '岗位问答生效时自动换绑；其他发布需暂停并恢复任务'),
     'release': ('部分岗位验收失效', 'manual', '只停失效岗位的发送，其他岗位照常；需在 Agent 工作空间重新验收该岗位'),
@@ -52,18 +53,39 @@ CATEGORIES = {
     'draft': ('发现未发送草稿', 'manual', '检查并处理草稿后继续'),
     'send_aborted': ('点发送前中止', 'auto', '消息一定没发出，记为未发送、删掉自己打的字，下一轮按最新对话重新决定；删不掉时页面检查会暂停任务'),
     'delivery_unknown': ('送达结果未确认', 'manual', '设计上不自动重发；等待回执同步或人工核对'),
-    'decision_held': ('模型决策暂缓', 'auto', '退避后重试；持续失败检查模型网关'),
+    'decision_held': ('模型决策暂缓', 'auto', '退避后重试（约 5 分钟、15 分钟、1 小时、4 小时封顶）；Harness 对未处理来信连续选择等待的同一位候选人连续暂缓满 6 次才生成待办；持续失败检查模型网关'),
     'notification': ('飞书通知未送达', 'partial', '可重试错误自动重试；结果未知不重发，需人工核对'),
-    'task_error': ('任务异常停止', 'manual', '查看错误记录后恢复任务'),
+    'platform_risk': ('平台风险提示', 'manual', '页面出现“操作过于频繁／环境存在异常／账号存在异常”等风险提示（含一闪而过的提示）时立即暂停任务交给管理员，不等提示消失、不自动重启；管理员恢复后当天不再首聊，只收件和回复，次日恢复；“外挂／插件工具／第三方工具／违规／封禁／限制使用”属反自动化类警告，恢复后当天和次日都不首聊'),
+    'task_error': ('任务异常停止', 'partial', '执行器出错后系统自动重启（约 2、5、15、30 分钟后，连续最多 4 次、每天最多 6 次），重启后先只读核对、不重发消息；到上限或登录、验证、草稿、授权类问题需管理员处理后恢复'),
     'job_change': ('岗位变更生效', 'auto', '加入、撤下、移除岗位与调整权重、总额在执行器安全点生效；加入的岗位须先通过本岗位隔离验收，未生效时生成待办'),
+    'outreach_rehearsal': ('首聊演练（只读，停在发送前）', 'auto', '管理员在岗位页登记一批，执行器在安全点做：搜索最多 2 次、打开最多 3 份详情、初筛、Harness 决定后记下，不开聊、不发送；结果在岗位审计里'),
     'browser_errand': ('浏览器代办（读取、绑定 BOSS 岗位）', 'partial', '执行器在执行时段内的安全点一轮做一条，做完回沟通页；单条失败只标记这一条并生成待办，掉登录或平台校验照常停止'),
     'page_health': ('BOSS 页面打不开', 'partial', '执行中自动刷新、重开标签页、从左侧菜单进入；因此暂停的任务在执行时段内按间隔再试（每次暂停最多 6 次、每天每任务最多自动恢复 3 次），页面确认安全后自动恢复并先只读核验原会话；有草稿、掉登录、验证或发布未验收需管理员处理'),
+    'page_advisor': ('页面恢复顾问', 'partial', '固定自愈用尽后，模型只看页面结构（菜单名、弹窗标题与按钮名、区域标签，不含候选人内容），在重载、后退、点已登记菜单、关闭安全弹窗、等待、放弃中选一步，程序核对后执行再复查；每次最多 3 步、每天最多 6 次；用尽或放弃按原规则暂停交给管理员，待办附它的判断与页面结构摘要'),
+    'page_problem': ('登录、验证或草稿暂停后自动继续', 'partial', '因登录失效、平台验证、输入框有未发送文字暂停的任务，管理员在执行浏览器处理好后，系统在执行时段内约每 10 分钟只读检查一次，页面完全正常就自动继续（第一轮只读）；不替人登录、填验证码或动输入框；每次暂停最多查 36 次、每天 72 次，到上限需管理员点继续；猎聘页面上看不懂的弹窗不在此列：系统停止自动检查，只能管理员查看后点继续'),
+    'auto_release': ('代码更新后自动验收发布', 'partial', '只换了执行代码、内容与生效版本一致时，系统自动建草案、跑完整隔离验收、发布并恢复因此暂停的任务（恢复后第一轮只读）；内容有不同、场景失败或同一份代码试满 2 次时交给管理员按原流程处理'),
+    'contact_blocked': ('发出的文字里有联系方式，已拦下未发送', 'manual', '猎聘发给候选人的文字在授权前检查网址、微信号、微博、邮箱、电话号码、QQ 号；命中就不发送、不占发送记录，生成待办（来自事实或常见问题的请管理员改掉，系统生成的稍后重新生成）'),
+    'first_contact_admin': ('猎聘首聊交给管理员代点', 'manual', '猎聘首聊人工阶段：系统逐条核对、Harness 决定联系后不点任何按钮，记下“等管理员代点”并生成待办（候选人编号、开聊职位、打招呼语原文、简历标识与详情页地址），每天最多 1 条，之后不再开首聊批次；管理员在猎聘亲手打一次招呼，系统在“我发起的”里对上后转为已发出，7 天没人处理自动作废'),
+    'contact_setup': ('猎聘开聊弹窗与岗位记录对不上', 'manual', '开聊弹窗里找不到岗位绑定的职位、没有与岗位首聊话术原文全等且唯一的打招呼语、或选好后复核不一致：不点“立即开聊”、关掉弹窗、释放发送占位，当天放下这个岗位的首聊并生成待办；管理员改岗位记录或改回平台，下一次核对通过后自动关闭'),
+    'manual_card': ('候选人发来卡片类消息，转人工', 'manual', '猎聘候选人发来附件、平台卡片或交换电话／微信请求时，系统不自动回复、不点卡片上的按钮，生成待办请人工查看并下载归档或由顾问处理；管理员写说明关闭待办后恢复自动处理'),
+    'outreach_level': ('猎聘首聊额度调整', 'partial', '猎聘每天首聊上限按级别逐步放开：干净的一天（没有风险提示、首聊没有页面级暂停、回执不明不超过 1 条、至少 1 次系统首聊）后升一级，不需要处理；连续两天回执不明超过 1 条退一级并生成待办（已是最低档时不再下调，同样生成待办），请在猎聘“我发起的”里核对这些招呼是否发出；平台风险提示后退回第 1 级（管理员恢复时；没有在运行的任务时当场），不需要处理；管理员只能调低或锁定'),
+    'conversation_origin': ('管理员手动发起的会话不接手', 'auto', '猎聘只接手候选人发起或系统首聊的会话；最早一条是我方发出、本机没有系统发出记录的会话判为管理员手动发起，不回复、不追聊、不索要简历，之后也不再打开，由管理员自己跟进'),
+    'executor_rest': ('执行器定时休息', 'auto', '执行器连续运行约 50 分钟后休息 10–20 分钟，休息期间不读取、不点击、不跳转页面，结束后自动继续；重启不会跳过到点的休息'),
+    'action_budget': ('页面操作上限', 'auto', '账号每小时最多 40 次、每天最多 250 次页面操作（点击、输入、打开或刷新页面、打开会话、程序滚动列表一段各计 1 次，配置只能调低），其中整页跳转（打开网址、刷新、后退）每小时最多 6 次；本小时用完等下一个整点再继续，不生成待办；当天用完当天不再操作页面、生成待办，次日自动关闭；登录、验证和风险提示检查不受限制'),
     'service_restart': ('服务重启', 'partial', '重启后自动核验环境并恢复原先运行的任务；核验不通过时保持暂停并写明原因'),
 }
 FIXABILITY = {'auto': '可自动修复', 'partial': '部分可自动修复', 'manual': '需人工处理'}
 
 # (类别, 结果, 匹配)。匹配为事件 kind 或消息片段，按顺序取第一条命中的规则。
 EVENT_RULES = [
+    ('page_advisor', 'auto_recovered', ('msg', '页面恢复顾问已让')),
+    ('page_advisor', 'stopped', ('msg', '页面恢复顾问未能恢复')),
+    ('page_problem', 'auto_recovered', ('msg', '系统已自动继续任务')),
+    ('page_problem', 'waiting', ('msg', '暂停期间只读检查执行浏览器')),
+    ('page_problem', 'stopped', ('msg', '页面问题暂停已停止自动检查')),
+    ('page_problem', 'waiting', ('msg', '页面问题暂停期间未自动检查：执行代码已更新')),
+    ('page_problem', 'manual', ('msg', '页面问题暂停期间未自动检查')),
+    ('page_problem', 'manual', ('msg', '任务未能自动继续')),
     ('selection', 'auto_recovered', ('msg', '会话选择已恢复')),
     ('selection', 'isolated', ('msg', '已先放下')),
     ('selection', 'paused', ('re', r'恢复核验 \d+/\d+')),
@@ -77,11 +99,30 @@ EVENT_RULES = [
     ('outreach_entry', 'retry', ('msg', '主动开聊入口暂不可用')),
     ('outreach', 'job_exhausted', ('msg', '额度让给其他岗位')),
     ('outreach_screened', 'job_screened_out', ('msg', '先让其他岗位开聊')),
+    ('outreach_pacing', 'waiting', ('msg', '本小时首聊已达上限')),
+    # 11-30 猎聘外联演练终审 Minor 12：演练被暂缓、没做完先归到首聊演练，不算“读取、绑定 BOSS 岗位”的浏览器代办。
+    ('outreach_rehearsal', 'waiting', ('msg', '浏览器代办暂缓：首聊演练')),
+    ('outreach_rehearsal', 'failed', ('msg', '浏览器代办未完成：首聊演练')),
+    # 11-28 二批终审：代办被页面预算暂缓的事件里也带“页面操作已达上限”，先归到浏览器代办。
+    ('browser_errand', 'waiting', ('msg', '浏览器代办暂缓')),
+    ('executor_rest', 'waiting', ('msg', '执行器已连续运行约 50 分钟')),
+    ('action_budget', 'waiting', ('msg', '本小时页面操作已达上限')),
+    ('action_budget', 'waiting', ('msg', '本小时整页跳转已达上限')),
+    ('action_budget', 'waiting', ('msg', '今天的页面操作已达上限')),
+    ('action_budget', 'waiting', ('msg', '页面操作已达上限，本次未点击打招呼')),
+    # 11-29 Fix round 2：开始多步页面操作前余量不够（ActionBudgetExhausted 带 need）的说法。
+    ('action_budget', 'waiting', ('msg', '剩下的页面操作不够')),
     ('profile_views', 'job_exhausted', ('msg', '今天打开资料已到上限')),
     ('screening', 'retry', ('msg', '初筛暂不可用')),
+    ('page_read', 'job_held', ('msg', '只放下该岗位约 30 分钟')),
     ('page_read', 'stopped', ('msg', '连续 3 次读取超时')),
     ('page_read', 'retry', ('msg', '沟通页面读取暂未完成')),
     ('profile_changed', 'skipped', ('msg', '资料在核对时发生变化')),
+    ('auto_release', 'waiting', ('msg', '代码更新后系统开始自动验收')),
+    ('auto_release', 'auto_recovered', ('msg', '代码更新后自动验收通过并已发布')),
+    ('auto_release', 'retry', ('msg', '代码更新后自动验收这次没有完成')),
+    ('auto_release', 'manual', ('msg', '代码更新后自动验收未通过')),
+    ('auto_release', 'manual', ('msg', '系统没有自动验收发布')),
     ('release_changed', 'waiting', ('msg', '发布版本已变化')),
     ('release', 'job_not_validated', ('msg', '部分岗位验收已失效')),
     ('license', 'retry', ('msg', '浏览器授权校验暂未通过')),
@@ -97,8 +138,46 @@ EVENT_RULES = [
     ('send_aborted', 'auto_recovered', ('msg', '本次未点击发送')),
     ('delivery_unknown', 'manual', ('msg', '本次消息回执未核实')),
     ('job_change', 'applied', ('msg', '岗位变更已在安全点生效')),
+    # 12-01 3a 设计 5.3：管理员手动发起的会话不接手（autopilot.ADMIN_MANUAL_SKIPPED），只计入日报。
+    ('conversation_origin', 'admin_manual', ('msg', '管理员手动发起的会话不接手')),
+    # 12-01 3a 设计 5.7：候选人发来卡片类消息转人工（autopilot.CARD_MANUAL_REVIEW）。
+    ('manual_card', 'manual', ('msg', '候选人发来卡片类消息')),
+    # 12-01 3a 设计 5.5：发出文字含联系方式被拦下（autopilot.CONTACT_BLOCKED）。
+    ('contact_blocked', 'manual', ('msg', '发给候选人的文字里有联系方式，本条未发送')),
+    # 12-02 猎聘第 3b 批 Task 5：猎聘首聊（autopilot.GREETING_CONTACT、FIRST_CONTACT_HANDED、CONTACT_SETUP_MISMATCH）。
+    ('contact_blocked', 'manual', ('msg', '首聊招呼语里有联系方式')),
+    ('first_contact_admin', 'manual', ('msg', '猎聘首聊交给管理员代点')),
+    # 12-02 猎聘第 3b 批 Task 6：首聊记录在“我发起的”会话里对上（autopilot.FIRST_CONTACT_MATCHED）。
+    ('first_contact_admin', 'matched', ('msg', '猎聘首聊已在“我发起的”里对上')),
+    ('contact_setup', 'manual', ('msg', '猎聘开聊弹窗与岗位记录对不上')),
+    # 12-02 猎聘第 3b 批 Task 7：首聊级别升降（autopilot.evaluate_outreach_level、OUTREACH_LEVEL_REASONS）；降级的先于升级归类。
+    # 修正轮 1：降级事件以“已生成待办，请核对”结尾（OUTREACH_LEVEL_ENDINGS），升级仍是“不需要处理”。
+    # 修正轮 2：已在第 1 级时额度不再下调（autopilot.OUTREACH_LEVEL_FLOOR），同样生成待办。
+    # 12-02 终审：平台风险提示让级别退回第 1 级（workbench.LEVEL_RESET_EVENT），不需要处理。
+    ('outreach_level', 'reset', ('msg', '首聊额度因平台风险提示退回每天')),
+    ('outreach_level', 'kept_lowest', ('msg', '额度已是最低档')),
+    ('outreach_level', 'lowered', ('msg', '个（连续两天首聊回执不明')),
+    ('outreach_level', 'raised', ('msg', '首聊额度从每天')),
+    # 11-30 猎聘外联演练 Task 6：演练开始一句、结束一句（结束句随浏览器代办完成写出），先于浏览器代办归类。
+    ('outreach_rehearsal', 'started', ('msg', '开始首聊演练')),
+    ('outreach_rehearsal', 'done', ('msg', '演练完成：')),
     ('browser_errand', 'done', ('msg', '浏览器代办已完成')),
     ('browser_errand', 'failed', ('msg', '浏览器代办未完成')),
+    # 11-30 猎聘外联演练 Task 4：读到 JD 后生成必须项草稿，等管理员核对保存并发起规划（browser_errands.DRAFTS_READY）。
+    ('browser_errand', 'manual', ('msg', '条必须项草稿，请在岗位页核对后保存')),
+    # 11-29 Fix round 2：排队的运行轮到时被账号级闸拦下（workbench._execute）。
+    ('platform_risk', 'waiting', ('msg', '这次运行没有开始：没有在 BOSS 上执行：平台反自动化类警告后的冷静期')),
+    ('executor_rest', 'waiting', ('msg', '这次运行没有开始：没有在 BOSS 上执行：执行器休息中')),
+    # 11-29 猎聘第 2 批 Task 9：猎聘的同类事件（workbench 按平台显示名写）。
+    ('platform_risk', 'waiting', ('msg', '这次运行没有开始：没有在 猎聘 上执行：平台反自动化类警告后的冷静期')),
+    ('executor_rest', 'waiting', ('msg', '这次运行没有开始：没有在 猎聘 上执行：执行器休息中')),
+    ('platform_risk', 'manual', ('msg', '当时没有在运行的任务')),
+    ('platform_risk', 'stopped', ('msg', '平台出现风险提示')),
+    ('platform_risk', 'outreach_held', ('msg', '平台风险提示后恢复任务：今天不再首聊')),
+    ('platform_risk', 'outreach_held', ('msg', '平台风险提示后恢复任务：这是反自动化类警告')),
+    ('task_error', 'auto_recovered', ('msg', '系统已自动重启执行器')),
+    ('task_error', 'retry', ('msg', '后自动重启执行器')),
+    ('task_error', 'stopped', ('msg', '已停止自动重启')),
     ('task_error', 'stopped', ('kind', 'error')),
 ]
 
@@ -175,8 +254,10 @@ def _cause_from_history(entry):
         return 'admin'
     if reason.startswith('selection_blocked'):
         return 'selection'
-    if reason.startswith('executor_error'):
+    if reason.startswith('executor_error') or reason == 'auto_restart_exhausted':
         return 'task_error'
+    if reason == 'platform_risk_notice':
+        return 'platform_risk'
     if reason == 'service_restart' or reason.startswith('auto_resume_failed'):
         return 'service_restart'
     return None
@@ -204,7 +285,8 @@ def _pauses(db, start, end, events, now):
                     cause = found[0]
                     break
             quick_pass = False
-            if resumed:
+            # 系统自动重启不是“手动恢复后立刻通过”，不计入。
+            if resumed and resumed_entry.get('reason') != 'auto_restart_after_error':
                 for event in events:
                     if resumed <= event['at'] <= resumed + QUICK_PASS_SECONDS:
                         found = _classify(event)
@@ -460,6 +542,24 @@ def _anomaly_table(events, audit_counts, notifications, pauses, end):
     return rows
 
 
+def _outreach_levels(db, cases, start, end):
+    """12-02 猎聘第 3b 批 Task 7：有级别表的平台（猎聘）当前的首聊级别、每天上限，和当天确认发出的首聊数（系统发出的和管理员按系统记录代点的；回执不明不算）。
+    该平台没有岗位时不出这一行；BOSS 没有级别。级别是生成日报时的现值。"""
+    from . import outreach_level
+    from .job_quota import case_platform
+    from .sourcing_platform import adapter_for, has_adapter
+    rows = []
+    for platform in outreach_level.LEVELS:
+        mine = [c for c in cases if case_platform(c) == platform]
+        if not mine:
+            continue
+        sent = sum(1 for c in mine for p in c['candidates'].values() for m in p.get('outbox', [])
+                   if m.get('intent') == 'first_contact' and m.get('status') == 'sent' and m.get('approval_actor') in ('automation', 'admin_on_behalf') and start <= (m.get('claimed_at') or m.get('sent_at') or 0) < end)
+        rows.append({'platform': platform, 'label': (adapter_for(platform).label if has_adapter(platform) else '') or platform,
+                     'level': outreach_level.current(db, platform), 'daily': outreach_level.limits(db, platform).daily, 'sent': sent})
+    return rows
+
+
 def _batches(events):
     started = submitted = skipped = screened_out = unavailable = 0
     for event in events:
@@ -556,6 +656,7 @@ def build(db, cases, day: date, *, tz=None, now=None):
             'batches': _batches(events),
         },
     }
+    report['outreach_levels'] = _outreach_levels(db, cases, start, end)
     report['conversation'] = _conversation_quality(cases, start, end, tz)
     report['suggestions'] = _suggestions(report)
     return report
@@ -572,13 +673,14 @@ def render_markdown(report):
               f"- 主动开聊 {totals['first_contacts']} 次，其他消息 {totals['messages_sent']} 条，收到来信 {totals['replies']} 条，归档简历 {totals['resumes_archived']} 份",
               f"- 计划执行 {report['window_minutes']} 分钟；任务暂停累计 {paused} 分钟（{len(report['pauses'])} 次）；超过 {IDLE_GAP_MINUTES} 分钟无执行记录的空档累计 {sum(g['minutes'] for g in report['operations']['idle_gaps'])} 分钟",
               f"- 异常 {len(report['anomalies'])} 类，其中需人工处理 {len(manual)} 类；待办新增 {sum(report['todos']['created'].values())} 条，日终未处理 {report['todos']['open_at_end']} 条",
+              *(f"- {row['label']}首聊级别：L{row['level']}（每天上限 {row['daily']}），今日已发 {row['sent']}" for row in report.get('outreach_levels') or []),
               '']
     lines += ['## 异常与自动修复', '']
     if report['anomalies']:
         lines += ['| 异常 | 次数 | 结果 | 能否自动修复 | 造成暂停 | 处理方式 |', '| --- | --- | --- | --- | --- | --- |']
         names = {'auto_recovered': '自动恢复', 'isolated': '只放下单条', 'paused': '暂停任务', 'retry': '重试中', 'stopped': '停止',
                  'outreach_held': '暂缓开聊', 'skipped': '放下该候选人', 'waiting': '等待', 'manual': '待人工', 'kept_unknown': '保留未知', 'failed': '失败', 'job_not_validated': '岗位停发',
-                 'job_exhausted': '当天让出', 'job_screened_out': '暂时让位'}
+                 'job_exhausted': '当天让出', 'job_screened_out': '暂时让位', 'job_held': '放下该岗位', 'started': '开始', 'done': '完成', 'admin_manual': '不接手', 'matched': '已对上', 'raised': '调高', 'lowered': '调低', 'kept_lowest': '已是最低档'}
         for row in report['anomalies']:
             outcomes = '、'.join(f"{names.get(k, k)} {v}" for k, v in row['outcomes'].items())
             pause = f"{row['pauses']} 次 / {row['paused_minutes']} 分钟" if row['pauses'] else '无'

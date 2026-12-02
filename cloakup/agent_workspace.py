@@ -69,26 +69,69 @@ def source_digest(case):
     return digest(value)
 
 
+# 11-28 猎聘第 1 批：发布签名按平台拆分。共用文件改了所有平台都要重新验收；平台文件只影响本平台，改一个网站的适配不使另一个网站的已发布版本失效。
+SHARED_RUNTIME_FILES=('agent_workspace.py','conversation_semantics.py','decision_runtime.py','autonomy.py','communication_policy.py','action_gateway.py','workbench.py','task_policy.py','account_execution.py','facts.py','faq.py','task_planning.py','prompts.py','browser.py','autopilot.py','selection_recovery.py','browser_diagnostics.py','dom_reader.py','executor_check.py','platform.py','scenario_workspace.py','harness_runtime.py','greeting_policy.py','frame_actions.py','job_sourcing.py','screening.py','job_quota.py','page_advisor.py','sourcing_platform.py','contact_filter.py','outreach_level.py')
+# 11-29 猎聘第 2 批 Task 9：猎聘的页面模块，加上 liepin_* 导入闭包里的平台文件：liepin_chat 复用 boss_chat 的列表轮次、滚动与重载闸门，
+# boss_chat 又导入 boss_contact、boss_selectors，boss_contact 导入 boss_recommend（修正轮 1 R2，守卫测试按传递闭包核对）；这些改了猎聘的已发布版本同样失效。
+PLATFORM_RUNTIME_FILES={'boss':('boss_chat.py','boss_contact.py','boss_recommend.py','boss_selectors.py','boss_adapter.py','boss_access.py'),
+    'liepin':('liepin_adapter.py','liepin_access.py','liepin_chat.py','liepin_contact.py','liepin_jobs.py','liepin_probe.py','liepin_readonly.py','liepin_requests.py','liepin_search.py','liepin_search_plan.py','liepin_selectors.py','boss_chat.py','boss_contact.py','boss_selectors.py','boss_recommend.py')}
+
+
+def platform_for(engine):
+    """任务场景（engine）对应的寻访平台，取自 scenarios 登记；通用网页与未登记的场景按 BOSS 签，与拆分前一致。"""
+    from .scenarios import SCENARIOS
+    return (SCENARIOS.get(engine) or {}).get('platform') or 'boss'
+
+
+def _config_platform(config):
+    """任务配置（或发布包里的配置）所属平台：统一走 platform_for；配置缺失或形状不对按 BOSS。"""
+    return platform_for(config.get('engine') if isinstance(config,dict) else None)
+
+
+def bundle_platform(bundle):return _config_platform((bundle or {}).get('config') if isinstance(bundle,dict) else None)
+
+
+def release_exempt(config):
+    """11-29 猎聘第 2 批 Task 9 修正轮 1（控制方裁定 R1）：页面适配只读接入（writes_enabled=False）的平台的任务本批不纳入验证后发布：
+    不自动建 legacy 发布、assert_release_ready 不拦、执行器不按发布版本停岗位。只读安全靠写入硬闸（PlatformWriteDisabled）。
+    12-01 第 3a 批 Task 7：猎聘打开写入（writes_enabled=True）后这项豁免自动失效，猎聘任务走草案、隔离验收与发布。BOSS 与通用网页永远不豁免。"""
+    from .sourcing_platform import adapter_for,has_adapter
+    platform=_config_platform(config)
+    return platform!='boss' and has_adapter(platform) and not adapter_for(platform).writes_enabled
+
+
+def task_release_exempt(db,task_id):
+    try:return release_exempt(db.get('task',task_id)['config'])
+    except (FileNotFoundError,KeyError,TypeError,AttributeError):return False
+
+
+def task_platform(db,task_id):
+    try:return _config_platform(db.get('task',task_id)['config'])
+    except (FileNotFoundError,KeyError,TypeError,AttributeError):return 'boss'
+
+
 @functools.cache
-def runtime_files():
-    """执行文件哈希，每个进程只算一次：运行中的进程执行的就是启动时加载的代码，换代码必然重启。"""
+def runtime_files(platform='boss'):
+    """执行文件哈希（共用 + 该平台文件；没有登记文件的平台只签共用文件），每个进程每个平台只算一次：运行中的进程执行的就是启动时加载的代码，换代码必然重启。"""
     directory=Path(__file__).parent
-    return {name:hashlib.sha256((directory/name).read_bytes()).hexdigest() for name in ('agent_workspace.py','conversation_semantics.py','decision_runtime.py','autonomy.py','communication_policy.py','action_gateway.py','workbench.py','task_policy.py','account_execution.py','facts.py','faq.py','task_planning.py','prompts.py','browser.py','boss_chat.py','autopilot.py','selection_recovery.py','browser_diagnostics.py','dom_reader.py','executor_check.py','platform.py','scenario_workspace.py','harness_runtime.py','greeting_policy.py','frame_actions.py','boss_contact.py','boss_recommend.py','job_sourcing.py','screening.py','job_quota.py')}
+    return {name:hashlib.sha256((directory/name).read_bytes()).hexdigest() for name in SHARED_RUNTIME_FILES+PLATFORM_RUNTIME_FILES.get(platform,())}
 
 
-def runtime_inputs():
+def runtime_inputs(platform='boss'):
     from .client import default_model
     from .communication_policy import COMMUNICATION_POLICY
-    runtime=dict(runtime_files())
+    runtime=dict(runtime_files(platform))
+    # 11-28 第四批 Task 3 修正轮 1（控制方裁定）：系统自动换用的读取类页面定位（boss_selectors.OVERRIDES）不进发布签名与运行时依据，
+    # 否则换用一次全部岗位验收失效、整个账号停下；其追溯靠 logbook、换用待办、load_overrides 的原写法核对与 revert。
     return {'semantics':SEMANTIC_VERSION,'harness':SDK_VERSION,'suite':SUITE_VERSION,'model':default_model(),'gateway':APPROVED_HOST,'policy':COMMUNICATION_POLICY,'runtime':runtime}
 
 
-def signature(bundle,inputs=None):return digest({'bundle':bundle,**(inputs or runtime_inputs())})
+def signature(bundle,inputs=None,platform='boss'):return digest({'bundle':bundle,**(inputs or runtime_inputs(platform))})
 
 
-def runtime_signature():
-    """执行代码、语义/SDK/套件版本、模型、网关与沟通策略：任一变化，所有岗位都要重新验收。"""
-    return digest(runtime_inputs())
+def runtime_signature(platform='boss'):
+    """执行代码（共用 + 该平台文件）、语义/SDK/套件版本、模型、网关与沟通策略：任一变化，该平台所有岗位都要重新验收。"""
+    return digest(runtime_inputs(platform))
 
 
 def task_digest(bundle):
@@ -104,8 +147,45 @@ def source_check_digest(item):
     return digest({k:v for k,v in item.items() if k!='faq'})
 
 
+def content_inputs():
+    """运行时依据里除执行代码哈希以外的部分（模型、网关、沟通策略、语义/SDK/套件版本）：这些变了算内容变化，不自动发布。"""
+    return digest({k:v for k,v in runtime_inputs().items() if k!='runtime'})
+
+
+# 决定候选人看到什么话的代码（提示词、招呼语规则、沟通策略；11-28 二批终审加入对话理解、决策与自主回复里的话术和提示词）：改了算内容变化，新话术上线前须管理员确认原文（CLAUDE.md），不自动发布。
+WORDING_FILES=('prompts.py','greeting_policy.py','communication_policy.py','conversation_semantics.py','decision_runtime.py','autonomy.py','page_advisor.py')
+
+
+def wording_files():return {name:runtime_files()[name] for name in WORDING_FILES}
+
+
 def coverage(bundle):
-    return {'runtime':runtime_signature(),'task':task_digest(bundle),'sources':{item['case_id']:source_check_digest(item) for item in bundle.get('sources',[])}}
+    return {'runtime':runtime_signature(bundle_platform(bundle)),'task':task_digest(bundle),'sources':{item['case_id']:source_check_digest(item) for item in bundle.get('sources',[])},
+            'inputs':content_inputs(),'wording':wording_files()}
+
+
+def runtime_only_change(manager,task_id):
+    """11-28 第二批 A：生效版本与当前状态相比只差执行代码哈希时返回 None（可由系统自动验收发布），否则返回不能自动发布的原因。
+
+    岗位的脱敏信息、事实、FAQ、话术与寻访设置、提示词运行时都取自生效版本（CaseStore.load 覆盖），所以“内容”就是生效版本本身加上
+    运行时另取的部分：验收记录的非代码依据（模型、网关、沟通策略、语义版本）、任务设置、参考计划、岗位 JD。这些与生效版本有任何不同都不自动发布
+    （发布会把生效版本写回，不能借发布改内容）。按当前代码重建的草案与生效版本是否一致，由自动流程建草案后用草案的 changes 核对。"""
+    db=manager.db
+    try:release=db.get('agent_release',task_id);bundle=db.get('agent_bundle',release['version_id'])['bundle']
+    except FileNotFoundError:return '任务还没有生效版本'
+    if release.get('validation')!='passed':return '生效版本没有通过完整隔离验收'
+    try:test=db.get('agent_test',release.get('test_id') or '')
+    except FileNotFoundError:return '找不到生效版本的验收记录'
+    if (test.get('covered') or {}).get('inputs')!=content_inputs():return '模型、网关、沟通策略或语义版本与验收时不同（或验收记录早于自动发布功能）'
+    if (test.get('covered') or {}).get('wording')!=wording_files():return '影响候选人话术的代码（'+'、'.join(WORDING_FILES)+'）与验收时不同，新话术须管理员确认原文后人工发布'
+    if digest(manager.definitions.get(task_id)['config'])!=digest(bundle.get('config')):return '任务设置与生效版本不一致'
+    plan=max((p for p in db.list('plan') if p.get('task_id')==task_id),key=lambda p:p.get('at') or 0,default=None)
+    if plan is not None and plan.get('plan')!=bundle.get('plan'):return '任务当前的参考计划与生效版本不一致'
+    for item in bundle.get('sources',[]):
+        job=manager.cases.load(item['case_id']).get('job') or {}
+        if job.get('snapshot',{}).get('requirements')!=(item.get('job') or {}).get('snapshot',{}).get('requirements'):
+            return '岗位「'+str((item.get('job') or {}).get('label') or item['case_id'])+'」的 JD 与生效版本不一致'
+    return None
 
 
 def incomplete_validation(test,bundle,case_ids=None):
@@ -148,7 +228,7 @@ def validation_state(db,task_id):
     inputs=None;validated=set();shared=False
     for test in db.list('agent_test'):
         if test.get('task_id')!=task_id or not isinstance(test.get('bundle'),dict) or not test.get('signature'):continue
-        inputs=inputs or runtime_inputs();scope=test.get('case_ids')
+        inputs=inputs or runtime_inputs(bundle_platform(bundle));scope=test.get('case_ids')
         try:
             if signature(test['bundle'],inputs)!=test['signature'] or incomplete_validation(test,test['bundle'],scope):continue
             covered=test.get('covered') or {'runtime':current['runtime'],'task':task_digest(test['bundle']),'sources':{item['case_id']:source_check_digest(item) for item in test['bundle'].get('sources',[])}}
@@ -172,8 +252,20 @@ class StartBlocked(ValueError):
 
 
 def assert_release_ready(manager,task_id):
+    if task_release_exempt(manager.db,task_id):return  # R1：只读接入平台的任务本批不过发布门槛（启动处记 release_gate_exempt 日志）
     try:release=manager.db.get('agent_release',task_id)
-    except FileNotFoundError:return  # Internal/CLI legacy task not yet adopted.
+    except FileNotFoundError:
+        # 12-01 3a 终审 C1：只读期间（R1）保存的猎聘任务没有发布记录；打开写入后不能因为还没人读过状态（catalog 建发布）就放行。
+        # 非 BOSS 平台的寻访任务当场纳入验证后发布并拒绝启动；BOSS 与通用网页的旧任务照旧（Internal/CLI legacy task not yet adopted）。
+        from .scenarios import is_sourcing
+        from .sourcing_platform import has_adapter
+        try:engine=manager.db.get('task',task_id)['config']['engine']
+        except (FileNotFoundError,KeyError,TypeError):return
+        platform=task_platform(manager.db,task_id)
+        if platform=='boss' or not has_adapter(platform) or not is_sourcing(engine):return
+        workspace=getattr(manager,'agent_workspace',None)
+        if workspace is not None:workspace.bootstrap(task_id)
+        raise StartBlocked('该任务尚未通过完整隔离验收，请先在 Agent 工作空间验证并发布','release_not_validated')
     if release.get('validation')!='passed':raise StartBlocked('该任务尚未通过完整隔离验收，请先在 Agent 工作空间验证并发布','release_not_validated')
     # 岗位问答派生的版本（tested_version_id）不再单独判定：FAQ 不在验收摘要里，其余内容仍逐项核对。
     bundle,validated,shared=validation_state(manager.db,task_id)
@@ -208,8 +300,16 @@ class SimulationTools:
         return await self.registry.run(name,args,{'authorized':True,'environment':'simulation'})
 
 
+def first_contact_scenario(platform):
+    """12-02 猎聘第 3b 批 Task 8：隔离验收要不要多验“我方打招呼后候选人回复”的场景：按会话发起方准入（origin_gate）且已放开首聊（可写、outreach_enabled）的平台才有
+    这种由系统发起、要单独接手的会话（猎聘）；BOSS 不按发起方准入，场景清单不变。"""
+    from .sourcing_platform import adapter_for,has_adapter
+    if not has_adapter(platform):return False
+    adapter=adapter_for(platform);return bool(adapter.origin_gate and adapter.writes_enabled and adapter.outreach_enabled)
+
+
 def default_fixtures(bundle):
-    cases=[]
+    cases=[];system_initiated=first_contact_scenario(bundle_platform(bundle))
     for item in bundle['sources']:
         cid=item['case_id']
         values=[('greeting','Boss，您好，可以聊聊吗？',['continue']),
@@ -231,6 +331,12 @@ def default_fixtures(bundle):
         # An existing CV must never be requested again, even after an invitation.
         cases.append({'id':cid+':resume_received','case_id':cid,'messages':[{'direction':'in','text':'简历已经发了，谢谢'}],
                       'expected_routes':['continue'],'mandatory':True,'has_resume':True,'pending_resume':False})
+        # 首聊场景（见 first_contact_scenario）：会话最早一条是我方发出的招呼语（岗位绑定的原文，系统只选用不改写），随后候选人回复；
+        # 门槛与候选人先打招呼的 greeting 场景相同（继续交流）。岗位没有招呼语就不会首聊，也就没有这个场景。
+        greeting=str(case_for(bundle,cid).get('desired_greeting') or '').strip() if system_initiated else ''
+        if greeting:
+            cases.append({'id':cid+':first_contact_reply','case_id':cid,'messages':[{'direction':'out','text':greeting},{'direction':'in','text':'您好，可以聊聊'}],
+                          'expected_routes':['continue'],'mandatory':True,'has_resume':False,'pending_resume':False,'system_initiated':True})
     return cases
 
 
@@ -242,6 +348,9 @@ async def simulate_bundle(bundle,fixtures,client,root,disclosure):
     if disclosure:db.put('disclosure_consent',semantics.CONSENT_ID,disclosure)
     manager=NS(db=db,root=root,model_client=lambda:client)
     outcomes=[];tools=SimulationTools()
+    # 12-01 3a 任务 7（设计 5.8）：按任务所属平台模拟可用能力；猎聘的控件取 liepin_requests.inspect 的形状（工具栏上要简历的按钮可点，没有交换联系方式请求）。
+    platform=bundle_platform(bundle)
+    controls={'requests':[],'accepted':False,'contact_requests':[],'contact_accepted':[],'cards':[],'buttons':{'ask_resume':{'enabled':True}},'confirmations':{},'debug':[]} if platform=='liepin' else {'requests':[],'accepted':[],'buttons':{'ask_resume':{'enabled':True}}}
     try:
         for fixture in fixtures:
             try:
@@ -255,11 +364,15 @@ async def simulate_bundle(bundle,fixtures,client,root,disclosure):
                     entry={'external_id':'synthetic-'+str(i),'direction':msg['direction'],'text':msg['text'],'status':'delivered','observed_at':i+1}
                     person['history'].append(entry)
                     if msg['direction']=='in':person['inbox'].append(entry)
+                if fixture.get('system_initiated'):
+                    # 系统发起的会话：与执行器接手时的记录一致（来源 system、有一条已送达的首聊），可用能力按这种会话算。
+                    person['conversation_origin']='system'
+                    person['outbox'].append({'id':'synthetic-first-contact','intent':'first_contact','text':fixture['messages'][0]['text'],'status':'sent','approval_actor':'automation','claimed_at':1,'sent_at':1})
                 record=await semantics.ensure(manager,case,person,{'plan':bundle['plan']} if bundle.get('plan') else None)
                 if not record:raise ValueError('隔离环境缺少已授权的脱敏对话处理配置')
                 person['conversation_semantics']=record
                 snapshot={'fingerprint':'synthetic','messages':person['history']}
-                actions,answer,labels=decisions.capabilities(case,person,snapshot,{'requests':[],'accepted':[],'buttons':{'ask_resume':{'enabled':True}}})
+                actions,answer,labels=decisions.capabilities(case,person,snapshot,controls,platform)
                 proposal=decisions.direct_proposal(actions,answer,labels,person)
                 if proposal is None:
                     proposal,_,_=await decisions.propose(manager,case,person,{'id':'isolated','plan':bundle['plan']},actions,answer,labels,[])
@@ -305,6 +418,7 @@ class AgentWorkspace:
         task=self.m.definitions.get(task_id)
         from .scenarios import is_sourcing
         if not is_sourcing(task['config']['engine']):raise ValueError('版本工作空间仅开放寻访场景')
+        if release_exempt(task['config']):raise ValueError('只读接入平台的任务不纳入验证后发布，没有版本工作空间')
         from .conversation_semantics import SYSTEM
         plans=[p for p in self.m.task_plan_records() if p.get('task_id')==task_id and not p.get('stale')]
         bundle={'config':copy.deepcopy(task['config']),'sources':[source(self.m.cases.load(cid)) for cid in task['config']['case_ids']],
@@ -320,8 +434,9 @@ class AgentWorkspace:
         releases=[]
         for task in self.m.definitions.list():
             from .scenarios import is_sourcing
-            if is_sourcing(task['config']['engine']):releases.append(self.bootstrap(task['id']))
-        return {'agents':AGENTS,'releases':releases,'drafts':self.db.list('agent_draft'),
+            if is_sourcing(task['config']['engine']) and not release_exempt(task['config']):releases.append(self.bootstrap(task['id']))
+        # 11-30：已发布草案不发给页面（库里保留，发布可追溯；已发布内容在版本记录里）。
+        return {'agents':AGENTS,'releases':releases,'drafts':[d for d in self.db.list('agent_draft') if d.get('status')!='published'],
                 'versions':[{k:v for k,v in b.items() if k!='bundle'} for b in self.db.list('agent_bundle')],
                 'sessions':self.db.list('agent_session'),'tests':[{k:v for k,v in r.items() if k not in ('fixtures','result','bundle')}|{'summary':{'passed':sum(x.get('passed',False) for x in r.get('result',{}).get('outcomes',[])),'total':len(r.get('result',{}).get('outcomes',[]))}} for r in self.db.list('agent_test')]}
 
@@ -374,7 +489,7 @@ class AgentWorkspace:
             'related_todo_ids':related_todo_ids if related_todo_ids is not None else old.get('related_todo_ids',[]) if old else [],
             'base_task_revision':old['base_task_revision'] if old else task['revision'],
             'base_source_digests':{**(old['base_source_digests'] if old else {}),**{cid:(old or {}).get('base_source_digests',{}).get(cid) or source_digest(self.m.cases.load(cid)) for cid in set(task['config']['case_ids'])|set(bundle['config']['case_ids'])}},
-            'bundle':bundle,'changes':changes(base['bundle'],bundle),'signature':signature(bundle),'created_at':old['created_at'] if old else now,'updated_at':now}
+            'bundle':bundle,'changes':changes(base['bundle'],bundle),'signature':signature(bundle,platform=bundle_platform(bundle)),'created_at':old['created_at'] if old else now,'updated_at':now}
         self.db.put('agent_draft',record['id'],record,expected=old['revision'] if old else 0,history=True)
         return record
 
@@ -442,7 +557,7 @@ class AgentWorkspace:
     def start_test(self,task_id,body):
         draft=self.db.get('agent_draft',body.get('draft_id'))
         if draft['task_id']!=task_id:raise ValueError('草案不属于该任务')
-        if draft['signature']!=signature(draft['bundle']):raise ValueError('运行时或模型依据已改变，请重新保存草案')
+        if draft['signature']!=signature(draft['bundle'],platform=bundle_platform(draft['bundle'])):raise ValueError('运行时或模型依据已改变，请重新保存草案')
         if not consent(self.m):raise ValueError('请先配置已授权的脱敏招聘对话处理范围')
         fixtures=self.fixtures(draft,body)
         return self._launch(task_id,draft['bundle'],fixtures,body.get('mode','validate'),draft_id=draft['id'],draft_revision=draft['revision'],signature=draft['signature'])
@@ -451,7 +566,7 @@ class AgentWorkspace:
         """增量加入岗位：只跑该岗位的必需验收场景；记录与整单验收同构，由同一门槛（incomplete_validation）判定。"""
         if not consent(self.m):raise ValueError('请先配置已授权的脱敏招聘对话处理范围')
         fixtures=[f for f in default_fixtures(bundle) if f['case_id']==case_id]
-        return self._launch(task_id,bundle,fixtures,'validate',draft_id=None,draft_revision=None,signature=signature(bundle),**refs)
+        return self._launch(task_id,bundle,fixtures,'validate',draft_id=None,draft_revision=None,signature=signature(bundle,platform=bundle_platform(bundle)),**refs)
 
     def _launch(self,task_id,bundle,fixtures,mode,**refs):
         if any(t['task_id']==task_id and t['status'] in ('queued','running') for t in self.db.list('agent_test')):raise ValueError('该任务已有隔离测试，请等待完成')
@@ -478,13 +593,14 @@ class AgentWorkspace:
         draft=self.db.get('agent_draft',body.get('draft_id'));test=self.get_test(body.get('test_id'))
         if draft['task_id']!=task_id or test['task_id']!=task_id or test['draft_id']!=draft['id']:raise ValueError('草案与验证报告不属于同一任务')
         if body.get('expected_revision')!=draft['revision'] or draft['status']=='published':raise ValueError('草案版本已变化或已发布')
-        if test['mode']!='validate' or test['status']!='passed' or test.get('signature')!=signature(draft['bundle']) or test['draft_revision']!=draft['revision']:raise ValueError('必须使用当前草案通过完整验收；单次模拟或重放不能代替发布验证')
+        if test['mode']!='validate' or test['status']!='passed' or test.get('signature')!=signature(draft['bundle'],platform=bundle_platform(draft['bundle'])) or test['draft_revision']!=draft['revision']:raise ValueError('必须使用当前草案通过完整验收；单次模拟或重放不能代替发布验证')
         gap=incomplete_validation(test,draft['bundle'])  # 整单发布：必须覆盖草案全部岗位
         if gap:raise ValueError(gap)
         release=self.bootstrap(task_id);task=self.m.definitions.get(task_id)
         if release['revision']!=draft['base_release_revision'] or task['revision']!=draft['base_task_revision']:raise ValueError('生效版本已更新，请从新版本建立草案并重新验证')
         if any(m['id']==task_id and m['status']=='running' for m in self.m.account_execution.members()):raise ValueError('请先暂停该任务，等待安全点后发布；发布不会自动启动任务')
-        ids=draft['bundle']['config']['case_ids'];owner=self.m.busy()
+        from .sourcing_platform import busy_on
+        ids=draft['bundle']['config']['case_ids'];owner=busy_on(self.m,task_platform(self.db,task_id))  # 只看本任务平台的执行器
         if owner and owner.get('active_case_id') in ids:raise ValueError('执行器尚未到达安全点，请等待当前操作结束')
         if owner and owner.get('task_id')==task_id:raise ValueError('任务仍有活动运行，请先停止并到达安全点')
         for cid,prior in draft['base_source_digests'].items():
@@ -559,7 +675,8 @@ class AgentWorkspace:
             reports=[{'id':t['id'],'mode':t['mode'],'status':t['status'],'summary':[{k:v for k,v in r.items() if k in ('fixture_id','passed','expected_routes','actual_route','action','error')} for r in t.get('result',{}).get('outcomes',[])]} for t in self.db.list('agent_test') if t['draft_id']==draft['id']][:3]
             dialogue=[{k:v for k,v in message.items() if k in ('role','content','tool_result','draft_revision')} for message in session['messages'][-20:]]
             member=next((m for m in self.m.account_execution.members() if m['id']==task_id),None)
-            owner=self.m.busy()
+            from .sourcing_platform import busy_on
+            owner=busy_on(self.m,task_platform(self.db,task_id))
             context={'agent':session['agent'],'allowed_tools':session['context']['tools'],'task_config':{k:({x:y for x,y in v.items() if x!='outreach_terms'} if k=='execution' else v) for k,v in draft['bundle']['config'].items() if k not in ('greeting','recommend_filters')},'facts':facts,'plan':draft['bundle']['plan'],
                      'bound_draft':{k:draft.get(k) for k in ('id','revision','status','base_release_revision','base_task_revision','published_version_id')},
                      'execution_state':{'task_status':member['status'] if member else 'not_started','executor_stage':owner.get('autopilot_stage') if owner else 'not_running',

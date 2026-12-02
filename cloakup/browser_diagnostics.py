@@ -1,3 +1,4 @@
+# BOSS 专用：直接使用 boss_* 页面模块，不经平台适配（猎聘第 2 批再按需拆分）。
 """Explicit, local, read-only probes for an existing task browser.
 
 Never type, save, download resumes or return candidate text. Only the
@@ -10,6 +11,7 @@ import time
 import uuid
 from urllib.parse import urlparse
 from .sourcing import SourcingError
+from .sourcing_platform import busy_on
 
 # 头部结构探针：只返回标签、类名、可见性与“是否等于选中行姓名”等布尔证据，不返回候选人原文。
 HEADER_STRUCTURE_PROBE = r"""(()=>{
@@ -70,6 +72,27 @@ def _exclusive(fn):
     return run
 
 
+def refuse_if_blocked(manager,action):
+    """11-29 Fix round 2：会点击或跳转 BOSS 页面的管理员诊断（选中原失败会话、读招呼语设置、读职位页面）过与单次运行同一道账号级闸
+    （Workbench.boss_run_blocker：硬风控冷静期、执行时段上限、执行器休息）；被拦就不读、不点页面，给出同样的说明。"""
+    blocker=getattr(manager,'boss_run_blocker',None)
+    blocked=blocker('boss_diagnostic') if callable(blocker) else None
+    if not blocked:return
+    from .logbook import log
+    log('state',type='platform_risk_cooldown' if blocked[0]=='platform_risk_cooldown' else 'run_refused',step='run_refused',mode='diagnostic:'+action,actor='admin',reason=blocked[0])
+    raise ValueError(blocked[1])
+
+
+def _hand_over_risk(manager,state):
+    """11-28 外挂警告加固 Fix round 1：诊断读 RECOVERY_GUARD_JS 也会取走一闪提示记录器的缓冲。读到风险提示（当场或记录器取出的）就交给
+    manager.platform_risk_stop（停运行中的执行器；没有就记下并出待办），不只是中止诊断。返回风险词。"""
+    from .access import state_risk
+    notice,source=state_risk(state)
+    stop=getattr(manager,'platform_risk_stop',None)
+    if notice and callable(stop):stop(None,notice,source=source)
+    return notice
+
+
 @_exclusive
 async def inspect(manager, task_id):
     definition=manager.definitions.get(task_id)
@@ -112,7 +135,10 @@ async def inspect(manager, task_id):
                 return result.get('result',{}).get('value')
             await probe('main_world_dom',main_read)
         from .boss_chat import _bound_read, RECOVERY_GUARD_JS,IDENTITY_READER_JS
-        await probe('guarded_recovery_dom',lambda:_bound_read(page,RECOVERY_GUARD_JS),timeout=40)
+        guard=await probe('guarded_recovery_dom',lambda:_bound_read(page,RECOVERY_GUARD_JS),timeout=40)
+        if guard['ok'] and _hand_over_risk(manager,guard.get('value')):
+            report['reason']='platform_risk_notice'  # Fix round 2：交出风险提示后不再继续读页面
+            return report
         for cid in definition['config'].get('case_ids',[]):
             title=manager.cases.load(cid)['job']['label']
             import json
@@ -142,10 +168,11 @@ async def verify_target(manager, task_id):
     from . import boss_chat
     definition=manager.definitions.get(task_id)
     if definition['config']['engine']!='boss_sourcing':raise ValueError('不支持该任务类型')
+    refuse_if_blocked(manager,'verify_existing_target')
     def permitted():
         if any(m['status'] not in ('paused','stopped','completed') for m in manager.account_execution.members()):
             raise ValueError('诊断选择会话前，请暂停该账号全部任务')
-        owner=manager.busy()
+        owner=busy_on(manager,'boss')
         if owner and (not owner.get('account_runner') or owner.get('manual_takeover')):
             raise ValueError('浏览器正被其他操作或管理员接管')
     permitted()
@@ -191,12 +218,15 @@ async def verify_target(manager, task_id):
         async def _act(self,kind,fn):
             if kind!='click':raise ValueError('诊断仅允许选中已有会话')
             permitted()
+            # 11-29 Fix round 2：与其他页面操作一样计入账号页面操作预算；预算用完抛 ActionBudgetExhausted，这次不点。
+            spend=getattr(getattr(manager,'account_execution',None),'spend_action',None)
+            if callable(spend):spend(kind)
             # Keep native CloakBrowser pacing/selection. The production task
             # remains paused; no send/type/navigation capability is exposed.
             async def checked():
                 permitted()
                 guard=await boss_chat._bound_read(page,boss_chat.RECOVERY_GUARD_JS)
-                if guard.get('has_draft') or guard.get('login') or guard.get('challenge'):
+                if guard.get('has_draft') or guard.get('login') or guard.get('challenge') or _hand_over_risk(manager,guard):
                     raise ValueError('存在草稿、登录要求或平台校验，停止诊断选择')
                 return await fn()
             await session.pacer.before_action(kind)
@@ -216,7 +246,7 @@ async def verify_target(manager, task_id):
         return {**result,'verified':False,'stage':'list_identity','reason':'target_identity_changed'}
     guard=await read_probe(boss_chat.RECOVERY_GUARD_JS,'read_page_guard')
     if guard.get('reason')=='page_read_timeout':return guard
-    blocked=next((reason for key,reason in [('has_draft','draft_present'),('login','login_required'),('challenge','verification_required')] if guard.get(key)),None)
+    blocked='platform_risk_notice' if _hand_over_risk(manager,guard) else next((reason for key,reason in [('has_draft','draft_present'),('login','login_required'),('challenge','verification_required')] if guard.get(key)),None)
     if blocked:return {**result,'verified':False,'stage':'guard','reason':blocked}
     try:
         initial=await boss_chat.read_conversation(adapter,**binding,required=False,page=page)
@@ -232,10 +262,10 @@ async def verify_target(manager, task_id):
                       message_count=len(snapshot.get('messages',[])) if snapshot else 0,editor_count=snapshot.get('editor_count') if snapshot else None)
     except Exception as exc:
         result.update(verified=False,stage=getattr(exc,'diagnostics',{}).get('stage','selection'),
-                      reason=getattr(exc,'diagnostics',{}).get('reason','selection_failed'),error_type=type(exc).__name__)
+                      reason=getattr(exc,'diagnostics',{}).get('reason','action_budget' if getattr(exc,'error_code',None)=='action_budget' else 'selection_failed'),error_type=type(exc).__name__)
     result['duration_ms']=round((time.monotonic()-started)*1000)
     if result.get('verified'):
-        owner=manager.busy()
+        owner=busy_on(manager,'boss')
         record=(owner or {}).get('selection_recovery',{}).get(cid)
         if record and set(record.get('failures',[]))=={binding['chat_id']}:
             from .selection_recovery import recovered
@@ -252,6 +282,7 @@ async def greeting_settings(manager,task_id):
     from .greeting_policy import read_settings,render
     task=manager.definitions.get(task_id)
     if task['config']['engine']!='boss_sourcing':raise ValueError('仅支持 BOSS 岗位话术核验')
+    refuse_if_blocked(manager,'read_greeting_settings')
     session=manager.boss_session
     if not manager.browser_alive(session):raise ValueError('请先保留本任务浏览器会话')
     cases=[manager.cases.load(cid) for cid in task['config']['case_ids']]

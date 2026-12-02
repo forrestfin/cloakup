@@ -7,6 +7,7 @@ from cloakup.platform import TaskStore
 from cloakup.account_execution import AccountExecution
 from cloakup.attention import AttentionStore
 from cloakup.planning_dialogue import PlanningDialogue
+from cloakup import boss_chat
 from cloakup.task_planning import generate_boss_plan,planning_signature
 
 @pytest.fixture
@@ -120,7 +121,7 @@ async def test_confirmed_answer_reopens_after_plan_and_resolves_only_on_receipt(
  async def checkpoint(*a):pass
  async def sleep(*a):pass
  m.checkpoint=checkpoint
- monkeypatch.setattr(autopilot.boss_chat,'read_conversation',read);monkeypatch.setattr(autopilot.boss_chat,'send_once',send);monkeypatch.setattr(autopilot.asyncio,'sleep',sleep)
+ monkeypatch.setattr(boss_chat,'read_conversation',read);monkeypatch.setattr(boss_chat,'send_once',send);monkeypatch.setattr(autopilot.asyncio,'sleep',sleep)
  await autopilot.dispatch_reply(m,{'account_runner':True},object(),c,p,snap,next_step(p))
  c=m.cases.load(c['id']);p=c['candidates'][p['id']]
  assert p['outbox'][-1]['text']=='按月结算。' and p['outbox'][-1]['status']=='sent'
@@ -144,7 +145,7 @@ async def _send_with(env,monkeypatch,send):
  async def checkpoint(*a):pass
  async def sleep(*a):pass
  m.checkpoint=checkpoint;m.event=lambda job,kind,text,**kw:events.append(text)
- monkeypatch.setattr(autopilot.boss_chat,'read_conversation',read);monkeypatch.setattr(autopilot.boss_chat,'send_once',send);monkeypatch.setattr(autopilot.asyncio,'sleep',sleep)
+ monkeypatch.setattr(boss_chat,'read_conversation',read);monkeypatch.setattr(boss_chat,'send_once',send);monkeypatch.setattr(autopilot.asyncio,'sleep',sleep)
  await autopilot.dispatch_reply(m,{'account_runner':True},object(),c,p,snap,next_step(p))
  c=m.cases.load(c['id']);return m,c,c['candidates'][p['id']],events
 
@@ -185,3 +186,67 @@ async def test_existing_draft_abort_cools_candidate_down(env,monkeypatch):
  m,c,p,events=await _send_with(env,monkeypatch,send)
  assert p['decision_wait_until']>time.time()+600 and p['decision_wait_revision']==c.get('config_revision',0)
  assert not attempted_on(p['outbox'][-1],day_key(time.time()))
+
+
+async def test_failed_planning_retries_twice_automatically_before_a_todo(env,monkeypatch):
+ # 11-28 第三批 F：规划请求失败直接生成待办“Harness 重规划未完成”（模型偶发失败变成人的工作）。
+ # 改为只重跑模型调用、自动重试 2 次（约 jitter(600)、jitter(1800) 后），都失败才生成待办；重试次数存在请求记录上，不发任何候选人消息。
+ import cloakup.planning_dialogue as pd
+ m,s,c,p,t=env;m.account_execution.set_task(t['id'],[c['id']],'running');clock=[1000.0]
+ monkeypatch.setattr(pd.time,'time',lambda:clock[0]);monkeypatch.setattr(pd,'jitter',lambda x:x)
+ calls=[]
+ async def generate(key,conversation=False):calls.append(key);raise TimeoutError()
+ m.generate_definition_plan=generate
+ def todo():return [x for x in AttentionStore(m.db).reconcile([],[m.cases.load(c['id'])]) if x['kind']=='planning' and x['status']!='resolved']
+ req=await s.submit(t['id'],{'reviewed':True,'message':'先回复问题'});await finish(s)
+ r=m.db.get('planning_request',req['id'])
+ assert r['status']=='failed' and r['retry_at']==1600 and r.get('auto_retries',0)==0 and not todo()
+ assert not m.account_execution.can_send(c['id'])
+ s.resume_due();assert not s.workers and len(calls)==1  # 未到时间不重试
+ clock[0]=1601;s.resume_due();await finish(s)
+ r=m.db.get('planning_request',req['id'])
+ assert r['status']=='failed' and r['auto_retries']==1 and r['retry_at']==1601+1800 and not todo() and len(calls)==2
+ # 重启不丢重试计数与时间
+ s=pd.PlanningDialogue(m);m.planning=s
+ r=m.db.get('planning_request',req['id']);assert r['status']=='failed' and r['retry_at']==3401
+ clock[0]=3402;s.resume_due();await finish(s)
+ r=m.db.get('planning_request',req['id'])
+ assert r['status']=='failed' and r['auto_retries']==2 and not r.get('retry_at') and len(calls)==3
+ todos=todo();assert len(todos)==1 and todos[0]['title']=='Harness 重规划未完成' and '已自动重试 2 次' in todos[0]['detail']
+ clock[0]=99999;s.resume_due();assert not s.workers and len(calls)==3  # 到上限不再自动重试
+ assert not any(x['outbox'] for x in m.cases.load(c['id'])['candidates'].values())
+ async def ok(key,conversation=False):return {'id':'plan','reply':'已更新'}
+ m.generate_definition_plan=ok
+ await s.retry(req['id']);await finish(s)
+ assert m.db.get('planning_request',req['id'])['status']=='succeeded' and not todo()
+
+
+async def test_planning_auto_retry_succeeds_without_a_todo(env,monkeypatch):
+ import cloakup.planning_dialogue as pd
+ m,s,c,p,t=env;clock=[1000.0]
+ monkeypatch.setattr(pd.time,'time',lambda:clock[0]);monkeypatch.setattr(pd,'jitter',lambda x:x)
+ calls=[]
+ async def generate(key,conversation=False):
+  calls.append(key)
+  if len(calls)==1:raise ValueError('网关不可用')
+  return {'id':'plan','reply':'已更新'}
+ m.generate_definition_plan=generate
+ req=await s.submit(t['id'],{'reviewed':True,'message':'先回复问题'});await finish(s)
+ assert not [x for x in AttentionStore(m.db).reconcile([],[c]) if x['kind']=='planning']
+ clock[0]=2000;s.resume_due();await finish(s)
+ assert m.db.get('planning_request',req['id'])['status']=='succeeded'
+ assert len(s.definition(t['id'])['planning_context']['messages'])==2  # 重试不重复写入规划对话
+
+
+async def test_planning_failure_before_the_model_call_still_needs_admin_at_once(env,monkeypatch):
+ # 不是模型调用失败（例如还有消息在等回执）不自动重试，照旧直接生成待办。
+ m,s,c,p,t=env
+ c=m.cases.load(c['id']);c['candidates'][p['id']]['outbox']=[{'id':'x','status':'sending'}];m.cases.save(c)
+ async def sleep(*a):pass
+ import cloakup.planning_dialogue as pd
+ monkeypatch.setattr(pd.asyncio,'sleep',sleep)
+ async def generate(*a,**kw):raise AssertionError('不应调用模型')
+ m.generate_definition_plan=generate
+ req=await s.submit(t['id'],{'reviewed':True,'message':'先回复问题'});await finish(s)
+ r=m.db.get('planning_request',req['id'])
+ assert r['status']=='failed' and not r.get('retry_at') and [x for x in AttentionStore(m.db).reconcile([],[c]) if x['kind']=='planning']

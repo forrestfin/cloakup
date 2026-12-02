@@ -12,6 +12,7 @@ import uuid
 
 from .faq import checked_faq
 from .sourcing import SourcingError, TERMINAL
+from .sourcing_platform import busy_on
 
 KIND = 'faq_application'
 
@@ -76,27 +77,37 @@ def submit(manager, task_id, body):
     todo['history'].append({'at': now, 'action': 'faq_answer_submitted', 'note': '答案已加入岗位常见问题，等待执行器安全点生效'})
     db.put('attention', todo['id'], todo)
     # 没有活动运行时没有其他写入方，可以立即生效；否则由执行器在下一轮开始时应用，避免整份岗位数据互相覆盖。
-    if not manager.busy():apply_pending(manager)
+    # 11-29 猎聘第 2 批终审 Critical 1：只看该任务所在平台的运行（另一平台的执行器不写这个平台的岗位）。
+    platform = _platform(manager, task_id)
+    if not busy_on(manager, platform):apply_pending(manager, platform=platform)
     return db.get(KIND, record['id'])
 
 
-def apply_pending(manager):
-    """执行器安全点调用：依次应用排队的问答。单条失败只标记该条，不影响执行器。"""
+def _platform(manager, task_id):
+    from .agent_workspace import task_platform
+    return task_platform(manager.db, task_id)
+
+
+def apply_pending(manager, platform=None):
+    """执行器安全点调用：依次应用排队的问答。单条失败只标记该条，不影响执行器。
+
+    platform：只应用该平台任务的问答、只纠正该平台岗位的待答指针（执行器只在自己平台的安全点写自己平台的岗位，
+    11-29 猎聘第 2 批终审 Critical 1）；None 为全部（与改造前一致）。"""
     db = getattr(manager, 'db', None)
     if db is None or not hasattr(db, 'list'):return 0
     applied = 0
-    for record in sorted((r for r in db.list(KIND) if r['status'] == 'pending'), key=lambda r: r['at']):
+    for record in sorted((r for r in db.list(KIND) if r['status'] == 'pending' and (platform is None or _platform(manager, r['task_id']) == platform)), key=lambda r: r['at']):
         try:
             apply(manager, record);applied += 1
         except Exception as exc:
             record.update(status='failed', error=str(exc)[:400] or type(exc).__name__, finished_at=time.time())
             db.put(KIND, record['id'], record)
             _mark_todo(db, record, 'failed', '答案未能生效：' + record['error'])
-    realign_owed_questions(manager)
+    realign_owed_questions(manager, platform)
     return applied
 
 
-def realign_owed_questions(manager):
+def realign_owed_questions(manager, platform=None):
     """安全点幂等纠正：待答指针指向旧问题、而最新问题只回过“确认收到”时，改指最新问题，下一轮补答。"""
     from .decision_runtime import restore_owed_answer
     store = getattr(manager, 'cases', None)
@@ -104,6 +115,7 @@ def realign_owed_questions(manager):
     fixed = 0
     try:
         for case in store.list():
+            if platform is not None and (case.get('platform') or 'boss') != platform:continue
             for person in list(case.get('candidates', {}).values()):
                 if person.get('pending_question_id') and restore_owed_answer(store, case, person):fixed += 1
     except Exception:
@@ -143,6 +155,8 @@ def apply(manager, record):
     for p in case['candidates'].values():
         if p.get('pending_question_id') and p.get('status') not in TERMINAL:
             p.pop('conversation_semantics', None);p.pop('harness_decision', None);p.pop('decision_wait_until', None)
+            from .decision_runtime import release_admin_hold
+            release_admin_hold(p)
     record = {**record, 'status': 'applied', 'applied_at': now, 'version_id': version_id}
     items = [('agent_bundle', version_id, version, 0, True),
              ('agent_release', record['task_id'], next_release, db.revision('agent_release', record['task_id']), True),

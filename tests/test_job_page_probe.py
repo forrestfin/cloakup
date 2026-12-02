@@ -206,3 +206,12 @@ async def test_job_list_never_rendering_is_recorded_not_fatal(fake_reads):
     fake_reads['frame_text']=[0]
     report=await probe.read_job_pages(manager(),'t')
     assert fake_reads['capture']['job_list']['settled'] is False and report['completed']
+
+
+@pytest.mark.parametrize('code,text,word',[('platform_risk_cooldown','没有在 BOSS 上执行：平台反自动化类警告后的冷静期（3 个自然日）到 12月1日 24 点结束','冷静期'),
+    ('resting','没有在 BOSS 上执行：执行器休息中（约 9 分钟后结束），休息期间不操作网站，请稍后再试','休息')])
+async def test_refuses_during_the_hard_risk_cooldown_and_the_duty_rest(fake_reads,code,text,word):
+    # 11-29 Fix round 2（I1c）：读职位页面会跳转职位管理页和推荐页，原来只看执行时段，不看硬风控冷静期和执行器休息。
+    m=manager();m.boss_run_blocker=lambda mode:(code,text)
+    with pytest.raises(ValueError,match=word):await probe.read_job_pages(m,'t')
+    assert m.boss_session.navigations==[] and m.boss_session.acts==[]

@@ -19,5 +19,6 @@ def test_daily_new_target_equals_admin_limit(monkeypatch):
     for day in range(30):
         monkeypatch.setattr(ap, 'day_key', lambda now=None, d=day: '2026-11-%02d' % (d + 1))
         for job in ('a', 'b'):
-            assert ap.daily_new_target({'id': job, 'autonomy': {'daily_new_limit': 20}}) == 20
+            # 11-28 警告后降强度：超过账号每天上限 8 的按 8 算。
+            assert ap.daily_new_target({'id': job, 'autonomy': {'daily_new_limit': 20}}) == 8 and ap.daily_new_target({'id': job, 'autonomy': {'daily_new_limit': 5}}) == 5
     assert ap.daily_new_target({'id': 'x', 'autonomy': {'daily_new_limit': 0}}) == 0

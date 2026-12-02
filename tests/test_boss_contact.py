@@ -188,3 +188,38 @@ async def test_explicit_autonomous_policy_removes_only_per_message_confirmation(
     message=store.load(case['id'])['candidates'][c['id']]['outbox'][0]
     assert message['approval_actor']=='automation' and message['status']=='sent'
     assert 'approved_at' not in message and calls.count('contact')==1
+
+
+async def test_manual_first_contact_checks_the_page_budget_before_claiming(setup_case,monkeypatch):
+    # 11-28 二批终审：手动首聊（boss_contact／boss_recommend）原来不核预算就占位，点击被预算拒绝后记成回执未知。现在占位前核对，不够就不占位、不点击。
+    from cloakup.account_execution import ActionBudgetExhausted
+    store,case,c,m,job=setup_case;calls=adapter(monkeypatch,store,case,c,m)
+    room={'ok':True}
+    session=NS(page_budget_headroom=lambda need:room['ok'])
+    def drain(*a):room['ok']=False  # 写招呼语用掉了剩下的预算
+    original=Manager.persist;Manager.persist=lambda self,*a:drain()
+    try:
+        with pytest.raises(ActionBudgetExhausted):await bc.run_first_contact(Manager(store),job,session)
+    finally:Manager.persist=original
+    person=store.load(case['id'])['candidates'][c['id']]
+    assert 'contact' not in calls and person['outbox'][0]['status']=='approved' and person['status']!='delivery_unknown'
+
+
+async def test_budget_refusal_of_the_contact_click_is_a_clean_abort_not_delivery_unknown(setup_case,monkeypatch):
+    # 11-28 二批终审：打招呼点击在 _act 里被预算拒绝时根本没点出去：contact_once 不吞掉它，占位按点击前中止释放，不记回执未知。
+    from cloakup.account_execution import ActionBudgetExhausted
+    async def find(*args, **kwargs): return NS(index=9), None
+    monkeypatch.setattr(bc, '_find', find)
+    class Session:
+        async def click(self, index):raise ActionBudgetExhausted('hour',9e9)
+    with pytest.raises(ActionBudgetExhausted):await bc.BossFirstContact(Session()).contact_once({})
+    store,case,c,m,job=setup_case;calls=adapter(monkeypatch,store,case,c,m)
+    class Refusing:
+        def __init__(self,inner):self.inner=inner
+        def __getattr__(self,name):return getattr(self.inner,name)
+        async def contact_once(self,proof):calls.append('contact');raise ActionBudgetExhausted('hour',9e9)
+    monkeypatch.setattr(bc,'BossFirstContact',lambda session,_f=bc.BossFirstContact:Refusing(_f(session)))
+    result=await bc.run_first_contact(Manager(store),job,object())
+    person=store.load(case['id'])['candidates'][c['id']]
+    assert result['status']=='failed' and '未点击' in result['summary'] and calls.count('contact')==1
+    assert person['outbox'][0]['status']=='stale' and person['outbox'][0]['abort_reason']=='action_budget' and person['status']!='delivery_unknown'

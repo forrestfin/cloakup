@@ -702,3 +702,374 @@ async def test_header_job_mismatch_reports_observed_job_field(monkeypatch):
  monkeypatch.setattr(bc,'evaluate',evaluate)
  with pytest.raises(bc.ChatSelectionUnavailable) as caught:await bc.read_conversation(object(),'12-0','甲','QE工程师')
  assert caught.value.diagnostics['header_jobs']==['QE工程师（已关闭）']
+
+
+async def test_chat_menu_check_stops_on_platform_risk_notice_and_keeps_captcha_as_verification():
+ # 11-28 第一批 D。诊断：频繁提示消失后照常继续。沟通页检查命中风险提示时抛 PlatformRiskNotice（任务即停），不再混成“平台出现校验”。
+ from cloakup.access import PlatformRiskNotice
+ def session(**raw):
+  async def observe(*a,**kw):return NS(url='https://www.zhipin.com/web/chat/index',elements=[],raw=raw)
+  return NS(page=NS(url='https://www.zhipin.com/web/chat/index'),observe=observe)
+ with pytest.raises(PlatformRiskNotice) as caught:await bc._checked_menu(session(risk_notice='账号存在异常'))
+ assert caught.value.notice=='账号存在异常' and not isinstance(caught.value,SourcingError)
+ with pytest.raises(SourcingError,match='平台出现校验'):await bc._checked_menu(session(challenge=['captcha'],text=''))
+
+
+def test_recovery_guard_reports_risk_notice_apart_from_captcha():
+ # 11-28 第一批 D 修正轮 1：沟通页恢复核验不再把风险提示当成“平台要求验证”
+ from cloakup.access import RISK_NOTICES
+ challenge=bc.RECOVERY_GUARD_JS.split('challenge:')[1]
+ assert all(t not in challenge for t in RISK_NOTICES) and 'risk_notice:' in bc.RECOVERY_GUARD_JS
+ assert not bc._unrendered({'risk_notice':'操作过于频繁','editor_count':0,'chat_rows':0})
+
+
+async def test_each_programmatic_list_scroll_step_spends_the_page_budget(monkeypatch):
+ # 11-28 第二批 D（11-27 9 点一小时 404 次操作）：程序滚动列表绕过了 _act 的节奏和计数。现在每滚一段计 1 次，预算用完就不再滚。
+ async def sleep(_):pass
+ monkeypatch.setattr(bc.asyncio,'sleep',sleep)
+ spent=[]
+ session=NS(spend_page_action=lambda kind,**kw:spent.append(kind))
+ seen=iter([False,False,True])
+ scrolled=[]
+ async def scroll(mode):scrolled.append(mode);return {'end':False}
+ async def found():return next(seen)
+ assert await bc._reveal(scroll,found,session)==(True,False)
+ assert spent==['scroll']*3 and len(scrolled)==3
+ class Exhausted(SourcingError):pass
+ def refuse(kind,**kw):raise Exhausted('本小时页面操作已达上限')
+ scrolled.clear()
+ with pytest.raises(Exhausted):await bc._reveal(scroll,found,NS(spend_page_action=refuse))
+ assert not scrolled
+
+
+async def test_page_budget_refusal_before_typing_or_clicking_send_is_a_clean_abort(monkeypatch):
+ # 11-28 第二批 D：页面预算在打字或点发送前用完，_act 根本没执行这一步，消息一定没发出。原来会落到“回执未知”；改为点发送前中止（删掉自己打的字）。
+ from cloakup.account_execution import ActionBudgetExhausted
+ session,before,box,clicks=_abort_world(monkeypatch,'正文',fresh_fp='f')
+ async def refuse_type(kind,fn):raise ActionBudgetExhausted('hour',9e9)
+ typing=NS(**{**vars(session),'_act':refuse_type})
+ with pytest.raises(bc.SendAborted) as caught:
+  await bc.send_once(typing,{'chat_id':'12-0','receiver':'甲','job_title':'岗位'},'正文',before)
+ assert caught.value.reason=='action_budget' and not caught.value.typed and box['value']=='' and clicks==[]
+ session,before,box,clicks=_abort_world(monkeypatch,'正文',fresh_fp='f')
+ async def refuse_click(index):raise ActionBudgetExhausted('hour',9e9)
+ session.click=refuse_click
+ with pytest.raises(bc.SendAborted) as caught:
+  await bc.send_once(session,{'chat_id':'12-0','receiver':'甲','job_title':'岗位'},'正文',before)
+ assert caught.value.reason=='action_budget' and caught.value.typed and caught.value.cleared and box['value']==''
+
+
+async def test_send_needs_room_for_typing_and_clicking_before_it_types(monkeypatch):
+ # 11-28 二批终审：页面预算只剩 1 次时原来会照常输入，再在授权核对处中止并记成 not_authorized。现在不够输入加点发送两次就不输入，记 action_budget。
+ session,before,box,clicks=_abort_world(monkeypatch,'正文',fresh_fp='f')
+ asked=[];session.page_budget_headroom=lambda need:asked.append(need) or False
+ with pytest.raises(bc.SendAborted) as caught:
+  await bc.send_once(session,{'chat_id':'12-0','receiver':'甲','job_title':'岗位'},'正文',before)
+ assert caught.value.reason=='action_budget' and not caught.value.typed and box['value']=='' and clicks==[] and asked==[2]
+
+
+async def test_pre_send_refusal_after_typing_used_the_last_action_is_labelled_action_budget(monkeypatch):
+ # 11-28 二批终审：输入用掉最后一次预算，授权核对（can_send 含预算）拒绝时按预算中止，不记成 not_authorized。
+ session,before,box,clicks=_abort_world(monkeypatch,'正文',fresh_fp='f')
+ left={'n':2}
+ async def act(kind,fn):left['n']-=1;await fn()
+ session._act=act;session.page_budget_headroom=lambda need:left['n']>=need
+ def refuse():raise SourcingError('岗位任务已暂停，未点击发送')
+ with pytest.raises(bc.SendAborted) as caught:
+  await bc.send_once(session,{'chat_id':'12-0','receiver':'甲','job_title':'岗位'},'正文',before,pre_send=lambda:(left.update(n=0),refuse()))
+ assert caught.value.reason=='action_budget' and caught.value.typed and clicks==[]
+
+
+# ---- 11-28 第三批 A/B：一轮只读一次列表、滚动只做一遍 ----
+
+def _list_world(monkeypatch,pages,*,end_at=None):
+ """虚拟列表：pages[i] 是滚到第 i 屏时 DOM 里的行；记录每次读行和每次滚动。"""
+ state={'pos':0};log=[]
+ end_at=len(pages)-1 if end_at is None else end_at
+ async def observation(session):return NS(raw={'text':''})
+ async def evaluate(session,expr):
+  if expr==bc.ROWS_JS:log.append('rows');return [dict(r) for r in pages[min(state['pos'],len(pages)-1)]]
+  if expr.startswith('((mode)'):
+   mode=expr.rsplit('(',1)[1].rstrip(')')
+   if mode=='"top"':state['pos']=0
+   elif mode=='"next"':state['pos']+=1
+   else:state['pos']=int(mode)//100
+   log.append(('scroll',mode));return {'moved':True,'end':state['pos']>=end_at,'via':'container','pos':state['pos']*100}
+  return None
+ async def sleep(_):pass
+ monkeypatch.setattr(bc,'_observation',observation);monkeypatch.setattr(bc,'evaluate',evaluate);monkeypatch.setattr(bc.asyncio,'sleep',sleep)
+ return state,log
+
+
+async def test_four_jobs_in_one_round_read_and_scroll_the_shared_list_once(monkeypatch):
+ # 11-28 诊断：4 个岗位各扫一遍同一份列表（约每 120 秒一轮），各自从顶部滚出自己要的会话。
+ # 现在一轮只读一次列表，各岗位要滚出来的会话合并成一张清单滚一遍。
+ pages=[[{'chat_id':'1-0','text':'甲 岗位一'},{'chat_id':'2-0','text':'乙 岗位二'}],[{'chat_id':'31-0','text':'丙 岗位一'}],[{'chat_id':'32-0','text':'丁 岗位二'}],[]]
+ state,log=_list_world(monkeypatch,pages)
+ session=NS(page=NS(url=bc.CHAT_URL))
+ bc.begin_list_round(session,1,['31-0','32-0'])
+ results=[]
+ for wanted in (['31-0'],['32-0'],[],[]):
+  rows=await bc.open_menu(session)
+  results.append([r['chat_id'] for r in await bc.include_chat_rows(session,rows,wanted)])
+ assert log.count('rows')==1+2  # 顶部一次 + 两屏各一次
+ assert [e for e in log if e!='rows']==[('scroll','"top"'),('scroll','"next"'),('scroll','"next"')]
+ assert '31-0' in results[0] and '32-0' in results[1] and results[2]==results[3]==['1-0','2-0']
+
+
+async def test_target_outside_the_round_list_is_scanned_once_for_what_is_still_missing(monkeypatch):
+ # 本轮中途新出现的目标（不在开轮清单里）只为它再滚一次；已扫过的不再重扫。
+ pages=[[{'chat_id':'1-0','text':'甲'}],[{'chat_id':'31-0','text':'丙'}],[{'chat_id':'33-0','text':'戊'}]]
+ state,log=_list_world(monkeypatch,pages)
+ session=NS(page=NS(url=bc.CHAT_URL))
+ bc.begin_list_round(session,1,['31-0'])
+ rows=await bc.open_menu(session)
+ await bc.include_chat_rows(session,rows,['31-0'])
+ scrolls=len([e for e in log if e!='rows'])
+ rows=await bc.open_menu(session)
+ assert '33-0' in [r['chat_id'] for r in await bc.include_chat_rows(session,rows,['31-0','33-0'])]
+ assert len([e for e in log if e!='rows'])>scrolls
+ scrolls=len([e for e in log if e!='rows'])
+ await bc.include_chat_rows(session,await bc.open_menu(session),['31-0','33-0'])
+ assert len([e for e in log if e!='rows'])==scrolls
+
+
+async def test_open_conversation_reuses_the_found_row_and_still_verifies_on_the_page(monkeypatch):
+ # 11-28 诊断：一次重查里 include_chat_rows、open_conversation、select_chat_row 各自从顶部重滚。
+ # 同一轮已找到的行直接复用，不再从顶部滚；打开后的身份核验仍逐条在页面上读。
+ pages=[[{'chat_id':'1-0','text':'甲 岗位'}],[{'chat_id':'12-0','text':'乙 岗位','receiver':'乙','job_title':'岗位'}],[]]
+ state,log=_list_world(monkeypatch,pages)
+ session=NS(page=NS(url=bc.CHAT_URL))
+ bc.begin_list_round(session,1,['12-0'])
+ await bc.include_chat_rows(session,await bc.open_menu(session),['12-0'])
+ log.clear();reads=[];selected=[]
+ async def read(session,chat_id,receiver,job_title,**kw):reads.append(chat_id);return {'valid':len(reads)>1}
+ async def select(session,chat_id):selected.append(chat_id)
+ monkeypatch.setattr(bc,'read_conversation',read);monkeypatch.setattr(bc,'select_chat_row',select)
+ assert (await bc.open_conversation(session,'12-0','乙','岗位'))['valid']
+ assert log==[] and selected==['12-0'] and len(reads)>=2
+
+
+async def test_select_row_jumps_to_the_known_position_instead_of_scanning_from_top(monkeypatch):
+ counts=iter([0,1]);scrolls=[];clicked=[]
+ class Locator:
+  async def count(self):return next(counts)
+  async def click(self,**kw):clicked.append(kw)
+ async def evaluate(page,expr):
+  if expr.startswith('((mode)'):scrolls.append(expr.rsplit('(',1)[1].rstrip(')'));return {'moved':True,'end':False,'pos':300}
+  if 'elementFromPoint' in expr:return {'x':10,'y':10}
+ async def act(kind,fn):return await fn()
+ async def sleep(_):pass
+ monkeypatch.setattr(bc,'_bound_read',evaluate);monkeypatch.setattr(bc.asyncio,'sleep',sleep)
+ page=NS(url=bc.CHAT_URL,locator=lambda s:Locator())
+ session=NS(page=page,_act=act)
+ bc.begin_list_round(session,1,[])
+ bc._chat_round(session).update(rows=[],page=page,url=page.url,epoch=0,positions={'12-0':300})
+ await bc.select_chat_row(session,'12-0')
+ assert scrolls==['300'] and clicked
+
+
+async def test_round_list_is_dropped_after_send_navigation_or_reload(monkeypatch):
+ pages=[[{'chat_id':'1-0','text':'甲'}]]
+ state,log=_list_world(monkeypatch,pages)
+ page=NS(url=bc.CHAT_URL);session=NS(page=page)
+ bc.begin_list_round(session,1,[])
+ await bc.open_menu(session);await bc.open_menu(session)
+ assert log.count('rows')==1
+ bc.list_changed(session,'send')  # 发送后列表顺序会变
+ await bc.open_menu(session)
+ assert log.count('rows')==2
+ page.url=bc.CHAT_URL+'?x=1'  # 页面跳转过
+ await bc.open_menu(session)
+ assert log.count('rows')==3
+ session.page=NS(url=bc.CHAT_URL)  # 换了标签页
+ await bc.open_menu(session)
+ assert log.count('rows')==4
+ bc.end_list_round(session)  # 轮次结束：其他调用照旧每次读
+ await bc.open_menu(session);await bc.open_menu(session)
+ assert log.count('rows')==6
+
+
+async def test_send_and_reload_mark_the_round_list_stale(monkeypatch):
+ before={'fingerprint':'f','messages':[],'editor_count':1}
+ reads=iter([{**before,'valid':True},{**before,'valid':True,'editor_value':'正文'},
+             {'valid':True,'fingerprint':'g','messages':[{'external_id':'m9','direction':'out','text':'正文','status':'delivered'}]}])
+ async def read(session,chat_id,receiver,job_title,**kw):return next(reads)
+ async def observe(*a,**kw):return NS(elements=[NS(label='发送',raw={},index=3,tag='button')])
+ async def sleep(_):pass
+ class Editor:
+  async def count(self):return 1
+  async def inner_text(self):return ''
+  async def fill(self,*a,**kw):pass
+ async def act(kind,fn):await fn()
+ stale=[]
+ async def click(index):stale.append(bc._chat_round(session)['rows'] is None)
+ monkeypatch.setattr(bc,'read_conversation',read);monkeypatch.setattr(bc,'_observation',observe);monkeypatch.setattr(bc.asyncio,'sleep',sleep)
+ session=NS(page=NS(url=bc.CHAT_URL,locator=lambda s:Editor()),_act=act,click=click)
+ bc.begin_list_round(session,1,[]);bc._chat_round(session).update(rows=[{'chat_id':'1-0'}],page=session.page,url=bc.CHAT_URL,epoch=0)
+ await bc.send_once(session,{'chat_id':'12-0','receiver':'甲','job_title':'岗位'},'正文',before)
+ assert stale==[True]
+ async def goto(url,**kw):page.url=url
+ page=NS(url=bc.CHAT_URL,goto=goto)
+ async def bound(page,expr):return dict(EMPTY_EDITOR)
+ async def rows(session,expr):return []
+ monkeypatch.setattr(bc,'_bound_read',bound);monkeypatch.setattr(bc,'evaluate',rows);monkeypatch.setattr('cloakup.pacing.lognormal',lambda *a:0)
+ session=NS(page=page,_act=act)
+ bc.begin_list_round(session,1,[]);bc._chat_round(session).update(rows=[{'chat_id':'1-0'}],page=page,url=bc.CHAT_URL,epoch=0)
+ await bc.refresh_chat_list(session)
+ assert bc._chat_round(session)['rows'] is None
+
+
+async def test_each_reveal_step_goes_through_pacing_and_stops_at_20(monkeypatch):
+ # 11-28 诊断：一次扫描最多 40 步、固定 0.3 秒一跳，不走节奏控制。现在最多 20 步，每步先走会话的节奏器并计入页面操作预算。
+ assert bc.LIST_REVEAL_STEPS==20
+ sleeps=[]
+ async def sleep(s):sleeps.append(s)
+ monkeypatch.setattr(bc.asyncio,'sleep',sleep)
+ paced=[];spent=[]
+ class Pacer:
+  async def before_action(self,kind):paced.append(kind)
+  def mark_action(self):paced.append('mark')
+ session=NS(pacer=Pacer(),spend_page_action=lambda kind,**kw:spent.append(kind))
+ async def scroll(mode):return {'end':False}
+ async def never():return False
+ assert await bc._reveal(scroll,never,session)==(False,False)
+ assert spent==['scroll']*20 and paced==['scroll','mark']*20
+ assert .3 not in sleeps and all(s<=1.0 for s in sleeps)
+
+
+async def test_second_list_mismatch_same_day_is_set_aside_without_reload(monkeypatch):
+ # 11-28 第三批 C：同一条会话列表行和本地对不上，每次进来都整页重载沟通页；当天第二次对不上按单条问题放下，不再重载。
+ page=NS(url=bc.CHAT_URL)
+ async def menu(session):return [{'chat_id':'12-0','text':'旧列表'}]
+ monkeypatch.setattr(bc,'open_menu',menu)
+ monkeypatch.setattr(bc,'refresh_chat_list',lambda *a:pytest.fail('当天已重载过的会话不能再整页重载'))
+ monkeypatch.setattr(bc,'select_chat_row',lambda *a:pytest.fail('对不上时不能点击'))
+ asked=[]
+ with pytest.raises(bc.ChatSelectionUnavailable) as caught:
+  await bc.open_conversation(NS(page=page),'12-0','甲','岗位',reload_gate=lambda chat_id:asked.append(chat_id) or False)
+ assert asked==['12-0']
+ assert caught.value.diagnostics['reason']=='list_identity_mismatch' and caught.value.diagnostics['reload_skipped'] is True
+ from cloakup.sourcing import classify
+ assert classify(caught.value)==('item','identity_mismatch')
+ # 放下走的是第一批的单条隔离（放下与退避），不暂停整单。
+ from cloakup.selection_recovery import ISOLATABLE_REASONS
+ assert 'list_identity_mismatch' in ISOLATABLE_REASONS
+
+
+async def test_first_list_mismatch_of_the_day_still_reloads_once(monkeypatch):
+ # 11-28 第三批 C：当天第一次对不上照旧整页重载一次再核对。
+ calls=[]
+ async def menu(session):return [{'chat_id':'12-0','text':'旧列表'}]
+ async def refresh(session):calls.append('refresh');return [{'chat_id':'12-0','text':'甲 岗位'}]
+ async def read(*a,**k):return {'valid':True}
+ monkeypatch.setattr(bc,'open_menu',menu);monkeypatch.setattr(bc,'refresh_chat_list',refresh);monkeypatch.setattr(bc,'read_conversation',read)
+ assert (await bc.open_conversation(NS(page=NS(url=bc.CHAT_URL)),'12-0','甲','岗位',reload_gate=lambda chat_id:True))['valid']
+ assert calls==['refresh']
+
+
+def test_daily_reload_gate_allows_one_reload_per_chat_per_day_and_survives_restart(tmp_path):
+ # 11-28 第三批 C：每条会话每个本地日最多整页重载一次；记录在数据库里，重启后仍有效；次日再允许一次。
+ from cloakup.storage import Database
+ day={'v':'2026-11-28'}
+ gate=bc.daily_reload_gate(Database(tmp_path),today=lambda:day['v'])
+ assert gate('12-0') is True and gate('12-0') is True  # 只查不记（11-28 三批终审）
+ gate.consume('12-0');assert gate('12-0') is False
+ assert gate('13-0') is True  # 另一条会话互不影响
+ restarted=bc.daily_reload_gate(Database(tmp_path),today=lambda:day['v'])
+ assert restarted('12-0') is False
+ day['v']='2026-11-29'
+ assert restarted('12-0') is True
+ restarted.consume('12-0');assert restarted('12-0') is False
+
+
+def _reload_world(monkeypatch,editor,act_error=None):
+ # 11-28 三批终审：真实 refresh_chat_list 的守卫与导航，配一个持久闸门，用来核对“只有真正整页重载才消耗当天的一次”。
+ calls=[]
+ async def menu(session):return [{'chat_id':'12-0','text':'旧列表'}]
+ async def goto(url,**kw):calls.append('goto');page.url=url
+ page=NS(url=bc.CHAT_URL,goto=goto)
+ async def bound(page,expr):return dict(editor)
+ async def rows(session,expr):return [{'chat_id':'12-0','text':'甲 岗位'}]
+ async def read(*a,**k):return {'valid':True}
+ async def act(kind,fn):
+  if act_error:raise act_error
+  await fn()
+ monkeypatch.setattr(bc,'open_menu',menu);monkeypatch.setattr(bc,'_bound_read',bound);monkeypatch.setattr(bc,'evaluate',rows)
+ monkeypatch.setattr(bc,'read_conversation',read);monkeypatch.setattr('cloakup.pacing.lognormal',lambda *a:0)
+ async def sleep(_):return None
+ monkeypatch.setattr(bc.asyncio,'sleep',sleep)
+ return NS(page=page,_act=act),calls
+
+
+async def test_guard_refusal_does_not_consume_the_daily_reload(monkeypatch,tmp_path):
+ # 11-28 三批终审：闸门在守卫之前就记下“今天已重载”，守卫因草稿拒绝、根本没重载，这条会话当天就被放下。只有真正整页重载才消耗。
+ from cloakup.storage import Database
+ db=Database(tmp_path);gate=bc.daily_reload_gate(db,today=lambda:'2026-11-28')
+ session,calls=_reload_world(monkeypatch,{**EMPTY_EDITOR,'has_draft':True})
+ with pytest.raises(bc.ChatSelectionUnavailable) as caught:await bc.open_conversation(session,'12-0','甲','岗位',reload_gate=gate)
+ assert caught.value.diagnostics['reason']=='draft_present' and calls==[]
+ with pytest.raises(FileNotFoundError):db.get(bc.RELOAD_KIND,'12-0')
+ session,calls=_reload_world(monkeypatch,EMPTY_EDITOR)
+ assert (await bc.open_conversation(session,'12-0','甲','岗位',reload_gate=gate))['valid'] and calls==['goto']
+ assert db.get(bc.RELOAD_KIND,'12-0')['day']=='2026-11-28'
+
+
+async def test_budget_refusal_does_not_consume_the_daily_reload(monkeypatch,tmp_path):
+ # 11-28 三批终审：页面操作预算拒绝时没有导航，不能记下“今天已重载”。
+ from cloakup.storage import Database
+ from cloakup.account_execution import ActionBudgetExhausted
+ db=Database(tmp_path);gate=bc.daily_reload_gate(db,today=lambda:'2026-11-28')
+ session,calls=_reload_world(monkeypatch,EMPTY_EDITOR,act_error=ActionBudgetExhausted('hour',0))
+ with pytest.raises(ActionBudgetExhausted):await bc.open_conversation(session,'12-0','甲','岗位',reload_gate=gate)
+ assert calls==[]
+ with pytest.raises(FileNotFoundError):db.get(bc.RELOAD_KIND,'12-0')
+
+
+async def test_successful_reload_consumes_the_daily_reload(monkeypatch,tmp_path):
+ # 11-28 三批终审：真正整页重载后记下当天一次；同日再对不上不再重载。
+ from cloakup.storage import Database
+ db=Database(tmp_path);gate=bc.daily_reload_gate(db,today=lambda:'2026-11-28')
+ session,calls=_reload_world(monkeypatch,EMPTY_EDITOR)
+ assert (await bc.open_conversation(session,'12-0','甲','岗位',reload_gate=gate))['valid'] and calls==['goto']
+ session,calls=_reload_world(monkeypatch,EMPTY_EDITOR)
+ with pytest.raises(bc.ChatSelectionUnavailable) as caught:await bc.open_conversation(session,'12-0','甲','岗位',reload_gate=gate)
+ assert caught.value.diagnostics['reload_skipped'] is True and calls==[]
+
+
+async def test_scanned_shortcut_never_declares_the_chat_gone(monkeypatch):
+ # 11-28 三批终审：本轮已为它滚过一遍的短路只用缓存，不能带上整轮的 list_end 断定会话已不在列表里。
+ async def menu(session):return [{'chat_id':'1-0','text':'别人'}]
+ monkeypatch.setattr(bc,'open_menu',menu)
+ session=NS(page=NS(url=bc.CHAT_URL))
+ monkeypatch.setattr(bc,'_known_row',lambda *a:None)
+ monkeypatch.setattr(bc,'_fresh_round',lambda s:{'scanned':{'12-0'},'list_end':True})
+ with pytest.raises(bc.ChatSelectionUnavailable) as caught:await bc.open_conversation(session,'12-0','甲','岗位')
+ assert caught.value.diagnostics['reason']=='target_row_missing' and caught.value.diagnostics['list_end'] is False
+
+
+async def test_recovery_spends_no_navigation_when_it_does_not_reload(monkeypatch):
+ # 11-28 警告后降强度 Fix round 1：已经在沟通页时恢复不整页刷新，却照样按 navigate 计一次整页跳转（每小时只有 6 次）。
+ # 不刷新就不占整页跳转：按一次普通页面操作（recheck）计；不在沟通页、真要打开沟通页时才是 navigate。
+ async def no_sleep(_):pass
+ monkeypatch.setattr(bc.asyncio,'sleep',no_sleep)
+ session,calls=recovery_session([EMPTY_EDITOR,EMPTY_EDITOR]);kinds=[]
+ async def act(kind,fn):kinds.append(kind);await fn()
+ session._act=act
+ assert await bc.recover_chat_selection(session)=={'status':'recovered','page_reloaded':False}
+ assert kinds==['recheck'] and 'reload' not in calls
+
+
+async def test_recovery_never_navigates_uncounted_when_the_page_left_chat_during_the_pause(monkeypatch):
+ # 11-29 Fix round 2（M2，复核结论）：按 recheck 还是 navigate 计数是在节奏停顿之前定的，担心停顿期间页面离开沟通页后，动作里的 goto 只按普通操作计。
+ # 实际走不到：停顿后的 guard 先看页面，不在沟通页就按 page_changed 交回（不跳转），goto 那一支到不了。这里把这一点固定下来：不跳转、只计一次普通操作。
+ async def no_sleep(_):pass
+ monkeypatch.setattr(bc.asyncio,'sleep',no_sleep)
+ session,calls=recovery_session([EMPTY_EDITOR,EMPTY_EDITOR]);kinds=[]
+ async def act(kind,fn):
+  kinds.append(kind);session.page.url='https://www.zhipin.com/web/chat/recommend'  # 停顿期间页面被带离沟通页
+  await fn()
+ session._act=act
+ result=await bc.recover_chat_selection(session)
+ assert (result['status'],result['reason'],result['page_reloaded'])==('blocked','page_changed',False)
+ assert kinds==['recheck'] and 'reload' not in calls

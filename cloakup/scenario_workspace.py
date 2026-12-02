@@ -39,6 +39,16 @@ def website_key(website):
 def scenario_key(config):return digest([website_key(config['website']),config['scenario'],config['engine']])[:32]
 
 
+def template_engine(template):
+ # 模板按已登记场景认：猎聘默认网站改为 h.liepin.com 后，旧的 www.liepin.com 模板仍是同一场景；没有 engine 的旧记录按网站根域名认。
+ from .scenarios import scenario_for_host
+ if template.get('engine'):return template['engine']
+ spec=scenario_for_host(urlparse(template.get('website') or '').hostname);return spec['engine'] if spec else None
+
+
+def same_scenario(template,engine,scenario):return template_engine(template)==engine and template['scenario']==scenario
+
+
 class ScenarioWorkspace:
  def __init__(self,manager):
   self.m=manager;self.db=manager.db;self.workers={};self.locks={}
@@ -88,6 +98,7 @@ class ScenarioWorkspace:
    ident=scenario_key(task['config'])
    try:self.db.get('scenario_template',ident);continue
    except FileNotFoundError:pass
+   if any(same_scenario(t,spec['engine'],task['config']['scenario']) for t in self.db.list('scenario_template')):continue
    policy=copy.deepcopy(DEFAULT_POLICY)
    for key in COMMON_KEYS:
     if key in task['config'].get('execution',{}):policy['execution'][key]=copy.deepcopy(task['config']['execution'][key])
@@ -101,7 +112,7 @@ class ScenarioWorkspace:
   self.bootstrap()
   sessions=[{k:v for k,v in s.items() if k not in ('traces',)} for s in self.db.list('scenario_session')]
   # 已登记但还没建立模板的场景也要出现在前端，不能只显示已经保存的模板。
-  available=[{'engine':s['engine'],'label':s['label'],'website':s['default_website'],'scenario':s['default_scenario'],'platform':s['platform'],'page_adapter':s['page_adapter']} for s in SCENARIOS.values() if s['kind']=='sourcing']
+  available=[{'engine':s['engine'],'label':s['label'],'website':s['default_website'],'scenario':s['default_scenario'],'platform':s['platform'],'page_adapter':s['page_adapter'],'hosts':list(s['hosts'])} for s in SCENARIOS.values() if s['kind']=='sourcing']
   return {'templates':self.db.list('scenario_template'),'available':available,'sessions':sessions,'test_contexts':self.db.list('scenario_test_context'),
    'versions':self.db.list('scenario_version'),'applications':self.db.list('scenario_apply')[:30],'bindings':self.db.list('scenario_binding')}
 
@@ -115,7 +126,7 @@ class ScenarioWorkspace:
   if not name or len(name)>80:raise ValueError('模板名称需要1至80字')
   if not isinstance(config['scenario'],str) or not config['scenario'].strip() or len(config['scenario'])>200:raise ValueError('场景需要1至200字')
   # 场景模板与“网站 + 场景”一一对应：同一范围已有模板时直接使用它，不另建。
-  if any((t['website'],t['scenario'])==(website_key(config['website']),config['scenario']) for t in self.db.list('scenario_template')):
+  if any(same_scenario(t,spec['engine'],config['scenario']) for t in self.db.list('scenario_template')):
    raise ValueError('该网站与场景已有场景模板，请直接使用它')
   record={'id':ident,'name':name,'website':website_key(config['website']),'scenario':config['scenario'],'engine':spec['engine'],'revision':1,'policy':copy.deepcopy(DEFAULT_POLICY),'created_at':now,'updated_at':now,'origin':'administrator'}
   self.db.put('scenario_template',ident,record,expected=0,history=True)
@@ -214,7 +225,9 @@ class ScenarioWorkspace:
   return {'session':session,'template':template,'simulation':True,'real_writes':0}
 
  def compatible(self,template,task):
-  cfg=task['config'];return cfg['engine']==template['engine'] and website_key(cfg['website'])==template['website'] and cfg['scenario']==template['scenario']
+  from .scenarios import scenario_for_host
+  cfg=task['config'];site=scenario_for_host(urlparse(cfg.get('website') or '').hostname)
+  return bool(site) and site['engine']==cfg['engine'] and same_scenario(template,cfg['engine'],cfg['scenario'])
 
  def compose(self,template,task):
   bundle=copy.deepcopy(self.db.get('agent_bundle',self.m.agent_workspace.bootstrap(task['id'])['version_id'])['bundle']);p=template['policy']
@@ -228,7 +241,9 @@ class ScenarioWorkspace:
   template=self.db.get('scenario_template',ident);ids=body.get('task_ids')
   if body.get('expected_revision')!=template['revision']:raise ValueError('方案已变化，请确认最新内容后应用')
   if not isinstance(ids,list) or not ids or len(ids)>20 or len(ids)!=len(set(ids)):raise ValueError('请选择1至20个不同任务')
-  members={m['id']:m for m in self.m.account_execution.members()};owner=self.m.busy()
+  from .agent_workspace import platform_for
+  from .sourcing_platform import busy_on
+  members={m['id']:m for m in self.m.account_execution.members()};owner=busy_on(self.m,platform_for(template_engine(template)))  # 只看模板平台的执行器
   for tid in ids:
    task=self.m.definitions.get(tid)
    if not self.compatible(template,task):raise ValueError('只能应用到同一网站与场景的任务')

@@ -11,6 +11,7 @@ pages, idle mouse drift, and free scrolling.
 from __future__ import annotations
 
 import asyncio
+import os
 import json
 import logging
 import random
@@ -18,14 +19,18 @@ import re
 import time
 from typing import Any, Optional
 
+from .access import frame_risk_notice, pick_risk, risk_scripts
 from .config import BrowserConfig, PacingConfig
 from .observe import Observation, build_observation, observe_script
 from .pacing import Pacer, lognormal
+from .sourcing_platform import adapter_for_url, adapter_of
 
 log = logging.getLogger("cloakup")
 
 ACTION_TIMEOUTS = {"click":45,"type":60,"navigate":60}
 WHEEL_NOTCH_PX = 100
+# 跳转前取出一闪提示记录器的总时限（秒）：慢的隔离环境不能吃掉跳转的超时（11-28 外挂警告加固 Fix round 2）。
+RISK_FLASH_BUDGET = 6
 
 
 class BrowserSession:
@@ -62,17 +67,31 @@ class BrowserSession:
             kwargs["license_key"] = self.cfg.license_key
         if self.cfg.extra_args:
             kwargs["args"] = list(self.cfg.extra_args)
+        if self.cfg.display:
+            kwargs["env"] = {**os.environ, "DISPLAY": self.cfg.display}
 
         self.context = await launch_persistent_context_async(self.cfg.profile_dir, **kwargs)
         self.context.on("page", self._on_new_page)
         self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
         if '--restore-last-session' in self.cfg.extra_args:
             for _ in range(10):
-                restored = [p for p in self.context.pages if '://www.zhipin.com/' in p.url]
+                is_url = adapter_of(self).access.is_url
+                restored = [p for p in self.context.pages if is_url(p.url)]
                 if restored:
                     self.page = restored[0]
                     break
                 await asyncio.sleep(.2)
+        # 12-02：恢复的标签页里前台可能是别的页（空白页、候选人详情页）；后台标签页不跑动画帧，Playwright 等不到元素稳定，
+        # 点击会超时、单页应用可能卡在加载。把要驱动的页面切到前台；切不了不影响启动。
+        await self._bring_page_to_front()
+
+    async def _bring_page_to_front(self) -> None:
+        front = getattr(self.page, "bring_to_front", None)
+        if front is None:return
+        try:
+            await asyncio.wait_for(front(), timeout=5)
+        except Exception as exc:  # 页面已关闭或浏览器忙：不阻塞启动
+            log.debug("bring_to_front failed: %s", exc)
 
     async def close(self) -> None:
         if self.context is not None:
@@ -102,7 +121,10 @@ class BrowserSession:
         if world is None:
             raise RuntimeError("isolated world unavailable (humanize layer not attached)")
         from .dom_reader import read_dom
-        raw = await read_dom(page,observe_script(self.max_elements,text_limit),timeout=15)
+        # 按页面所属平台选风险检查与弹窗脚本（猎聘排除首页常驻公告、带上弹窗状态）；BOSS 和不认识的页面用通用脚本（11-29 猎聘第 2 批 Task 7）。
+        access = getattr(adapter_for_url(str(getattr(page, "url", "") or "")), "access", None)
+        script = observe_script(self.max_elements, text_limit, access)
+        raw = await read_dom(page,script,timeout=15)
         self._observed_frames = {}
         # Business apps often keep navigation in the main page and their actual
         # form/list in a same-origin iframe. Reuse CloakBrowser's isolated worlds
@@ -113,7 +135,7 @@ class BrowserSession:
                 if frame == page.main_frame or re.search(r"captcha|challenges\.cloudflare|turnstile|hcaptcha", frame.url, re.I):
                     continue
                 try:
-                    child = await asyncio.wait_for(human.worlds.evaluate(frame._impl_obj, observe_script(self.max_elements, text_limit)), timeout=10)
+                    child = await asyncio.wait_for(human.worlds.evaluate(frame._impl_obj, script), timeout=10)
                     key = f"frame_{i}"
                     self._observed_frames[key] = frame
                     for el in child.get("elements", []):
@@ -123,6 +145,9 @@ class BrowserSession:
                     raw["textLen"] += child.get("textLen", 0)
                     raw["text"] += f"\n[内嵌页面 {frame.url}]\n" + child.get("text", "")
                     raw["challenge"].extend(child.get("challenge", []))
+                    # 风险提示只认平台提示位置；简历、详情、预览类内嵌页里的文字不算（11-28 终审）。
+                    raw["risk_notice"] = pick_risk(raw.get("risk_notice"), frame_risk_notice(frame.url, child))
+                    raw["risk_flash"] = pick_risk(raw.get("risk_flash"), frame_risk_notice(frame.url, child, "risk_flash"))
                 except Exception as exc:
                     self._notes.append(f"内嵌页面暂不可读: {frame.url} ({type(exc).__name__})")
         raw["elements"] = raw["elements"][: self.max_elements]
@@ -182,12 +207,58 @@ class BrowserSession:
             await self.page.wait_for_load_state("domcontentloaded", timeout=10000)
         except Exception:
             pass
+        await self._install_risk_recorder()
         if self.page.url != url_before:
             try:
                 await self.page.wait_for_load_state("networkidle", timeout=4000)
             except Exception:
                 pass
             await self.dwell_on_page()
+
+    async def _install_risk_recorder(self) -> None:
+        """11-28 外挂警告加固 A：页面跳转、刷新后在隔离环境里重新挂上只读的风险提示记录器（access.RISK_RECORDER_JS，已挂过的直接返回）。
+        挂不上只记一次日志，照常继续：退回到只在每次检查时看提示。"""
+        from .dom_reader import read_dom
+        adapter = adapter_for_url(str(getattr(self.page, "url", "") or ""))
+        if adapter is None:
+            return
+        try:
+            await read_dom(self.page, risk_scripts(adapter.access.host_pattern, getattr(adapter.access, "risk_exclude", ""))[1], timeout=5)
+        except Exception as exc:
+            if not getattr(self, "_risk_recorder_failed", False):
+                self._risk_recorder_failed = True
+                from .logbook import log
+                log("state", type="risk_recorder", step="install_failed", actor="system", reason=type(exc).__name__)
+
+    async def read_risk_flash(self) -> Optional[str]:
+        """Fix round 1：只读取出主页面和内嵌页里一闪提示记录器的缓冲（access.RISK_FLASH_JS，没挂就挂上），返回风险词（硬风控优先）或 None。
+        不是页面操作，不计预算；读不到当作没有（退回只在检查时看）。"""
+        from .dom_reader import read_dom
+        page = self.page
+        adapter = adapter_for_url(str(getattr(page, "url", "") or ""))
+        if adapter is None:
+            return None
+        flash_js = risk_scripts(adapter.access.host_pattern, getattr(adapter.access, "risk_exclude", ""))[0]  # 猎聘排除首页常驻公告区域（11-29 第 2 批）
+        words = []
+        deadline = time.monotonic() + RISK_FLASH_BUDGET
+        def left() -> float:
+            return deadline - time.monotonic()
+        try:
+            words.append(await asyncio.wait_for(read_dom(page, flash_js, timeout=5), timeout=max(0.01, left())))
+        except Exception:
+            pass
+        human = getattr(getattr(page, "_stealth_world", None), "_human", None)
+        if human is not None:
+            for frame in getattr(page, "frames", [])[:9]:
+                if left() <= 0:
+                    break
+                if frame == page.main_frame or re.search(r"captcha|challenges\.cloudflare|turnstile|hcaptcha", frame.url, re.I):
+                    continue
+                try:
+                    words.append(frame_risk_notice(frame.url, {"risk_flash": await asyncio.wait_for(human.worlds.evaluate(frame._impl_obj, flash_js), timeout=min(5, max(0.01, left())))}, "risk_flash"))
+                except Exception:
+                    continue
+        return pick_risk(*words)
 
     async def dwell_on_page(self) -> None:
         """Spend a human amount of time 'reading' a fresh page, drifting the mouse."""

@@ -163,3 +163,38 @@ def test_safe_point_moves_a_stale_pointer_to_the_newest_owed_question(setup):
     assert any(a['kind']=='answer_owed_restored' for a in saved['audit'])
     fa.apply_pending(m)
     assert sum(a['kind']=='answer_owed_restored' for a in m.cases.load(c['id'])['audit'])==1
+
+
+def test_applied_answer_releases_holds_waiting_for_the_admin(setup):
+    # 11-28：等管理员答复的暂缓不按时重开，补答写入 FAQ 后放开，下一轮重新处理。
+    m,t,c,p,todo,busy=setup
+    from cloakup.decision_runtime import hold_pending
+    case=m.cases.load(c['id'])
+    for person in case['candidates'].values():person['decision_hold']={'reason':'等待管理员答复','at':1,'retry_at':None,'config_revision':case.get('config_revision',0),'awaiting_admin':True}
+    m.cases.save(case)
+    assert all(hold_pending(x,case) for x in m.cases.load(c['id'])['candidates'].values())
+    assert fa.submit(m,t['id'],body(todo))['status']=='applied'
+    saved=m.cases.load(c['id'])
+    assert not any(hold_pending(x,saved) for x in saved['candidates'].values())
+
+
+def _liepin_only_busy(m):
+    # 11-29 猎聘第 2 批终审 Critical 1：只有猎聘执行器在跑（busy('liepin') 有、busy('boss') 没有）。
+    m.busy=lambda platform=None:{'id':'lp-run'} if platform in (None,'liepin') else None
+
+
+def test_liepin_run_does_not_hold_back_boss_answer(setup):
+    # 终审 Critical 1：猎聘执行器在跑不再挡 BOSS 任务的答案立即生效（按记录所在平台判断忙不忙）。
+    m,t,c,p,todo,busy=setup;_liepin_only_busy(m)
+    assert fa.submit(m,t['id'],body(todo))['status']=='applied'
+    assert m.cases.load(c['id'])['faq'][0]['answer']=='按月结算，次月上旬到账。'
+
+
+def test_other_platform_safe_point_leaves_boss_answer_pending(setup):
+    # 终审 Critical 1：猎聘执行器的安全点只应用猎聘任务的答案；BOSS 任务的答案留给 BOSS 执行器的安全点。
+    m,t,c,p,todo,busy=setup;busy['job']={'id':'run'}
+    record=fa.submit(m,t['id'],body(todo))
+    before=m.cases.load(c['id'])
+    assert fa.apply_pending(m,platform='liepin')==0
+    assert m.db.get('faq_application',record['id'])['status']=='pending' and m.cases.load(c['id'])==before
+    assert fa.apply_pending(m,platform='boss')==1 and m.db.get('faq_application',record['id'])['status']=='applied'

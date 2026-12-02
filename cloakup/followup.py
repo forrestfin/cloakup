@@ -40,10 +40,38 @@ def positive_resume_at(person,incoming,last):
  return at+2*3600*(0.85+0.3*stable_fraction('positive_resume',person.get('id'),incoming['external_id']))
 
 
-def evaluate(case,person,now=None):
+# 11-30 管理员：近一周没有沟通（最后一条收发消息超过 7 天）的候选人不再去扫描：追聊到时已过 7 天就放弃这次追聊，
+# 不再滚动查找、不再打开会话核对；对方再来消息时会话回到列表顶部、标未读，照常处理。
+STALE_CONTACT_DAYS=7
+
+
+def last_contact_at(person):
+ """最后一次收发消息的时刻：候选人来信与会话里首次看到的消息（observed_at），我方发出、占位的消息（sent_at／claimed_at）。没有任何消息时为 0。"""
+ times=[m.get('observed_at') for m in [*(person or {}).get('inbox',[]),*(person or {}).get('history',[])]]
+ times+=[m.get('sent_at') or m.get('claimed_at') for m in (person or {}).get('outbox',[]) if m.get('status') in ('sending','sent','delivery_unknown')]
+ return max([t for t in times if isinstance(t,(int,float))] or [0])
+
+
+def contact_stale(person,now=None):
+ """最后一次收发消息超过 STALE_CONTACT_DAYS 天。从没收发过消息的不算（还没开始沟通）。"""
+ last=last_contact_at(person)
+ return bool(last) and (time.time() if now is None else now)-last>STALE_CONTACT_DAYS*86400
+
+
+def evaluate(case,person,now=None,platform:str='boss'):
+ """追聊状态；近一周没有沟通的候选人放弃这次追聊（state='stale'，不到期）。已结束、已关闭、候选人暂停的照原状态。"""
+ now=time.time() if now is None else now
+ state=_evaluate(case,person,now,platform)
+ if state['state'] not in ('closed','disabled','exhausted','paused_by_candidate') and contact_stale(person,now):
+  return {**state,'state':'stale','due':False,'why':'no_contact_7d'}
+ return state
+
+
+def _evaluate(case,person,now=None,platform:str='boss'):
  from .sourcing import TERMINAL
  from .autonomy import intent_labels,day_key
- from .boss_resume import is_permission_text
+ from .sourcing_platform import adapter_for
+ is_permission_text=adapter_for(platform).resume.is_permission_text
  now=time.time() if now is None else now;cfg=limits({**DEFAULTS,**case.get('execution',{})})
  incoming=next((m for m in reversed(person.get('inbox',[])) if not m.get('platform_control') and not is_permission_text(m.get('text',''))),None)
  anchor=incoming['external_id'] if incoming else 'initial'
@@ -53,7 +81,8 @@ def evaluate(case,person,now=None):
  if not cfg['nudge_enabled'] or not case.get('execution',{}).get('follow_up',True):return {**state,'state':'disabled'}
  if incoming and (set(intent_labels(incoming['text']))&{'decline','later'}):return {**state,'state':'paused_by_candidate'}
  if any(m['status'] in ('sending','delivery_unknown') for m in person.get('outbox',[])):return {**state,'state':'receipt_unknown'}
- sent=[m for m in person.get('outbox',[]) if m['status']=='sent' and m.get('approval_actor')=='automation' and m.get('sent_at')]
+ # 12-02 第 3b 批 Task 6：管理员按系统记录代点、已在会话里对上的猎聘首聊（admin_on_behalf）与系统发出的一样作为追聊的起点。
+ sent=[m for m in person.get('outbox',[]) if m['status']=='sent' and m.get('approval_actor') in ('automation','admin_on_behalf') and m.get('sent_at')]
  if not sent:return {**state,'state':'no_verified_send'}
  last=max(sent,key=lambda m:m['sent_at'])
  if incoming and incoming.get('observed_at',0)>last['sent_at']:return {**state,'state':'reply_waiting'}
@@ -82,8 +111,9 @@ def evaluate(case,person,now=None):
   if now<positive_at:return {**state,'state':'positive_waiting'}
  schedule=case.get('task_policy',{}).get('schedule')
  if schedule:
-  from .task_policy import window_status
-  if not window_status(schedule,now)['allowed']:return {**state,'state':'outside_hours'}
+  # 11-28 警告后降强度：还要落在 BOSS 执行时段上限内（工作日 9:30–12:00、13:30–18:00）。
+  from .task_policy import window_status_for
+  if not window_status_for(platform,schedule,now)['allowed']:return {**state,'state':'outside_hours'}
  hour=datetime.fromtimestamp(now,ZoneInfo('Asia/Shanghai')).hour
  if not cfg['nudge_start_hour']<=hour<cfg['nudge_end_hour']:return {**state,'state':'outside_hours'}
  today=sum(m.get('claimed_at') is not None and day_key(m['claimed_at'])==day_key(now) for m in person.get('outbox',[]))

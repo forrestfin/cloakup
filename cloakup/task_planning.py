@@ -8,10 +8,16 @@ from .prompts import planning_prompt
 from .sourcing import SourcingError
 
 
+def _sourcing(case):
+    # 11-30 Task 4 fix round 1：JD 必须项草稿（must_have_drafts）等管理员核对，不是执行配置；不进签名，重读 JD 不让计划过期。
+    value=case.get('job_sourcing')
+    return {k:v for k,v in value.items() if k!='must_have_drafts'} if isinstance(value,dict) else value
+
+
 def planning_signature(definition,cases):
     data={'revision':definition['revision'],'config':definition['config'],
           'planning_context_revision':definition.get('planning_context',{}).get('revision',0),'runtime':'deepseek-harness@0.2.2rc2','prompt':planning_prompt(definition['config']),
-          'cases':[{'id':c['id'],'revision':c.get('config_revision',0),'facts':c.get('anonymous_job'),'execution':c.get('execution',{}),'sourcing':c.get('job_sourcing')} for c in cases]}
+          'cases':[{'id':c['id'],'revision':c.get('config_revision',0),'facts':c.get('anonymous_job'),'execution':c.get('execution',{}),'sourcing':_sourcing(c)} for c in cases]}
     return hashlib.sha256(json.dumps(data,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 
 

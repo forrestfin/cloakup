@@ -122,6 +122,8 @@ OBSERVE_JS = r"""
     elements, total: items.length,
     frames: frames.length, challenge,
     text: clip(bodyText, __TEXT__), textLen: bodyText.length,
+    risk_notice: __RISK__,
+    risk_flash: __FLASH__,
   };
 })()
 """
@@ -212,5 +214,14 @@ def build_observation(raw: dict[str, Any]) -> Observation:
     return Observation(url=raw["url"], title=raw.get("title", ""), elements=elements, raw=raw)
 
 
-def observe_script(max_elements: int, text_limit: int = 3500) -> str:
-    return OBSERVE_JS.replace("__MAX__", str(int(max_elements))).replace("__TEXT__", str(int(text_limit)))
+def observe_script(max_elements: int, text_limit: int = 3500, access: Any = None) -> str:
+    """access：页面所属平台的访问检查模块（适配的 access）。它自带 RISK_NOTICE_JS／RISK_FLASH_JS 时用它的（猎聘排除首页常驻公告），
+    自带 STATE_JS 时把结果并进观察结果（猎聘：unknown_dialog、login_notice、risk_suspect）；没有的（BOSS）用通用脚本，输出一字不变（11-29 猎聘第 2 批 Task 7）。"""
+    from .access import RISK_FLASH_JS, RISK_NOTICE_JS  # 风险提示只在平台提示位置找，不看整页文字（11-28 终审）；risk_flash 为一闪提示记录器取出的词（11-28 外挂警告加固）
+    notice = getattr(access, "RISK_NOTICE_JS", None) or RISK_NOTICE_JS
+    flash = getattr(access, "RISK_FLASH_JS", None) or RISK_FLASH_JS
+    state = getattr(access, "STATE_JS", None)
+    js = OBSERVE_JS.replace("__MAX__", str(int(max_elements))).replace("__TEXT__", str(int(text_limit)))
+    if state:
+        js = js.replace("risk_flash: __FLASH__,", "risk_flash: __FLASH__,\n    ...(" + state + "),")
+    return js.replace("__RISK__", notice).replace("__FLASH__", flash)

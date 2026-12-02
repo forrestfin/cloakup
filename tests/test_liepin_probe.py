@@ -1,0 +1,152 @@
+# 11-30 猎聘外联演练 Task 1：页面骨架采集。管理员经 noVNC 手动打开猎聘页面，这里只读记下每页的结构（标签、类名、data-* 属性名、层级），
+# 文字只留固定界面用词，链接只留路径；不跳转、不点击、不输入，不留候选人文字。页面替身把离线 HTML 装进 node 假 DOM（tests/liepin_dom.py）。
+import json
+from types import SimpleNamespace as NS
+
+from cloakup import liepin_probe as lp
+from tests.liepin_dom import evaluate
+
+HTML = '''<html><head><title>张某某的简历</title></head><body>
+<div class="search-bar" data-tlg-scm="abc" data-v-1x2y="">
+  <form class="filter"><label class="filter-label">关键词</label><input class="kw" placeholder="搜索" value="张某某"></form>
+</div>
+<ul class="result-list">
+  <li class="card" data-tlg-ext="%7B%22id%22%3A1%7D"><span class="name">张某某</span><span class="phone">13812345678</span>
+    <a class="detail" href="/resume/showresumedetail/?res_id_encode=XYZ&amp;from=1">查看简历</a>
+    <button class="btn primary"><span>立即沟通</span></button></li>
+</ul>
+<a href="https://h.liepin.com/im/showmsgnewpage?imid=SECRET#top">消息</a>
+</body></html>'''
+
+
+class Page:
+    def __init__(self, url, html):
+        self.url, self.html = url, html
+        self._stealth_world = NS(evaluate=self._eval)
+    def is_closed(self):return False
+    async def _eval(self, expr):
+        if expr == '1':return 1
+        return evaluate(self.html, expr, self.url)
+
+
+def session_of(*pages):
+    calls = []
+    async def forbidden(*a, **k):calls.append(a)
+    page = pages[0]
+    s = NS(page=page, context=NS(pages=list(pages)), platform='liepin', navigate=forbidden, click=forbidden, _act=forbidden)
+    s.calls = calls
+    return s
+
+
+async def test_capture_keeps_structure_and_drops_free_text():
+    other = Page('https://www.example.com/x', '<html><body><div class="other">外站</div></body></html>')
+    s = session_of(Page('https://h.liepin.com/search/getConditionItem?keyword=%E5%BC%A0', HTML), other)
+    capture = await lp.capture_tabs(s)
+    assert isinstance(capture['at'], float) and len(capture['tabs']) == 1  # 只采 h.liepin.com 标签页
+    tab = capture['tabs'][0]
+    assert tab['path'] == '/search/getConditionItem' and tab['title_kind'] == 'search'
+    nodes = tab['skeleton']
+    card = next(n for n in nodes if 'card' in n['cls'])
+    assert card['tag'] == 'li' and card['data'] == ['data-tlg-ext'] and card['n'] == 4
+    bar = next(n for n in nodes if 'search-bar' in n['cls'])
+    assert set(bar['data']) == {'data-tlg-scm', 'data-v-1x2y'} and (bar['d'], card['d']) == (1, 2)  # body 为第 0 层
+    assert next(n for n in nodes if 'btn' in n['cls'])['d'] == card['d'] + 1
+    assert {'立即沟通', '关键词', '搜索', '查看简历'} <= set(tab['vocab']) and set(tab['vocab']) <= set(lp.UI_VOCAB)
+    assert sorted(tab['link_paths']) == ['/im/showmsgnewpage', '/resume/showresumedetail/']
+    dumped = json.dumps(capture, ensure_ascii=False)
+    for secret in ('张某某', '13812345678', 'XYZ', 'SECRET', 'abc', '%7B', '消息', '外站', 'keyword'):
+        assert secret not in dumped
+
+
+async def test_capture_never_navigates_or_clicks():
+    s = session_of(Page('https://h.liepin.com/im/showmsgnewpage', HTML))
+    await lp.capture_tabs(s)
+    assert s.calls == []
+
+
+async def test_capture_limits_depth_and_nodes(monkeypatch):
+    # 11-30 上线现场：深度 14 截断了真实猎聘页面（搜索页 91 个节点停在第 14 层，简历页上看得见的“立即沟通”没读到）；控制方裁定深度 40、节点 8000，
+    # 每页记 truncated（碰到任一上限为真）。
+    assert (lp.MAX_DEPTH, lp.MAX_NODES) == (40, 8000)
+    def nested(levels):return '<html><body>' + '<div class="lv">' * levels + '<button>立即沟通</button>' + '</div>' * levels + '</body></html>'
+    tab = (await lp.capture_tabs(session_of(Page('https://h.liepin.com/', nested(30)))))['tabs'][0]
+    assert tab['truncated'] is False and tab['vocab'] == ['立即沟通'] and max(n['d'] for n in tab['skeleton']) == 31 and tab['title_kind'] == 'home'
+    tab = (await lp.capture_tabs(session_of(Page('https://h.liepin.com/', nested(50)))))['tabs'][0]
+    assert tab['truncated'] is True and max(n['d'] for n in tab['skeleton']) == lp.MAX_DEPTH and tab['vocab'] == []
+    monkeypatch.setattr(lp, 'MAX_NODES', 5)
+    tab = (await lp.capture_tabs(session_of(Page('https://h.liepin.com/', nested(30)))))['tabs'][0]
+    assert len(tab['skeleton']) == 5 and tab['truncated'] is True
+
+
+def test_save_capture_writes_analysis_file(tmp_path):
+    path = lp.save_capture({'at': 1764460800.0, 'tabs': []}, tmp_path)
+    assert path.parent == tmp_path / 'analysis' and path.name.startswith('liepin-pages-') and path.suffix == '.json'
+    assert len(path.stem.removeprefix('liepin-pages-')) == len('20251130-080000')
+    assert json.loads(path.read_text(encoding='utf-8')) == {'at': 1764460800.0, 'tabs': []}
+
+
+def _manager(members=(), runner=None, session=None):
+    m = NS(account_execution=NS(members=lambda env=None: [x for x in members if env is None or x.get('environment_id') == env]),
+           runner_of=lambda p: runner if p == 'liepin' else None, session_for=lambda p: session if p == 'liepin' else None)
+    m.browser_alive = lambda s: bool(s)
+    return m
+
+
+def test_blocker_requires_paused_task_idle_executor_and_open_browser():
+    s = session_of(Page('https://h.liepin.com/', HTML))
+    assert lp.blocker(_manager([{'environment_id': 'liepin:default', 'status': 'paused'}, {'environment_id': 'boss', 'status': 'running'}], session=s)) is None
+    assert lp.blocker(_manager([{'environment_id': 'liepin:default', 'status': 'stopped'}], session=s)) is None
+    assert '暂停' in lp.blocker(_manager([{'environment_id': 'liepin:default', 'status': 'running'}], session=s))
+    assert '执行器' in lp.blocker(_manager([{'environment_id': 'liepin:default', 'status': 'paused'}], runner={'id': 'r'}, session=s))
+    assert '浏览器' in lp.blocker(_manager([{'environment_id': 'liepin:default', 'status': 'paused'}]))
+
+
+def test_blocker_allows_a_standby_executor_when_every_liepin_task_is_paused():
+    # 12-02 3b 上线前摸底：猎聘任务全部暂停后执行器待机（autopilot_stage standby／selection_blocked）、不操作网站，
+    # 取消它会连浏览器一起关掉；这时允许只读采集。执行器在做事（其他阶段）或有猎聘任务在运行时照旧挡住。
+    s = session_of(Page('https://h.liepin.com/', HTML))
+    paused = [{'environment_id': 'liepin:default', 'status': 'paused'}]
+    assert lp.blocker(_manager(paused, runner={'id': 'r', 'autopilot_stage': 'standby'}, session=s)) is None
+    assert lp.blocker(_manager(paused, runner={'id': 'r', 'autopilot_stage': 'selection_blocked'}, session=s)) is None
+    for stage in ('resting', 'first_contact', 'inbox', None):
+        assert '执行器' in lp.blocker(_manager(paused, runner={'id': 'r', 'autopilot_stage': stage}, session=s))
+    assert '暂停' in lp.blocker(_manager([{'environment_id': 'liepin:default', 'status': 'running'}], runner={'id': 'r', 'autopilot_stage': 'standby'}, session=s))
+    assert '浏览器' in lp.blocker(_manager(paused, runner={'id': 'r', 'autopilot_stage': 'standby'}))
+
+
+def test_skeleton_script_is_read_only():
+    for word in ('click(', 'dispatchEvent', 'focus(', '.value=', 'innerHTML', 'setAttribute', 'createElement', 'location.href=', 'reload(', 'fetch(', 'scroll', 'document.title', 'innerText'):
+        assert word not in lp.SKELETON_JS, word
+
+
+# ---- 11-30 Task 1 审阅修正：读不到的页要报出来；路径里的平台标识要遮住（约束 7）----
+async def test_unreadable_tabs_are_reported_as_skipped():
+    import asyncio
+    good = Page('https://h.liepin.com/im/showmsgnewpage', HTML)
+    bare = NS(url='https://h.liepin.com/job/1234567.shtml', is_closed=lambda: False)  # 新开的标签页还没挂上隔离环境
+    slow = Page('https://h.liepin.com/search/getConditionItem', HTML)
+    async def hang(expr):
+        if expr == '1':return 1
+        raise asyncio.TimeoutError()
+    slow._stealth_world = NS(evaluate=hang)
+    broken = Page('https://h.liepin.com/resume/showresumedetail/', HTML)
+    async def odd(expr):return 1 if expr == '1' else {'skeleton': [{'d': 'x'}]}  # 结果形状不对：只放下这一页
+    broken._stealth_world = NS(evaluate=odd)
+    capture = await lp.capture_tabs(session_of(good, bare, slow, broken))
+    assert [t['path'] for t in capture['tabs']] == ['/im/showmsgnewpage']
+    assert capture['skipped'] == [{'path': '/job/:id.shtml', 'reason': 'no_isolated_world'}, {'path': '/search/getConditionItem', 'reason': 'timeout'},
+                                  {'path': '/resume/showresumedetail/', 'reason': 'ValueError'}]
+
+
+def test_mask_ids_in_paths():
+    assert lp.mask_path('/job/1234567.shtml') == '/job/:id.shtml'
+    assert lp.mask_path('/im/showmsgnewpage') == '/im/showmsgnewpage' and lp.mask_path('/search/getConditionItem') == '/search/getConditionItem'
+    assert lp.mask_path('/resume/0a1b2c3d4e5f6a7b/x') == '/resume/:id/x' and lp.mask_path('/r/aGVsbG8xMjM0NTY=') == '/r/:id'
+    assert lp.mask_path('/page/123') == '/page/123' and lp.mask_path('/') == '/'
+
+
+async def test_capture_masks_ids_in_tab_and_link_paths():
+    html = '<html><body><a href="/job/98765432.shtml?x=1">a</a><a href="/res/abcdef0123456789abcd/">b</a></body></html>'
+    tab = (await lp.capture_tabs(session_of(Page('https://h.liepin.com/resume/7f3e9a2b1c4d5e6f/', html))))['tabs'][0]
+    assert tab['path'] == '/resume/:id/' and sorted(tab['link_paths']) == ['/job/:id.shtml', '/res/:id/']
+    assert '98765432' not in json.dumps(tab) and '7f3e9a2b' not in json.dumps(tab)

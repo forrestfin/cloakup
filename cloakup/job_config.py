@@ -4,7 +4,6 @@ import time
 
 from .sourcing import SourcingError
 from .boss import PLAN_SCHEMA
-from .boss_recommend import checked_filters
 from .recruiting_ai import checked_brief
 import jsonschema
 
@@ -12,7 +11,7 @@ from .followup import DEFAULTS as FOLLOWUP_DEFAULTS
 from .resume_closure import MESSAGE as RESUME_RECEIPT_MESSAGE
 
 DEFAULT_EXECUTION = {**FOLLOWUP_DEFAULTS,'resume_receipt_message':RESUME_RECEIPT_MESSAGE,'new_contacts':True,'follow_up':True,'request_resume':True,'request_contacts':False,'accept_contact_requests':True,'accept_resume_requests':True,
- 'decision_max_turns':3,'poll_seconds':120,'daily_new_limit':20,'max_messages_per_candidate_day':6,
+ 'decision_max_turns':3,'poll_seconds':1200,'daily_new_limit':8,'max_messages_per_candidate_day':6,
                      'outreach_terms':[]}
 EXECUTION_SCHEMA = {'type':'object','additionalProperties':False,'required':list(DEFAULT_EXECUTION),
  'properties':{'resume_receipt_message':{'type':'string','minLength':1,'maxLength':240},**{k:{'type':'boolean'} for k in ('new_contacts','follow_up','request_resume','request_contacts','accept_resume_requests','accept_contact_requests','nudge_enabled')},
@@ -22,6 +21,20 @@ EXECUTION_SCHEMA = {'type':'object','additionalProperties':False,'required':list
  'daily_new_limit':{'type':'integer','minimum':0,'maximum':20},
  'max_messages_per_candidate_day':{'type':'integer','minimum':1,'maximum':20},
  'outreach_terms':{'type':'array','maxItems':30,'items':{'type':'string','minLength':1,'maxLength':40}}}}
+
+
+def execution_schema(platform='boss'):
+ """12-02 第 3b 批 Task 8：执行策略的校验按平台；只有每日首聊上限的最大值不同（BOSS 仍是 20，猎聘到级别表最高一级），其余与 EXECUTION_SCHEMA 相同。"""
+ from .job_quota import limit_ceiling
+ current=EXECUTION_SCHEMA['properties']['daily_new_limit'];top=limit_ceiling(platform,current['maximum'])
+ return EXECUTION_SCHEMA if top==current['maximum'] else {**EXECUTION_SCHEMA,'properties':{**EXECUTION_SCHEMA['properties'],'daily_new_limit':{**current,'maximum':top}}}
+
+
+def limit_error(error,platform='boss'):
+ """有自己上限的平台（猎聘）每日首聊上限超出范围时给管理员的中文说明（写明最大值）；其他校验错误、BOSS 返回 None，沿用原来的报错。"""
+ schema=execution_schema(platform)
+ if schema is EXECUTION_SCHEMA or list(error.absolute_path)!=['daily_new_limit']:return None
+ return f"每日首聊上限须为0至{schema['properties']['daily_new_limit']['maximum']}的整数"
 
 
 def view_config(case):
@@ -79,11 +92,15 @@ def save_config(store,case,body):
  if not isinstance(cfg['jd'],str) or not 1<=len(cfg['jd'].strip())<=20000:raise SourcingError('JD 必须为非空文字，最多两万字')
  try:
   if cfg['plan'] is not None:jsonschema.validate(cfg['plan'],PLAN_SCHEMA)
-  jsonschema.validate(cfg['execution'],EXECUTION_SCHEMA)
+  try:jsonschema.validate(cfg['execution'],execution_schema(case.get('platform') or 'boss'))
+  except jsonschema.ValidationError as e:
+   if limit_error(e,case.get('platform') or 'boss'):raise SourcingError(limit_error(e,case.get('platform') or 'boss')) from e
+   raise
   if cfg['execution']['nudge_start_hour']>=cfg['execution']['nudge_end_hour']:raise SourcingError('追聊开始时间必须早于结束时间')
   from .autonomy import validate_reply
   validate_reply(cfg['execution']['resume_receipt_message'],[],[])
-  checked_filters(cfg['filters'])
+  from .sourcing_platform import adapter_for
+  adapter_for('boss').recommend.checked_filters(cfg['filters'])  # 推荐筛选条件目前只有 BOSS 一套校验
   if cfg['anonymous_job'] is not None:
    checked_brief({'job':cfg['anonymous_job'],'candidate':{k:'' for k in ('experience','availability','visible_evidence','coverage')}})
  except (jsonschema.ValidationError,TypeError) as e:raise SourcingError('配置格式不合法：'+str(e).splitlines()[0]) from e
@@ -110,7 +127,7 @@ def save_config(store,case,body):
  case['job']['snapshot']['requirements']=cfg['jd'];case['job']['revision']+=1
  case['confirmed_facts']=cfg['facts']
  case.update(search_plan=cfg['plan'],anonymous_job=cfg['anonymous_job'],desired_greeting=cfg['greeting'].strip(),
-             recommend_filters=cfg['filters'],execution=cfg['execution'],faq=cfg['faq'],job_sourcing={'greeting':cfg['greeting'].strip(),'outreach_terms':list(cfg['execution']['outreach_terms']),'recommend_filters':list(cfg['filters']),'must_haves':copy.deepcopy((case.get('job_sourcing') or {}).get('must_haves') or [])})
+             recommend_filters=cfg['filters'],execution=cfg['execution'],faq=cfg['faq'],job_sourcing={'greeting':cfg['greeting'].strip(),'outreach_terms':list(cfg['execution']['outreach_terms']),'recommend_filters':list(cfg['filters']),'must_haves':copy.deepcopy((case.get('job_sourcing') or {}).get('must_haves') or []),**({'must_have_drafts':copy.deepcopy(case['job_sourcing']['must_have_drafts'])} if (case.get('job_sourcing') or {}).get('must_have_drafts') else {})})  # 11-30 Task 4：保存岗位配置不丢未核对的 JD 必须项草稿
  policy=case.get('autonomy',{})
  policy.update(revision=policy.get('revision',0)+1,**{k:cfg['execution'][k] for k in ('poll_seconds','daily_new_limit','max_messages_per_candidate_day')})
  case['autonomy']=policy

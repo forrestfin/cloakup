@@ -13,31 +13,36 @@ import time
 from urllib.parse import urlparse
 
 from .boss_contact import _observation
+from .access import RISK_FLASH_JS,RISK_NOTICE_JS,boss_risk_notice,boss_risk_source,state_risk,stop_for_risk_notice
+from .boss_selectors import inject,selector as registered,chat_row_for,observe as observe_locators,mark_healthy
 from .sourcing import SourcingError
 
 CHAT_URL = 'https://www.zhipin.com/web/chat/index'
 
 # data-id is the platform's actual conversation key, distinct from geek_id.
-ROWS_JS = r'''(()=>{const rows=Array.from(document.querySelectorAll('.geek-item[data-id]:not(.group-item)')).filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0}).filter(e=>/^[1-9]\d*-\d+$/.test(e.getAttribute('data-id')||''));return rows.map(e=>({chat_id:e.getAttribute('data-id'),text:(e.innerText||'').trim(),receiver:e.querySelector('.geek-name')?.innerText.trim(),job_title:e.querySelector('.source-job')?.innerText.trim(),class_name:e.className,unread:!!Array.from(e.querySelectorAll('[class*=badge],[class*=unread],[class*=red-dot]')).find(n=>{const r=n.getBoundingClientRect();return r.width>0&&r.height>0})}));})()'''
+ROWS_JS = inject(r'''(()=>{const rows=Array.from(document.querySelectorAll('@@chat.row@@')).filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0}).filter(e=>/^[1-9]\d*-\d+$/.test(e.getAttribute('data-id')||''));return rows.map(e=>({chat_id:e.getAttribute('data-id'),text:(e.innerText||'').trim(),receiver:e.querySelector('@@chat.row_name@@')?.innerText.trim(),job_title:e.querySelector('@@chat.row_job@@')?.innerText.trim(),class_name:e.className,unread:!!Array.from(e.querySelectorAll('@@chat.row_unread@@')).find(n=>{const r=n.getBoundingClientRect();return r.width>0&&r.height>0})}));})()''')
+
+# 列表为空时找“全部”筛选入口（只读，给出唯一的 CSS 路径），清掉残留的“未读”筛选。
+FILTER_PROBE_JS = inject(r'''(()=>{const root=document.querySelector('@@chat.filter@@');if(!root)return null;const leaves=Array.from(root.querySelectorAll('*')).filter(e=>!e.children.length&&(e.innerText||'').trim()==='全部');if(leaves.length!==1)return null;let e=leaves[0],parts=[];for(;e&&e.nodeType===1;e=e.parentElement){if(e.id){parts.unshift('#'+CSS.escape(e.id));break;}const same=e.parentElement?Array.from(e.parentElement.children).filter(n=>n.tagName===e.tagName):[];parts.unshift(e.tagName.toLowerCase()+(same.length>1?':nth-of-type('+(same.indexOf(e)+1)+')':''));}return parts.join(' > ')})()''')
 
 # One identity contract for imports, reads and pre-send verification.
-IDENTITY_READER_JS = r'''(title,chatId=null,expectedName=null)=>{
+IDENTITY_READER_JS = inject(r'''(title,chatId=null,expectedName=null)=>{
  // 零宽/软连字符不可见，不能让它们破坏整字段相等比较。
  const norm=v=>(v||'').replace(/\s+/g,'').replace(/[\u200b-\u200f\u2060-\u2064\ufeff\u00ad]/g,'').replace(/^[：:]+|[：:]+$/g,'');
  const visible=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&getComputedStyle(e).visibility!=='hidden'};
  // 元素实际渲染出的完整文字：只拼接有布局盒的文本节点，隐藏文字不计入。
  const renderedText=root=>{const w=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);let s='';for(let n=w.nextNode();n;n=w.nextNode()){const p=n.parentElement;if(!p||getComputedStyle(p).visibility==='hidden')continue;const r=document.createRange();r.selectNodeContents(n);if(r.getClientRects().length)s+=n.textContent;}return norm(s)};
- const rows=Array.from(document.querySelectorAll('.geek-item[data-id]:not(.group-item)')).filter(visible).filter(e=>/^[1-9]\d*-\d+$/.test(e.getAttribute('data-id')||''));
+ const rows=Array.from(document.querySelectorAll('@@chat.row@@')).filter(visible).filter(e=>/^[1-9]\d*-\d+$/.test(e.getAttribute('data-id')||''));
  const selected=rows.filter(r=>r.classList.contains('selected'));
  const evidence={selected_rows:selected.length,visible_rows:rows.length,header_candidates:0,job_matched:0,name_matched:0,header_jobs:[],target_row_present:!chatId||rows.some(r=>r.getAttribute('data-id')===chatId)};
  if(selected.length>1)return {valid:false,reason_code:'selected_row_ambiguous',evidence};
  if(chatId&&selected.length===1&&selected[0].getAttribute('data-id')!==chatId)return {valid:false,reason_code:'selected_target_mismatch',evidence};
  const candidates=selected.length===1?selected:rows;
  const fields=root=>Array.from(root.querySelectorAll('*')).filter(visible).flatMap(e=>[...(!e.children.length?[e.innerText]:[]),...Array.from(e.childNodes).filter(n=>n.nodeType===3).map(n=>n.textContent)]).map(norm).filter(Boolean);
- const leaves=Array.from(document.querySelectorAll('#container *')).filter(visible).filter(e=>!e.children.length&&/沟通职位/.test(e.innerText||''));
+ const leaves=Array.from(document.querySelectorAll('@@chat.container@@ *')).filter(visible).filter(e=>!e.children.length&&/沟通职位/.test(e.innerText||''));
  const headers=new Set(),matches=new Map();
  for(const leaf of leaves){for(let e=leaf,i=0;e&&i<9;e=e.parentElement,i++){
-  if(e.matches('.geek-item')||e.querySelector('.geek-item,.message-item,.item-message,[contenteditable="true"],textarea'))break;
+  if(e.matches('@@chat.row_any@@')||e.querySelector('@@chat.row_any@@,@@chat.message@@,@@chat.editor@@'))break;
   if(!visible(e)||!(e.innerText||'').includes('在线简历'))continue;
   if(headers.has(e))continue;headers.add(e);evidence.header_candidates++;
   const values=fields(e),job=values.some(v=>v.replace(/^沟通职位[：:]?/,'')===norm(title));
@@ -46,15 +51,15 @@ IDENTITY_READER_JS = r'''(title,chatId=null,expectedName=null)=>{
   if(!job)continue;evidence.job_matched++;
   // A display name may be composed of multiple inline text spans.
   // Accept the entire name element only, never a substring of the header.
-  const nameFields=Array.from(e.querySelectorAll('.geek-name,.geek-name-text,[class~="candidate-name"],b,strong')).filter(visible)
+  const nameFields=Array.from(e.querySelectorAll('@@chat.header_name@@')).filter(visible)
    .map(n=>norm(n.innerText));
   // 姓名可能拆成多段并带认证徽标，外层也不一定是固定类名：
   // 仍只接受“某个头部元素渲染出的完整文字＝姓名”，不做子串匹配。
   const wholeTexts=Array.from(e.querySelectorAll('*')).map(renderedText).filter(Boolean);
   for(const row of candidates){
-   const id=row.getAttribute('data-id'),rowJob=norm(row.querySelector('.source-job')?.innerText);
+   const id=row.getAttribute('data-id'),rowJob=norm(row.querySelector('@@chat.row_job@@')?.innerText);
    if(rowJob&&rowJob!==norm(title))continue;
-   const name=(row.querySelector('.geek-name')?.innerText||((id===chatId)?expectedName:'')||'').trim();
+   const name=(row.querySelector('@@chat.row_name@@')?.innerText||((id===chatId)?expectedName:'')||'').trim();
    if(!name||(!values.includes(norm(name))&&!nameFields.includes(norm(name))&&!wholeTexts.includes(norm(name))))continue;
    if(expectedName&&norm(name)!==norm(expectedName))continue;
    evidence.name_matched++;
@@ -66,16 +71,16 @@ IDENTITY_READER_JS = r'''(title,chatId=null,expectedName=null)=>{
  const identity=Array.from(matches.values())[0];
  if(chatId&&identity.chat_id!==chatId)return {valid:false,reason_code:'selected_target_mismatch',evidence};
  return {valid:true,...identity,evidence};
-}'''
+}''')
 IDENTITY_JS = r'''(()=>{const result=(IDENTITY_READER)(EXPECTED_TITLE);if(!result.valid)return null;delete result.headerElement;return result;})()'''.replace('IDENTITY_READER',IDENTITY_READER_JS)
 
 # Status labels can be siblings of the bubble; never borrow a different message's label.
-MESSAGE_STATUS_JS = r'''(e,body)=>{
+MESSAGE_STATUS_JS = inject(r'''(e,body)=>{
  const visible=n=>{const r=n.getBoundingClientRect();return r.width>0&&r.height>0};
- const leafMessages=root=>Array.from(root.querySelectorAll('.message-item,.item-message')).filter(n=>!n.querySelector('.message-item,.item-message'));
+ const leafMessages=root=>Array.from(root.querySelectorAll('@@chat.message@@')).filter(n=>!n.querySelector('@@chat.message@@'));
  let root=e;
  for(let depth=0;root&&depth<3;depth++,root=root.parentElement){
-  if(root===document.body||root.id==='container'||root.querySelector('.geek-item,[contenteditable="true"],textarea'))break;
+  if(root===document.body||root.id==='container'||root.querySelector('@@chat.row_any@@,@@chat.editor@@'))break;
   const messages=leafMessages(root);if(messages.some(n=>n!==e))break;
   const labels=Array.from(root.querySelectorAll('*')).filter(n=>!n.children.length&&visible(n)&&!(body&&(n===body||body.contains(n)))).map(n=>(n.innerText||'').trim());
   const error=labels.find(t=>/^(发送失败|重新发送|正在发送|网络异常)$/.test(t));
@@ -84,37 +89,37 @@ MESSAGE_STATUS_JS = r'''(e,body)=>{
   if(label)return {status:label==='已读'?'read':'delivered',status_evidence:{label,scope:depth===0?'message':'single_message_wrapper'}};
  }
  return {status:'unverified'};
-}''' 
+}''')
 
 # Candidate and recruiter sides must be explicit CSS states, never inferred
 # from matching text against a locally generated draft.
-SNAPSHOT_JS = r'''(()=>{
+SNAPSHOT_JS = inject(r'''(()=>{
  const identity=(IDENTITY_READER)(EXPECTED_TITLE,CHAT_ID,EXPECTED_NAME);
  if(!identity.valid)return {valid:false,reason:'会话收件人或岗位未核实',reason_code:identity.reason_code,evidence:identity.evidence};
  const header=identity.headerElement,name=identity.receiver,title=identity.job_title;
  const cssPath=e=>{const a=[];for(;e&&e.nodeType===1;e=e.parentElement){if(e.id){a.unshift('#'+CSS.escape(e.id));break;}const siblings=e.parentElement?Array.from(e.parentElement.children).filter(n=>n.tagName===e.tagName):[];a.unshift(e.tagName.toLowerCase()+(siblings.length>1?':nth-of-type('+(siblings.indexOf(e)+1)+')':''));}return a.join(' > ')};
  const messageStatus=STATUS_FUNCTION;
- const selector='.message-item, .item-message';
- const nodes=Array.from(document.querySelectorAll(selector)).filter(e=>!e.querySelector('.item-system,.message-dialog-center'));
+ const selector='@@chat.message_snapshot@@';
+ const nodes=Array.from(document.querySelectorAll(selector)).filter(e=>!e.querySelector('@@chat.message_system@@'));
  const messages=nodes.filter(e=>!nodes.some(n=>n!==e&&e.contains(n))).map(e=>{
    const cls=(e.className||'')+' '+(e.parentElement?.className||'');
-   const out=!!e.querySelector('.item-myself')||/(^|\s)(sent|self|mine|right|item-myself)(\s|$)/.test(cls);
-   const inc=!!e.querySelector('.item-friend')||/(^|\s)(received|other|left|item-friend)(\s|$)/.test(cls);
-   const body=e.querySelector('.text-content')||e.querySelector('.message-text')||e.querySelector('.message-content')||e.querySelector('.text');
+   const out=!!e.querySelector('@@chat.message_out@@')||/(^|\s)(sent|self|mine|right|item-myself)(\s|$)/.test(cls);
+   const inc=!!e.querySelector('@@chat.message_in@@')||/(^|\s)(received|other|left|item-friend)(\s|$)/.test(cls);
+   const body=e.querySelector('@@chat.body_text_content@@')||e.querySelector('@@chat.body_message_text@@')||e.querySelector('@@chat.body_message_content@@')||e.querySelector('@@chat.body_text@@');
    const t=(body?.innerText||'').trim();
    const platformControl=/我想要?和您交换(?:微信|电话)|对方想发送(?:加密)?附件简历给您|已同意.{0,12}(?:发送|接收).{0,6}简历/.test(e.innerText||'');
    return {platform_id:e.getAttribute('data-mid')||e.getAttribute('data-msgid')||e.getAttribute('data-id')||e.id||'',
       platform_control:platformControl,direction:out&&!inc?'out':inc&&!out?'in':'unknown',text:t,
       ...messageStatus(e,body),
       timestamp:e.querySelector('time')?.getAttribute('datetime')||e.getAttribute('data-time')||'',
-      resume_selector:cssPath(Array.from(e.querySelectorAll('*')).find(n=>!n.children.length&&(n.innerText||'').trim()==='点击预览附件简历')||e.querySelector('a[download],.resume-card,.file-card')),
-      attachment:!!e.querySelector('a[download],.resume-card,.file-card'),
-      resume:!platformControl&&(!!e.querySelector('.resume-card')||(/点击预览附件简历/.test(e.innerText||'')&&/\.(?:pdf|docx?|jpe?g|png)(?:\s|$)/i.test(e.innerText||''))||(/简历|resume|\bcv\b/i.test(e.innerText||'')&&!!e.querySelector('.file-card,a[download]')))};});
- const editors=Array.from(document.querySelectorAll('[contenteditable="true"],textarea')).filter(e=>{const r=e.getBoundingClientRect();return r.width&&r.height});
+      resume_selector:cssPath(Array.from(e.querySelectorAll('*')).find(n=>!n.children.length&&(n.innerText||'').trim()==='点击预览附件简历')||e.querySelector('@@chat.attachment@@')),
+      attachment:!!e.querySelector('@@chat.attachment@@'),
+      resume:!platformControl&&(!!e.querySelector('@@chat.resume_card@@')||(/点击预览附件简历/.test(e.innerText||'')&&/\.(?:pdf|docx?|jpe?g|png)(?:\s|$)/i.test(e.innerText||''))||(/简历|resume|\bcv\b/i.test(e.innerText||'')&&!!e.querySelector('@@chat.file_card@@')))};});
+ const editors=Array.from(document.querySelectorAll('@@chat.editor@@')).filter(e=>{const r=e.getBoundingClientRect();return r.width&&r.height});
  const sensitive=header.querySelectorAll('img').length;
  return {valid:true,chat_id:CHAT_ID,receiver:name,job_title:title,header:header.innerText,
          messages,editor_count:editors.length,editor_value:editors.length===1?(editors[0].value||editors[0].innerText||''):'',coverage:'当前沟通页已加载的消息；不代表平台全部历史'};
-})()'''
+})()''')
 
 
 def is_chat_page(page):
@@ -136,6 +141,7 @@ async def evaluate(session, expression):
             host=urlparse(session.page.url).hostname
             if host not in (None,'www.zhipin.com') or not hasattr(session,'navigate'):
                 raise SourcingError('当前页面不在可恢复的沟通上下文，未执行读写')
+            list_changed(session,'navigate')
             await session.navigate(CHAT_URL)
         await _observation(session)  # genuine login / challenge handoff, never a bypass
     if not is_chat_page(session.page):
@@ -146,19 +152,29 @@ async def evaluate(session, expression):
 
 async def _checked_menu(session):
     obs = await _observation(session)
-    if obs.raw.get('challenge') or any(t in obs.raw.get('text','') for t in ('环境存在异常','操作过于频繁','账号存在异常')):
-        raise SourcingError('平台出现校验，自动沟通已停止')
+    notice=boss_risk_notice(obs)
+    if notice:stop_for_risk_notice(session,notice,boss_risk_source(obs))  # 平台风险提示即停，交给管理员
+    if obs.raw.get('challenge'):
+        raise SourcingError('平台出现校验，自动沟通已停止',error_level='page',error_code='verification_required')
     session._boss_chat_page=session.page
+
+
+def importable(case, row):
+    """列表上一条还没接手的会话能不能导入这个岗位（12-01 3a 设计 5.3 的平台入口）：BOSS 照旧看行文字里有没有岗位名。"""
+    return case['job']['label'] in row['text']
 
 
 async def open_menu(session):
     if urlparse(session.page.url).path != '/web/chat/index':
+        list_changed(session,'navigate')
         await session.navigate(CHAT_URL)
-    await _checked_menu(session)
+    await _checked_menu(session)  # 登录、验证、风险提示每次都查，复用列表时也一样
+    # 11-28 第三批 A：本轮已读过列表就直接复用，不再回顶部重读。
+    snap=_fresh_round(session)
+    if snap:return [dict(r) for r in snap['rows']]
     # 11-25 FDE交付工程师：上一轮打开老会话后虚拟列表停在下方，顶部的新来信行不在 DOM 里，新岗位的主动招呼一直没被读到。
-    # 每次读列表前先把列表容器滚回顶部（只滚动，不点击）；在下方的已知会话仍由 include_chat_rows 滚出来。
-    if await evaluate(session, LIST_SCROLL_JS.replace('MODE', json.dumps('top'))):
-        await asyncio.sleep(.3)
+    # 每次读列表前先把列表容器滚回顶部（只滚动，不点击）；在下方的已知会话仍由 include_chat_rows 滚出来。滚一次计 1 次页面操作并走节奏器。
+    top=await _paced_scroll(session,lambda mode:evaluate(session,LIST_SCROLL_JS.replace('MODE',json.dumps(mode))),'top')
     rows = await evaluate(session, ROWS_JS)
     if not rows:
         for _ in range(4):
@@ -170,8 +186,8 @@ async def open_menu(session):
         # 有草稿、掉登录、平台验证时不刷新，交给原有流程处理。
         from . import page_health
         state=await page_health.heal(session,'chat')
-        if state.get('reason')=='login_required':raise SourcingError('BOSS 已显示登录表单，请在专用窗口重新登录后继续；未执行联系')
-        if state.get('reason')=='verification_required':raise SourcingError('平台出现校验，自动沟通已停止')
+        if state.get('reason')=='login_required':raise SourcingError('BOSS 已显示登录表单，请在专用窗口重新登录后继续；未执行联系',error_level='page',error_code='login_required')
+        if state.get('reason')=='verification_required':raise SourcingError('平台出现校验，自动沟通已停止',error_level='page',error_code='verification_required')
         if state.get('healed_by'):
             await _checked_menu(session)
             for _ in range(10):
@@ -181,8 +197,7 @@ async def open_menu(session):
     if not rows:
         # A retained 'unread' filter can hide a reply as soon as it is opened.
         # Reset only the message-list All filter, never a conversation editor.
-        probe=r'''(()=>{const root=document.querySelector('.chat-message-filter-left');if(!root)return null;const leaves=Array.from(root.querySelectorAll('*')).filter(e=>!e.children.length&&(e.innerText||'').trim()==='全部');if(leaves.length!==1)return null;let e=leaves[0],parts=[];for(;e&&e.nodeType===1;e=e.parentElement){if(e.id){parts.unshift('#'+CSS.escape(e.id));break;}const same=e.parentElement?Array.from(e.parentElement.children).filter(n=>n.tagName===e.tagName):[];parts.unshift(e.tagName.toLowerCase()+(same.length>1?':nth-of-type('+(same.indexOf(e)+1)+')':''));}return parts.join(' > ')})()'''
-        selector=await evaluate(session,probe)
+        selector=await evaluate(session,FILTER_PROBE_JS)
         if selector:
             async def reset_filter():
                 loc=session.page.locator(selector)
@@ -192,17 +207,22 @@ async def open_menu(session):
             for _ in range(6):
                 await asyncio.sleep(.5);rows=await evaluate(session,ROWS_JS)
                 if rows:break
+    if not rows:
+        # 11-28 第四批 B：自愈、清筛选后仍一行都没有：一次只读检查列表与会话区的定位，看是不是页面结构变了（会话区是发送类，失效即暂停）。
+        await observe_locators(session,'chat',CHAT_LIST_CHECK,lambda expr:evaluate(session,expr))
+    else:mark_healthy(session,('chat.row',))
     ids = [r['chat_id'] for r in rows]
     if len(ids) != len(set(ids)):
         raise SourcingError('沟通列表会话标识不唯一')
+    _fill_round(session,rows,top.get('pos',0) if top else None)
     return rows
 
 
 class ChatSelectionUnavailable(SourcingError):
     """Transient list layout problem; never a send failure."""
 
-    def __init__(self,message,*,stage='selection',reason='unavailable',exception_type=None):
-        super().__init__(message)
+    def __init__(self,message,*,stage='selection',reason='unavailable',exception_type=None,error_level=None,error_code=None):
+        super().__init__(message,error_level=error_level,error_code=error_code)
         self.diagnostics={'stage':stage,'reason':reason,'exception_type':exception_type}
 
 
@@ -246,18 +266,20 @@ def _selection_timeout(stage,exc):
         stage=stage,reason=reason,exception_type=type(exc).__name__)
 
 
-RECOVERY_GUARD_JS=r'''(()=>{
- const editors=Array.from(document.querySelectorAll('[contenteditable="true"],textarea'));
+RECOVERY_GUARD_JS=inject(r'''(()=>{
+ const editors=Array.from(document.querySelectorAll('@@chat.editor@@'));
  const visible=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};
  const text=document.body?.innerText||'';
  return {editor_count:editors.length,
    has_draft:editors.some(e=>(e.value||e.innerText||'').trim().length>0),
-   chat_rows:document.querySelectorAll('.geek-item[data-id]:not(.group-item)').length,
+   chat_rows:document.querySelectorAll('@@chat.row@@').length,
    login:!!Array.from(document.querySelectorAll('input[type="password"]')).find(visible)||
      !!Array.from(document.querySelectorAll('button')).find(e=>visible(e)&&/^(登录\/注册|扫码登录|密码登录|短信登录)$/.test((e.innerText||'').trim())),
-   challenge:/环境存在异常|操作过于频繁|账号存在异常|请完成安全验证|请完成验证|拖动滑块/.test(text)||
+   risk_notice:__RISK_NOTICE__,
+   risk_flash:__RISK_FLASH__,
+   challenge:/请完成安全验证|请完成验证|拖动滑块/.test(text)||
      !!Array.from(document.querySelectorAll('iframe[src*="captcha"],iframe[src*="verify"],[class*="captcha"]')).find(visible)};
-})()'''
+})()''').replace('__RISK_NOTICE__',RISK_NOTICE_JS).replace('__RISK_FLASH__',RISK_FLASH_JS)
 
 
 # 浏览器刚启动或刚打开沟通页时，编辑器和会话列表都还没画出来（两者都是 0）。
@@ -267,17 +289,20 @@ RENDER_WAIT_READS = 8
 
 def _unrendered(state):
     if not isinstance(state,dict):return True
-    if state.get('login') or state.get('challenge') or state.get('has_draft'):return False
+    if state.get('login') or state.get('challenge') or state.get('has_draft') or state_risk(state)[0]:return False
     return not state.get('editor_count') and not state.get('chat_rows')
 
 
-async def _settled_guard_state(page):
+async def _settled_guard_state(page,session=None):
+    """读恢复核验状态；页面出现平台风险提示时经 stop_for_risk_notice 立即暂停任务并抛出 PlatformRiskNotice（不当成平台验证）。"""
     from .pacing import lognormal
     state=await _bound_read(page,RECOVERY_GUARD_JS)
     for _ in range(RENDER_WAIT_READS):
         if not _unrendered(state):break
         await asyncio.sleep(lognormal(2.0,0.4,0.8,5))
         state=await _bound_read(page,RECOVERY_GUARD_JS)
+    notice,source=state_risk(state)
+    if notice:stop_for_risk_notice(session,notice,source)
     return state
 
 
@@ -291,13 +316,14 @@ async def recover_chat_selection(session):
         # 浏览器刚启动时往往还没有沟通页。先打开沟通页再核验，不把整个任务停掉。
         if exc.diagnostics.get('reason')!='page_missing' or not hasattr(session,'navigate'):
             return blocked(exc.diagnostics['reason'])
+        list_changed(session,'navigate')
         await session.navigate(CHAT_URL)
         try:page=_selection_page(session)
         except ChatSelectionUnavailable as again:return blocked(again.diagnostics['reason'])
     stage='recover_guard'
     async def guard():
         if session.page is not page or not is_chat_page(page):return blocked('page_changed')
-        state=await _settled_guard_state(page)
+        state=await _settled_guard_state(page,session)
         if session.page is not page or not is_chat_page(page):return blocked('page_changed')
         if not isinstance(state,dict):return blocked('editor_unavailable')
         if state.get('login'):return blocked('login_required')
@@ -319,12 +345,16 @@ async def recover_chat_selection(session):
             if is_chat_page(page):return
             stage='recover_reload'
             reloaded=True
+            list_changed(session,'reload')
             await asyncio.wait_for(page.goto(CHAT_URL,wait_until='domcontentloaded',timeout=15000),timeout=20)
-        await session._act('navigate',reload_menu)
+        # Fix round 1：已经在沟通页时不刷新，也就不占整页跳转子预算（每小时 6 次）：按一次普通页面操作计；要打开沟通页时才是 navigate。
+        await session._act('navigate' if not is_chat_page(page) else 'recheck',reload_menu)
         if result:return result
         stage='recover_verify'
         obs=await _observation(session)
         from .access import boss_login_required,boss_verification_required
+        notice=boss_risk_notice(obs)
+        if notice:stop_for_risk_notice(session,notice,boss_risk_source(obs))
         if boss_login_required(obs):return {**blocked('login_required'),'page_reloaded':reloaded}
         if boss_verification_required(obs):return {**blocked('verification_required'),'page_reloaded':reloaded}
         if session.page is not page or not is_chat_page(page):return {**blocked('page_changed'),'page_reloaded':reloaded}
@@ -338,17 +368,112 @@ async def recover_chat_selection(session):
 # 滚动会话列表的可滚动容器：top 回到顶部，next 下移约一屏；返回是否到底。
 # 找真正在滚的列表容器：不只看 overflow 样式（BOSS 的虚拟列表不一定声明 auto/scroll），
 # 以设置 scrollTop 后是否真的移动为准；都不行时让最后（或第一）一行滚进视野，带动列表加载。
-LIST_SCROLL_JS = r'''((mode)=>{const items=document.querySelectorAll('.geek-item[data-id]:not(.group-item)');if(!items.length)return null;for(let e=items[0].parentElement;e&&e!==document.body&&e!==document.documentElement;e=e.parentElement){if(e.scrollHeight<=e.clientHeight+1)continue;const before=e.scrollTop;e.scrollTop=mode==='top'?0:before+Math.max(1,Math.floor(e.clientHeight*0.8));if(e.scrollTop!==before||before>0||mode==='top')return {moved:e.scrollTop!==before,end:e.scrollTop+e.clientHeight>=e.scrollHeight-1,via:'container'};}const target=items[mode==='top'?0:items.length-1];target.scrollIntoView({block:mode==='top'?'start':'end',behavior:'instant'});return {moved:true,end:false,via:'into_view'};})(MODE)'''
-LIST_REVEAL_STEPS = 40
+# 11-28 第三批 B：mode 也可以是本轮记下的 scrollTop 数值（回到找到某行时的位置）；返回 pos 供同一轮复用。
+LIST_SCROLL_JS = inject(r'''((mode)=>{const items=document.querySelectorAll('@@chat.row@@');if(!items.length)return null;const at=typeof mode==='number';for(let e=items[0].parentElement;e&&e!==document.body&&e!==document.documentElement;e=e.parentElement){if(e.scrollHeight<=e.clientHeight+1)continue;const before=e.scrollTop;e.scrollTop=at?mode:mode==='top'?0:before+Math.max(1,Math.floor(e.clientHeight*0.8));if(e.scrollTop!==before||before>0||mode==='top'||at)return {moved:e.scrollTop!==before,end:e.scrollTop+e.clientHeight>=e.scrollHeight-1,via:'container',pos:e.scrollTop};}if(at)return null;const target=items[mode==='top'?0:items.length-1];target.scrollIntoView({block:mode==='top'?'start':'end',behavior:'instant'});return {moved:true,end:false,via:'into_view',pos:null};})(MODE)''')
+# 11-28 第三批 B：一次扫描最多 20 步（原 40 步）；只能调小。
+LIST_REVEAL_STEPS = 20
 # 滚到底后列表可能还在加载更早的会话：等一下再滚，最多这么多次，才算确认到底。
 LIST_END_WAITS = 3
 
 
-async def _reveal(scroll, found):
+def _spend_scroll(session, **kw):
+    """11-28 第二批 D：程序滚动列表一段计 1 次页面操作（不经过 _act，原来连每分钟上限都绕过）；预算用完时抛异常、不再滚。"""
+    spend=getattr(session,'spend_page_action',None)
+    if spend is not None:spend('scroll',**kw)
+
+
+async def _paced_scroll(session, scroll, mode):
+    """11-28 第三批 B：程序滚动列表一段：先计入页面操作预算（用完就抛、不滚），再走会话现有节奏器（思考间隔、每分钟上限），
+    滚完等列表画好（有上限的随机等待，不再固定 0.3 秒一跳）。"""
+    from .pacing import lognormal
+    _spend_scroll(session)
+    snap=_chat_round(session)
+    if snap:snap['at_top']=False
+    pacer=getattr(session,'pacer',None)
+    if pacer is not None:await pacer.before_action('scroll')
+    try:return await scroll(mode)
+    finally:
+        if pacer is not None:pacer.mark_action()
+        await asyncio.sleep(lognormal(.4,.3,.2,1.0))
+
+
+# ---- 11-28 第三批 A/B：一轮只读一次沟通列表，各岗位共用 ----
+# 执行器每轮开始 begin_list_round：本轮第一次 open_menu 读到的行、滚出来的行和它们所在的位置存在会话上，
+# 同一轮后面的岗位、open_conversation、select_chat_row 复用，不再各自从顶部重读重滚。
+# 只在本轮有效：发送、跳转、刷新、换标签页后作废，下次用到时重读。打开会话后、发送前的身份核验照旧逐条在页面上读，不用这里的缓存。
+
+def begin_list_round(session, round_id, targets=()):
+    """开始新一轮：targets 是本轮各岗位需要滚出来的会话（简历申请、待核验原会话、到期的放下会话），合并后滚一遍。"""
+    try:session._chat_list_round={'round':round_id,'targets':list(dict.fromkeys(t for t in targets if t)),'rows':None}
+    except AttributeError:pass
+
+
+def end_list_round(session):
+    """本轮结束（或执行器退出）：之后的调用照旧每次读页面。"""
+    try:session._chat_list_round=None
+    except AttributeError:pass
+
+
+def list_changed(session, reason=''):
+    """发送、跳转、刷新之后列表顺序或内容会变：本轮缓存作废，下次用到时重读。"""
+    snap=getattr(session,'_chat_list_round',None)
+    if isinstance(snap,dict):snap.update(rows=None,revealed={},positions={},scanned=set(),list_end=False,at_top=False)
+
+
+def _nav_epoch(page):
+    """页面主框架每跳转一次加 1（含站点自己的重定向），作为本轮缓存是否还有效的依据之一。"""
+    if page is not None and hasattr(page,'on') and not getattr(page,'_cloakup_list_listener',False):
+        def navigated(frame):
+            if getattr(frame,'parent_frame',None) is None:page._cloakup_list_epoch=getattr(page,'_cloakup_list_epoch',0)+1
+        try:page.on('framenavigated',navigated);page._cloakup_list_listener=True
+        except (AttributeError,TypeError):pass
+    return getattr(page,'_cloakup_list_epoch',0)
+
+
+def _chat_round(session):
+    snap=getattr(session,'_chat_list_round',None)
+    return snap if isinstance(snap,dict) else None
+
+
+def _fresh_round(session):
+    """本轮缓存仍有效时返回它；同一标签页、地址没变、没跳转过、没被作废。"""
+    snap=_chat_round(session)
+    if not snap or snap.get('rows') is None:return None
+    page=getattr(session,'page',None)
+    if page is not snap.get('page') or getattr(page,'url',None)!=snap.get('url') or _nav_epoch(page)!=snap.get('epoch'):
+        list_changed(session,'page_changed');return None
+    return snap
+
+
+def _fill_round(session, rows, top_pos):
+    snap=_chat_round(session)
+    if snap is None or not rows:return
+    page=getattr(session,'page',None)
+    snap.update(rows=[dict(r) for r in rows],page=page,url=getattr(page,'url',None),epoch=_nav_epoch(page),revealed={},scanned=set(),list_end=False,at_top=top_pos==0,
+                positions={r['chat_id']:top_pos for r in rows} if top_pos is not None else {})
+
+
+def _known_row(session, chat_id):
+    snap=_fresh_round(session)
+    if not snap:return None
+    return next((r for r in snap['rows'] if r['chat_id']==chat_id),None) or snap['revealed'].get(chat_id)
+
+
+def _known_position(session, chat_id):
+    snap=_fresh_round(session)
+    return (snap or {}).get('positions',{}).get(chat_id)
+
+
+def _note_position(session, chat_id, pos):
+    snap=_fresh_round(session)
+    if snap and pos is not None:snap['positions'][chat_id]=pos
+
+
+async def _reveal(scroll, found, session=None, *, start='top'):
     """逐屏滚动虚拟列表直到 found() 为真；只滚动列表容器，不点击。
 
     返回 (是否找到, 是否确认已到底)。11-24：老会话在 12 屏以外，原来最多滚 12 步就放弃，
-    5 条会话因此被隔离且一直复核不过。
+    5 条会话因此被隔离且一直复核不过。每滚一段计入页面操作预算并走节奏器，最多 LIST_REVEAL_STEPS 步。
     """
     from .logbook import log
     end_waits=0;via=None
@@ -356,10 +481,9 @@ async def _reveal(scroll, found):
         log('state',type='list_reveal',found=hit,reached_end=end,steps=steps,via=via)
         return hit,end
     for step in range(LIST_REVEAL_STEPS):
-        state=await scroll('top' if step==0 else 'next')
+        state=await _paced_scroll(session,scroll,start if step==0 else 'next')
         if not state:return done(False,False,step)
         via=state.get('via',via)
-        await asyncio.sleep(.3)
         if await found():return done(True,False,step+1)
         if state.get('end'):
             if end_waits>=LIST_END_WAITS:return done(False,True,step+1)
@@ -369,17 +493,35 @@ async def _reveal(scroll, found):
 
 
 async def include_chat_rows(session, rows, chat_ids):
-    """把已知、但被虚拟列表滚出可视区的会话行并入本轮。只滚动查找，不点击。"""
+    """把已知、但被虚拟列表滚出可视区的会话行并入本轮。只滚动查找，不点击。
+
+    11-28 第三批 A/B：本轮缓存有效时，先用本轮已滚出来的行；还缺的连同本轮清单里其他岗位的目标合并滚一遍，
+    滚过的目标本轮不再重滚（找不到交给各自已有的退避）。"""
     wanted=[chat_id for chat_id in chat_ids if chat_id and chat_id not in {row['chat_id'] for row in rows}]
     if not wanted:return rows
     found=list(rows);seen={row['chat_id'] for row in found}
-    async def scroll(mode):return await evaluate(session,LIST_SCROLL_JS.replace('MODE',json.dumps(mode)))
+    snap=_fresh_round(session)
+    targets=wanted
+    if snap:
+        for chat_id,row in snap['revealed'].items():
+            if chat_id not in seen:found.append(row);seen.add(chat_id)
+        if all(chat_id in seen or chat_id in snap['scanned'] for chat_id in wanted):return found
+        known={r['chat_id'] for r in snap['rows']}|set(snap['revealed'])
+        targets=[chat_id for chat_id in dict.fromkeys([*wanted,*snap['targets']]) if chat_id not in known and chat_id not in snap['scanned']]
+        if not targets:return found
+    at={'pos':None}
+    async def scroll(mode):
+        state=await evaluate(session,LIST_SCROLL_JS.replace('MODE',json.dumps(mode)))
+        at['pos']=(state or {}).get('pos');return state
     async def collect():
         for row in await evaluate(session,ROWS_JS):
             if row['chat_id'] not in seen:
                 found.append(row);seen.add(row['chat_id'])
-        return all(chat_id in seen for chat_id in wanted)
-    await _reveal(scroll,collect)
+                if snap:snap['revealed'][row['chat_id']]=dict(row);_note_position(session,row['chat_id'],at['pos'])
+        return all(chat_id in seen for chat_id in targets)
+    # 刚读完列表、列表还停在顶部：顶部这一屏已经读过，直接往下滚。
+    _,end=await _reveal(scroll,collect,session,start='next' if snap and snap.get('at_top') else 'top')
+    if snap and _fresh_round(session) is snap:snap['scanned'].update(targets);snap['list_end']=snap['list_end'] or end
     return found
 
 
@@ -387,7 +529,7 @@ async def select_chat_row(session, chat_id):
     """Reposition after pacing, wait for stable geometry, then normal click."""
     if not re.fullmatch(r'\d+-\d+', chat_id or ''):
         raise SourcingError('会话标识不合法')
-    selector='.geek-item[data-id='+json.dumps(chat_id)+']:not(.group-item)'
+    selector=chat_row_for(chat_id)
     scroll='(()=>{const e=Array.from(document.querySelectorAll('+json.dumps(selector)+')).find(e=>{const r=e.getBoundingClientRect();return r.width&&r.height});if(e)e.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"});})()'
     point_js='(()=>{const e=Array.from(document.querySelectorAll('+json.dumps(selector)+')).find(e=>{const r=e.getBoundingClientRect();return r.width&&r.height});if(!e)return null;const r=e.getBoundingClientRect();for(const fy of [0.5,0.7,0.3]){const x=r.left+r.width*0.5,y=r.top+r.height*fy;const hit=document.elementFromPoint(x,y);if(hit&&(hit===e||e.contains(hit)))return {x:r.width*0.5,y:r.height*fy,left:r.left,top:r.top,width:r.width,height:r.height};}return null;})()'
     stage='pacing'
@@ -410,12 +552,16 @@ async def select_chat_row(session, chat_id):
                 nonlocal count
                 count=await asyncio.wait_for(loc.count(),timeout=5)
                 return bool(count)
-            await _reveal(scroll_list,row_visible)
+            # 11-28 第三批 B：本轮已经滚到过这一行就直接回到那个位置（1 步），找不到才从顶部逐屏找。
+            known=_known_position(session,chat_id)
+            if known is None or not await _paced_scroll(session,scroll_list,known) or not await row_visible():
+                await _reveal(scroll_list,row_visible,session)
             stage='locate'
         if count!=1:
             raise ChatSelectionUnavailable('会话行暂不唯一，下轮重新读取',stage=stage,reason='row_not_unique')
         # DOM reads can succeed in a background tab while pointer events stall.
         stage='focus'
+        if _chat_round(session):_chat_round(session)['at_top']=False  # 下面会把这一行滚到中间
         if hasattr(page,"bring_to_front"):
             await asyncio.wait_for(page.bring_to_front(),timeout=5)
         # This runs AFTER the human pacing delay. A point calculated before
@@ -459,10 +605,11 @@ async def verify_after_click_timeout(read, matches, error):
     raise error
 
 
-async def refresh_chat_list(session):
-    """沟通列表和本地绑定对不上时，整页重新打开沟通页再读列表。不覆盖草稿，不绕过登录或验证。"""
+async def refresh_chat_list(session, before_reload=None):
+    """沟通列表和本地绑定对不上时，整页重新打开沟通页再读列表。不覆盖草稿，不绕过登录或验证。
+    before_reload：守卫通过、预算放行、即将 page.goto 时才调用（11-28 三批终审：当天一次的重载闸门在这里才消耗）。"""
     page=_selection_page(session)
-    state=await _settled_guard_state(page)
+    state=await _settled_guard_state(page,session)
     if not isinstance(state,dict):
         raise ChatSelectionUnavailable('无法核验编辑器是否存在草稿，未刷新页面',stage='recover_guard',reason='editor_unavailable')
     if state.get('login'):
@@ -473,6 +620,8 @@ async def refresh_chat_list(session):
         raise ChatSelectionUnavailable('发现未发送的草稿，已保留原内容，未刷新页面',stage='recover_guard',reason='draft_present')
     from .pacing import lognormal
     async def reload():
+        if before_reload is not None:before_reload()
+        list_changed(session,'reload')
         await asyncio.wait_for(page.goto(CHAT_URL,wait_until='domcontentloaded',timeout=15000),timeout=20)
         await asyncio.sleep(lognormal(1.6,0.45,0.7,5))
     await session._act('navigate',reload)
@@ -493,12 +642,41 @@ def _listed_identity_disagrees(row, receiver, job_title):
     return receiver not in text or job_title not in text
 
 
-async def _identity_from_platform_row(session, row, chat_id, receiver, job_title):
-    """列表行和本地不一致时，先整页重读这一条。平台给出的姓名和岗位覆盖本地；读不到这一行则不改。"""
+RELOAD_KIND='chat_reload_day'
+
+
+def daily_reload_gate(db, today=None, kind=None):
+    """11-28 第三批 C：每条会话每个本地日最多整页重载一次。返回 gate(chat_id)：今天还没重载过返回 True，已重载过返回 False，只查不记；
+    gate.consume(chat_id) 记下今天已重载（数据库 chat_reload_day，跨重启保留），只在真正 page.goto 前调用（11-28 三批终审：守卫或预算拒绝不消耗）。
+    单独成一条记录而不是写在案件上：调用方手里常拿着旧的案件对象，回头保存会把记录冲掉。
+    kind：记录类型，默认 RELOAD_KIND（BOSS）；其他平台传自己的（如 liepin_chat.RELOAD_KIND），各记各的（11-29 猎聘第 2 批 Task 7）。"""
+    kind=kind or RELOAD_KIND
+    if today is None:
+        from .autonomy import day_key as today
+    def gate(chat_id):
+        day=today()
+        try:prior=db.get(kind,chat_id)
+        except FileNotFoundError:prior={}
+        return prior.get('day')!=day
+    def consume(chat_id):db.put(kind,chat_id,{'chat_id':chat_id,'day':today(),'at':time.time()})
+    gate.consume=consume
+    return gate
+
+
+async def _identity_from_platform_row(session, row, chat_id, receiver, job_title, reload_gate=None):
+    """列表行和本地不一致时，先整页重读这一条。平台给出的姓名和岗位覆盖本地；读不到这一行则不改。
+    reload_gate（daily_reload_gate）说这条会话今天已重载过：不再重载，按单条问题放下（第一批的放下与退避），次日再试。"""
     if not _listed_identity_disagrees(row, receiver, job_title):
         name, title = _listed_identity(row)
         return (name, title) if name and title else (receiver, job_title)
-    fresh = await refresh_chat_list(session)
+    if reload_gate is not None and not reload_gate(chat_id):
+        from .logbook import log
+        log('state',type='chat_reload_skipped',chat_id=chat_id,actor='executor',reason='reloaded_today')
+        exc=ChatSelectionUnavailable('目标会话今天已整页重载核对过一次仍对不上，只放下这一条，明天再重载核对；未发送',stage='list_identity',reason='list_identity_mismatch',error_level='item',error_code='identity_mismatch')
+        exc.diagnostics['reload_skipped']=True
+        raise exc
+    consume=getattr(reload_gate,'consume',None)
+    fresh = await (refresh_chat_list(session,before_reload=lambda:consume(chat_id)) if consume else refresh_chat_list(session))
     matches = [item for item in fresh if item['chat_id'] == chat_id]
     list_end = False
     if fresh and not matches:
@@ -508,7 +686,7 @@ async def _identity_from_platform_row(session, row, chat_id, receiver, job_title
             nonlocal matches
             matches=[item for item in await evaluate(session,ROWS_JS) if item['chat_id']==chat_id]
             return bool(matches)
-        _,list_end=await _reveal(scroll,present)
+        _,list_end=await _reveal(scroll,present,session)
     if len(matches) != 1:
         exc = ChatSelectionUnavailable('当前列表没有唯一目标会话，未发送', stage='locate', reason='target_row_missing' if not matches else 'row_not_unique')
         exc.diagnostics['list_end'] = bool(list_end and not matches)
@@ -523,26 +701,51 @@ async def _identity_from_platform_row(session, row, chat_id, receiver, job_title
     return receiver, job_title
 
 
-async def open_conversation(session, chat_id, receiver, job_title):
+# 11-28 第四批 B：列表为空时检查的登记项；打开的会话核实了却没有输入框时检查发送类输入框。
+CHAT_LIST_CHECK = ('chat.row','chat.row_name','chat.row_job','chat.filter','chat.container')
+SEND_CHECK = ('chat.editor',)
+
+
+async def check_send_controls(session, snapshot):
+    """会话身份已核实、页面却读不到输入框（editor_count==0）：只读检查发送类输入框的定位。
+    页面上有“发送”按钮却找不到输入框就是定位失效，按页面级问题暂停（在认领、输入之前）；没有“发送”按钮（这条会话不能发消息）不判断。"""
+    if not isinstance(snapshot,dict) or not snapshot.get('valid'):return
+    if snapshot.get('editor_count'):mark_healthy(session,SEND_CHECK);return
+    if snapshot.get('editor_count')!=0:return
+    await observe_locators(session,'chat',SEND_CHECK,lambda expr:evaluate(session,expr))
+
+
+async def open_conversation(session, chat_id, receiver, job_title, reload_gate=None):
+    snapshot=await _open_conversation(session,chat_id,receiver,job_title,reload_gate)
+    await check_send_controls(session,snapshot)
+    return snapshot
+
+
+async def _open_conversation(session, chat_id, receiver, job_title, reload_gate=None):
     if not re.fullmatch(r'\d+-\d+', chat_id or ''):
         raise SourcingError('会话标识不合法')
     rows = await open_menu(session)
     matches = [r for r in rows if r['chat_id'] == chat_id]
     list_end=False
-    if rows and not matches:
+    # 11-28 第三批 A/B：本轮已滚出来的行直接复用；本轮已为它滚过一遍仍没找到，不再从顶部重滚。
+    known=None if matches else _known_row(session,chat_id)
+    snap=_fresh_round(session)
+    if known:matches=[known]
+    elif rows and not matches and snap and chat_id in snap['scanned']:list_end=False  # 11-28 三批终审：缓存不能断定会话已不在列表里
+    elif rows and not matches:
         # 虚拟滚动列表只渲染可视范围附近的行：只滚动列表查找，重新读取后再判断唯一性。
         async def scroll(mode):return await evaluate(session,LIST_SCROLL_JS.replace('MODE',json.dumps(mode)))
         async def present():
             nonlocal matches
             matches=[r for r in await evaluate(session,ROWS_JS) if r['chat_id']==chat_id]
             return bool(matches)
-        _,list_end=await _reveal(scroll,present)
+        _,list_end=await _reveal(scroll,present,session)
     if len(matches)!=1:
         exc=ChatSelectionUnavailable('当前列表没有唯一目标会话，未发送',stage='locate',reason='target_row_missing' if not matches else 'row_not_unique')
         # 已翻到列表最底部仍找不到：这条会话多半已不在 BOSS 沟通列表里（超过 30 天、被删除等）。
         exc.diagnostics['list_end']=bool(list_end and not matches)
         raise exc
-    receiver,job_title=await _identity_from_platform_row(session,matches[0],chat_id,receiver,job_title)
+    receiver,job_title=await _identity_from_platform_row(session,matches[0],chat_id,receiver,job_title,reload_gate)
     # Do not click an already selected, fully verified conversation again.
     current=await read_conversation(session,chat_id,receiver,job_title,required=False,
         page=_selection_page(session))
@@ -658,20 +861,27 @@ async def send_once(session, binding, text, before, *, pre_send=None):
         raise SendAborted('输入框已有人工草稿，自动沟通未覆盖', reason='existing_draft', typed=False, cleared=False)
     obs = await _observation(session)
     editors = [e for e in obs.elements if e.raw.get('editable') or e.raw.get('contenteditable') or e.tag=='textarea' or e.raw.get('role')=='textbox']
+    from .account_execution import ActionBudgetExhausted
+    # 11-28 二批终审：输入和点发送各占 1 次页面操作。不够两次就不输入：免得字打进去后点不了发送，或被授权核对误记成 not_authorized。
+    headroom=getattr(session,'page_budget_headroom',None)
+    if headroom and not headroom(2):raise SendAborted('页面操作预算不够输入并点击发送，未输入、未发送', reason='action_budget', typed=False, cleared=False)
     # Observation CSS must resolve to the single actual contenteditable input.
     if len(editors) != 1:
         # Some BOSS versions expose contenteditable with no ARIA role. Resolve
         # the DOM control directly but still use the humanized locator API.
-        editor = session.page.locator('[contenteditable="true"]')
+        editor = session.page.locator(registered('chat.editor_rich'))
         if await editor.count() != 1:
             raise SendAborted('无法核实唯一会话输入框', reason='editor_unavailable', typed=False, cleared=False)
         value = await editor.inner_text()
         if value.strip():raise SendAborted('输入框已有人工草稿，自动沟通未覆盖', reason='existing_draft', typed=False, cleared=False)
-        await session._act('type',lambda:editor.fill(text,timeout=20000))
+        typing = session._act('type',lambda:editor.fill(text,timeout=20000))
     else:
         if editors[0].raw.get('value','').strip():raise SendAborted('输入框已有人工草稿，未覆盖', reason='existing_draft', typed=False, cleared=False)
         editor = session.element(editors[0].index)[0]
-        await session.type_text(editors[0].index,text,clear=True,submit=False)
+        typing = session.type_text(editors[0].index,text,clear=True,submit=False)
+    # 11-28 第二批 D：页面预算在打字前用完时 _act 不执行这一步：一定没发出，按点发送前中止，不落到回执未知。
+    try:await typing
+    except ActionBudgetExhausted as exc:raise SendAborted(str(exc), reason='action_budget', typed=False, cleared=False) from exc
 
     async def abort(message, reason):
         # 11-27 10:28：中止时把自己打的字留在框里，15 分钟后被当成人工草稿，整单停了 5 小时。
@@ -695,14 +905,17 @@ async def send_once(session, binding, text, before, *, pre_send=None):
     # The caller durably claims before calling this method. No retry after click.
     if pre_send:
         try:pre_send()
-        except SourcingError as exc:await abort(str(exc), 'not_authorized')
-    await session.click(buttons[0].index)
+        except SourcingError as exc:await abort(str(exc), 'action_budget' if headroom and not headroom(1) else 'not_authorized')
+    list_changed(session,'send')  # 11-28 第三批 A：点了发送列表顺序就会变，本轮列表缓存作废
+    try:await session.click(buttons[0].index)
+    except ActionBudgetExhausted as exc:await abort(str(exc), 'action_budget')  # 预算拒绝发生在点击之前，没有点出去
     prior = {m['external_id'] for m in before['messages']}
     for _ in range(8):
         current=await read_conversation(session,binding['chat_id'],binding['receiver'],binding['job_title'],required=False)
         if not current.get('valid') and current.get('reason_code')=='target_row_missing':
             # 发送后该会话跳到列表顶部，列表停在下方时会被虚拟滚动移出 DOM；
-            # 只把列表滚回顶部再读，不点击、不重发。
+            # 只把列表滚回顶部再读，不点击、不重发。已点过发送：照常计数但不被预算拦下，回执必须读完。
+            _spend_scroll(session,exempt=True)
             await evaluate(session,LIST_SCROLL_JS.replace('MODE',json.dumps('top')))
             await asyncio.sleep(1)
             continue

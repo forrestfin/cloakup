@@ -1,8 +1,13 @@
+# BOSS 专用：直接使用 boss_* 页面模块，不经平台适配（猎聘第 2 批再按需拆分）。
 """Local original-file archive. Never send resume contents to a model."""
 import asyncio,hashlib,html,io,re,time,uuid,zipfile
 from pathlib import Path
 from . import boss_chat
+from .boss_selectors import inject
 from .sourcing import SourcingError
+
+# 预览里唯一可见的下载按钮的 CSS 路径（IS_NEW：新开的预览页看整页，否则只看简历预览弹层）。
+PREVIEW_DOWNLOAD_JS=inject(r'''(()=>{const visible=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};const root=IS_NEW?document.body:document.querySelector('@@resume.preview@@');if(!root)return null;const matches=Array.from(root.querySelectorAll('@@resume.preview_button@@')).filter(e=>visible(e)&&/^(下载|下载简历|下载附件|保存附件)$/.test((e.innerText||'').trim()));if(matches.length!==1)return null;let e=matches[0],a=[];for(;e&&e.nodeType===1;e=e.parentElement){if(e.id){a.unshift('#'+CSS.escape(e.id));break;}const s=e.parentElement?Array.from(e.parentElement.children).filter(n=>n.tagName===e.tagName):[];a.unshift(e.tagName.toLowerCase()+(s.length>1?':nth-of-type('+(s.indexOf(e)+1)+')':''));}return a.join(' > ')})()''')
 
 MAX_BYTES=20*1024*1024
 # 图片简历（如候选人在 BOSS 直接发来的 jpg/png）按原文件归档，文件头用于识别真实格式。
@@ -103,7 +108,7 @@ async def capture(manager,job,session,case_id,candidate_id,snapshot):
   if not downloads and not responses:
    # Some previews expose a download button instead of returning PDF bytes.
    for preview in [p for p in session.context.pages if p not in pages_before]+[original]:
-    expression=r'''(()=>{const visible=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};const root=IS_NEW?document.body:document.querySelector('.resume-dialog,.resume-preview,.file-preview,[role="dialog"]');if(!root)return null;const matches=Array.from(root.querySelectorAll('button,a,[role="button"]')).filter(e=>visible(e)&&/^(下载|下载简历|下载附件|保存附件)$/.test((e.innerText||'').trim()));if(matches.length!==1)return null;let e=matches[0],a=[];for(;e&&e.nodeType===1;e=e.parentElement){if(e.id){a.unshift('#'+CSS.escape(e.id));break;}const s=e.parentElement?Array.from(e.parentElement.children).filter(n=>n.tagName===e.tagName):[];a.unshift(e.tagName.toLowerCase()+(s.length>1?':nth-of-type('+(s.indexOf(e)+1)+')':''));}return a.join(' > ')})()'''.replace('IS_NEW','true' if preview is not original else 'false')
+    expression=PREVIEW_DOWNLOAD_JS.replace('IS_NEW','true' if preview is not original else 'false')
     selector=await preview._stealth_world.evaluate(expression)
     if selector:
      await manager.checkpoint(job)

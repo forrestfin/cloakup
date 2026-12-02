@@ -1,0 +1,667 @@
+"""执行器首聊节奏里按平台取上限的几个小函数（12-02 猎聘第 3b 批 Task 2）。执行器整轮的用例在 test_account_execution.py。"""
+import copy
+import time
+from types import SimpleNamespace as NS
+
+import pytest
+
+from cloakup import autopilot as ap
+from cloakup.autonomy import day_key
+from test_decision_runtime import _first_contact_env, env  # noqa: F401  env 是 fixture（BOSS 首聊批次的场景）
+
+
+class FakeDb:
+    def __init__(self, level=None):
+        self.docs = {} if level is None else {('outreach_level', 'liepin'): {'id': 'liepin', 'level': level}}
+    def get(self, kind, key):
+        if (kind, key) not in self.docs: raise FileNotFoundError(f'未找到 {kind} 记录')
+        return copy.deepcopy(self.docs[(kind, key)])
+    def put(self, kind, key, payload, **_): self.docs[(kind, key)] = copy.deepcopy(payload)
+
+
+def _case(cid, claims=0, **extra):
+    return {'id': cid, 'candidates': {'p': {'outbox': [{'intent': 'first_contact', 'status': 'sent', 'claimed_at': time.time()} for _ in range(claims)]}}, **extra}
+
+
+def _manager(db, cases, limit=50):
+    cfg = {'members': [{'case_id': c['id'], 'weight': 1, 'outreach': 'active'} for c in cases], 'case_ids': [c['id'] for c in cases], 'execution': {'daily_new_limit': limit}}
+    return NS(db=db, cases=NS(list=lambda: cases), definitions=NS(get=lambda tid: {'id': tid, 'config': cfg}))
+
+
+def test_hour_cap_uses_the_level_ceiling_for_liepin_and_two_for_boss():
+    # 时段未知按 7 小时：第 5 级 ceil(50 ÷ 7 × 1.5)=11，封顶 11；第 3 级 ceil(20 ÷ 7 × 1.5)=5；第 1 级当天只有 5 次，封顶 2。BOSS 配置再大也是 8 次、每小时 2 次。
+    members = [{'id': 't1', 'case_ids': ['l']}];now = time.time()
+    assert ap._outreach_hour_cap(_manager(FakeDb(5), [_case('l', platform='liepin')]), members, now, 'liepin') == 11
+    assert ap._outreach_hour_cap(_manager(FakeDb(3), [_case('l', platform='liepin')]), members, now, 'liepin') == 5
+    assert ap._outreach_hour_cap(_manager(FakeDb(), [_case('l', platform='liepin')]), members, now, 'liepin') == 2
+    assert ap._outreach_hour_cap(_manager(FakeDb(5), [_case('l')]), members, now, 'boss') == 2 == ap._outreach_hour_cap(_manager(FakeDb(5), [_case('l')]), members, now)
+
+
+def test_pick_outreach_case_counts_only_its_own_platform():
+    # 12-02 Review Focus 3：BOSS 当天 8 次已满不挡猎聘选岗位；猎聘第 1 级 5 次已满不挡 BOSS。
+    day = day_key();ready = lambda cid: True
+    cases = [_case('b', 8), _case('l', 0, platform='liepin')]
+    m = _manager(FakeDb(), [cases[1]]);m.cases = NS(list=lambda: cases)
+    assert ap._pick_outreach_case(m, {'id': 't2', 'case_ids': ['l']}, ready, [], day, 'liepin') == 'l'
+    m = _manager(FakeDb(), [cases[0]], limit=8);m.cases = NS(list=lambda: cases)
+    assert ap._pick_outreach_case(m, {'id': 't1', 'case_ids': ['b']}, ready, [], day) is None
+    cases = [_case('b', 0), _case('l', 5, platform='liepin')]
+    m = _manager(FakeDb(), [cases[0]], limit=8);m.cases = NS(list=lambda: cases)
+    assert ap._pick_outreach_case(m, {'id': 't1', 'case_ids': ['b']}, ready, [], day) == 'b'
+    m = _manager(FakeDb(), [cases[1]]);m.cases = NS(list=lambda: cases)
+    assert ap._pick_outreach_case(m, {'id': 't2', 'case_ids': ['l']}, ready, [], day, 'liepin') is None
+    m.db = FakeDb(2);assert ap._pick_outreach_case(m, {'id': 't2', 'case_ids': ['l']}, ready, [], day, 'liepin') == 'l'  # 第 2 级每天 10 次，还有余量
+
+
+@pytest.mark.real_limits
+def test_review_budget_range_follows_the_level(monkeypatch):
+    # 每批最多打开几份资料：BOSS 仍从 (1, 3) 抽；猎聘在 1 到当前级别的每批上限之间抽（第 1 级 3 份、第 4 级 6 份），没有库按第 1 级。
+    monkeypatch.setattr(ap, 'random', NS(randint=lambda lo, hi: (lo, hi)))
+    assert ap.FIRST_CONTACT_REVIEWS_PER_BATCH == (1, 3) and ap._review_budget(FakeDb(4), 'boss') == (1, 3) and ap._review_budget(None, 'boss') == (1, 3)
+    assert ap._review_budget(FakeDb(), 'liepin') == (1, 3) and ap._review_budget(FakeDb(4), 'liepin') == (1, 6) and ap._review_budget(None, 'liepin') == (1, 3)
+
+
+def test_legacy_daily_target_caps_by_the_case_platform():
+    assert ap.daily_new_target({'autonomy': {'daily_new_limit': 20}}) == 8 and ap.daily_new_target({'autonomy': {'daily_new_limit': 20}}, FakeDb(5)) == 8
+    liepin = {'platform': 'liepin', 'autonomy': {'daily_new_limit': 20}}
+    assert ap.daily_new_target(liepin) == 5 and ap.daily_new_target(liepin, FakeDb(5)) == 20 and ap.daily_new_target(liepin, FakeDb(2)) == 10
+
+
+# ---- 12-02 猎聘第 3b 批 Task 5：首聊链路接入猎聘。人工阶段（LIEPIN_FIRST_CONTACT_AUTO=False，上线时的状态）Harness 决定联系后不点任何按钮，
+# 记一条 admin_pending 的首聊记录交给管理员；自动阶段走开聊页面动作（替身），没发出的释放占位、说不清的记回执不明。场景沿用 test_decision_runtime._rehearsal_env 的搭法。 ----
+LP_TASK = 'a' * 32
+GREETING = '您好，看到您的经历想聊聊'
+DETAIL = 'https://h.liepin.com/resume/showresumedetail?res_id_encode='
+
+
+@pytest.fixture
+def liepin_env(tmp_path, monkeypatch, liepin_adapter):
+    import cloakup.screening as sc
+    from cloakup import decision_runtime as dr, liepin_search
+    from cloakup.account_execution import AccountExecution
+    from cloakup.job_sourcing import must_haves_revision, raw_profile
+    from cloakup.sourcing import CaseStore
+    from cloakup.storage import Database
+    monkeypatch.setattr(dr, 'direct_proposal', lambda *a: None)
+    db = Database(tmp_path);store = CaseStore(tmp_path, db)
+    case = store.create('https://h.liepin.com/job/showlistpage', '测试职位A')
+    store.bind_job(case, {'title': '测试职位A', 'requirements': '职业要求'});case = store.load(case['id'])
+    case['platform_job'] = {'platform': 'liepin', 'encrypt_id': '12345678', 'title': '测试职位A'}
+    case['anonymous_job'] = {'role': '测试职位A', 'requirements': ['职业要求']};case['desired_greeting'] = GREETING;store.save(case)
+    store.set_autonomy(store.load(case['id']), True, source='test');case = store.load(case['id']);case['autonomy']['daily_new_limit'] = 5
+    case['job_sourcing'] = {**raw_profile(case), 'must_haves': [{'id': 'mh1', 'text': '有团队管理经验', 'source': 'jd', 'note': '', 'added_at': 1.0}]}
+    store.save(case)
+    assert store.load(case['id']).get('platform') == 'liepin'
+    db.put('task', LP_TASK, {'id': LP_TASK, 'revision': 1, 'config': {'name': '猎聘任务', 'engine': 'liepin_sourcing', 'case_ids': [case['id']], 'schedule': {'enabled': False},
+                                                                     'execution': {'daily_new_limit': 5, 'poll_seconds': 1200, 'max_messages_per_candidate_day': 3}}})
+    account = AccountExecution(db);account.set_task(LP_TASK, [case['id']], 'running', env='liepin:default')
+    db.put('account_task', LP_TASK, {**db.get('account_task', LP_TASK), 'release_id': 'w' * 32})
+    record = {'id': 'plan', 'task_id': LP_TASK, 'origin': 'llm', 'stale': False, 'plan': {'steps': ['按岗位要求联系'], 'success_criteria': ['取得简历'], 'risks': ['事实不足交管理员']}}
+    events = []
+    async def checkpoint(*a): pass
+    m = NS(cases=store, db=db, root=tmp_path, checkpoint=checkpoint, account_execution=account, task_plan_records=lambda: [record], definitions=NS(list=lambda: []),
+           event=lambda job, kind, msg: events.append(msg), persist=lambda job: None)
+    cards = [{'geek_id': 'res%04d' % i, 'platform_label': '', 'contact_label': '打招呼', 'availability': '在职', 'summary': '职业经历摘要', 'work_history': ''} for i in range(3)]
+    seen = NS(lists=0, profiles=[], closes=0, detail_closes=0, events=events, built=0, steps=[], claims=[])
+    async def open_list(session, case): seen.lists += 1;return copy.deepcopy(cards)
+    async def read_cards(session): return copy.deepcopy(cards)
+    async def verify_list(*a): return True
+    async def open_profile(session, geek_id, *a):
+        seen.profiles.append(geek_id);session._boss_recommend_detail = {'page': NS(url=DETAIL + geek_id), 'geek_id': geek_id, 'res_id_encode': geek_id, 'overview': '工作经历概览 ' + geek_id}
+    async def close_profile(session): seen.closes += 1;session._boss_recommend_detail = None;return True
+    async def close_detail(session): seen.detail_closes += 1;session._boss_recommend_detail = None;return True
+    for name, fn in dict(open_list=open_list, read_cards=read_cards, verify_list=verify_list, open_profile=open_profile, close_profile=close_profile, close_detail=close_detail).items():
+        monkeypatch.setattr(liepin_search.recommend, name, fn)
+    async def propose(manager, case, person, plan, actions, answer, labels, feedback): return {'action': 'contact', 'reason': '职业线索与岗位相关', 'fact_index': -1}, {}, {}
+    monkeypatch.setattr(dr, 'propose', propose)
+    async def screen(manager, case, person, overview, *, llm=None):
+        return {'revision': must_haves_revision(case['job_sourcing']['must_haves']), 'at': time.time(), 'items': [{'id': 'mh1', 'verdict': 'met', 'evidence': '概览'}], 'outcome': 'pass', 'unclear_ids': [], 'model': 'stub'}
+    monkeypatch.setattr(sc, 'screen', screen)
+    async def no_sleep(seconds): pass
+    monkeypatch.setattr(ap.asyncio, 'sleep', no_sleep)
+    real_claim = store.claim_send
+    def claim(case, cid, mid, **kw): seen.claims.append(cid);return real_claim(case, cid, mid, **kw)
+    monkeypatch.setattr(store, 'claim_send', claim)
+    # 开聊页面动作的替身：默认一切顺利（点了“立即开聊”，按钮变成“继续沟通”）；用例按候选人改 seen.fail / seen.result。
+    seen.fail = {};seen.result = {'click_completed': True, 'button_after': '继续沟通', 'recommend_closed': True}
+    class Contact:
+        def __init__(self, session, require_greeting_proof=True): assert require_greeting_proof is False;seen.built += 1;self.s = session
+        def _step(self, step, geek):
+            seen.steps.append((step, geek))
+            if seen.fail.get((step, geek)): raise seen.fail[(step, geek)]
+        async def prepare(self, case, person, message):
+            geek = person['profile']['geek_id'];self._step('prepare', geek)
+            return {'geek_id': geek, 'job_id': case['platform_job']['encrypt_id'], 'job_title': case['platform_job']['title'], 'greeting': message['text']}
+        async def configure(self, label, text): self.text = text
+        async def candidate(self, geek_id, job_id): self._step('candidate', geek_id)
+        async def contact_once(self, proof): self._step('contact_once', proof['geek_id']);return dict(seen.result)
+    monkeypatch.setattr(liepin_search.recommend, 'BossRecommendContact', Contact)
+    session = NS(platform='liepin', _boss_recommend_detail=None)
+    return NS(m=m, store=store, db=db, case_id=case['id'], seen=seen, session=session, job={'id': 'r' * 32, 'account_runner': True}, account=account,
+              case=lambda: store.load(case['id']), contact=lambda: ap.first_contact(m, env_job(), session, store.load(case['id'])))
+
+
+def env_job(): return {'id': 'r' * 32, 'account_runner': True}
+
+
+def _first_contacts(env):
+    return [(p, m) for p in env.case()['candidates'].values() for m in p['outbox'] if m['intent'] == 'first_contact']
+
+
+def _ledger_rows(db):
+    from sqlalchemy import select
+    from cloakup.storage import action_leases, operations
+    with db.engine.begin() as c: return len(c.execute(select(operations.c.id)).all()) + len(c.execute(select(action_leases.c.id)).all())
+
+
+def _auto(monkeypatch):
+    from cloakup import liepin_contact
+    monkeypatch.setattr(liepin_contact, 'LIEPIN_FIRST_CONTACT_AUTO', True)
+
+
+async def test_manual_phase_hands_first_contact_to_admin_without_clicking(liepin_env):
+    from cloakup import daily_report, liepin_contact
+    env = liepin_env;assert liepin_contact.LIEPIN_FIRST_CONTACT_AUTO is False and liepin_contact.ADMIN_PENDING_DAYS == 7 and liepin_contact.MANUAL_DAILY == 1
+    out = await ap.first_contact(env.m, env.job, env.session, env.case())
+    [(person, msg)] = _first_contacts(env)
+    assert out == 'handed_to_admin' and msg['status'] == 'admin_pending' and msg['text'] == GREETING and abs(msg['admin_pending_at'] - time.time()) < 5
+    assert msg['admin_task'] == {'job_title': '测试职位A', 'greeting': env.case()['desired_greeting'], 'resume_no': 'res0000', 'detail_url': DETAIL + 'res0000'}
+    # 没有点任何按钮：不建开聊页面动作、不占发送、账本没有记录；不算系统发出的首聊，也不计入当天首聊次数；详情已关。
+    assert env.seen.built == 0 and env.seen.claims == [] and _ledger_rows(env.db) == 0 and not msg.get('claimed_at') and msg.get('approval_actor') is None
+    assert person['status'] == 'profile_collected' and not ap._automated_first_contact(msg) and ap.daily_attempts(env.store, 'first_contact', platform='liepin') == 0
+    assert env.seen.detail_closes == 1 and env.session._boss_recommend_detail is None and env.seen.profiles == ['res0000']
+    [audit] = [a for a in env.case()['audit'] if a['kind'] == 'first_contact_admin_pending']
+    assert audit['candidate_id'] == person['id'] and audit['details']['message_id'] == msg['id']
+    [event] = [e for e in env.seen.events if '交给管理员代点' in e]
+    assert person['profile']['display_name'] in event and daily_report._classify({'kind': 'step', 'message': event}) == ('first_contact_admin', 'manual')
+
+
+async def test_manual_phase_allows_one_handoff_per_day(liepin_env):
+    from cloakup import liepin_contact
+    env = liepin_env
+    assert await env.contact() == 'handed_to_admin' and env.seen.lists == 1
+    # 第二次：入口就返回，不进找人页、不打开详情、不问模型。
+    assert liepin_contact.manual_hold(env.store) == 'pending' and await env.contact() == 'blocked' and env.seen.lists == 1 and env.seen.profiles == ['res0000']
+    case = env.case();[(person, msg)] = [(p, m) for p in case['candidates'].values() for m in p['outbox']]
+    # 当天交出的那条不论现在什么状态（这里已作废），今天都不再交第二条；隔天没有在等的才放开。
+    msg['status'] = 'expired';env.store.save(case)
+    assert liepin_contact.manual_hold(env.store) == 'handed_today' and await env.contact() == 'blocked'
+    msg['admin_pending_at'] -= 86400;env.store.save(case)
+    assert liepin_contact.manual_hold(env.store) is None
+    # 还在等管理员的（哪天交出的都算）、管理员代点已被系统对上的（开关改自动之前）都不再开批。
+    msg['status'] = 'admin_pending';env.store.save(case);assert liepin_contact.manual_hold(env.store) == 'pending'
+    msg.update(status='sent', approval_actor='admin_on_behalf');env.store.save(case);assert liepin_contact.manual_hold(env.store) == 'matched'
+    # 作废的那一位之后不再联系：放开后看的是下一位。
+    msg['status'] = 'expired';env.store.save(case)
+    assert await env.contact() == 'handed_to_admin' and env.seen.profiles == ['res0000', 'res0001']
+
+
+async def test_greeting_with_contact_info_is_refused(liepin_env):
+    from cloakup import daily_report
+    from cloakup.attention import AttentionStore
+    # 岗位的首聊话术存在寻访配置里（job_sourcing.greeting），读岗位时写到 desired_greeting。
+    env = liepin_env;case = env.case();case['job_sourcing']['greeting'] = '您好，详情见 www.example-site.com 方便聊聊吗';env.store.save(case)
+    assert 'example-site' in env.case()['desired_greeting']
+    job = env_job()
+    assert await ap.first_contact(env.m, job, env.session, env.case()) == 'blocked'
+    # 不进找人页、不建消息记录；这个岗位今天的首聊放下。
+    assert env.seen.lists == 0 and all(not p['outbox'] for p in env.case()['candidates'].values()) and env.seen.built == 0
+    assert job['outreach_exhausted'] == {ap.day_key(): [env.case_id]} and env.case()['first_contact_hold']['kind'] == 'greeting_contact'
+    [event] = [e for e in env.seen.events if '联系方式' in e]
+    assert 'example-site' not in event and '网址' in event and daily_report._classify({'kind': 'step', 'message': event}) == ('contact_blocked', 'manual')
+    s = AttentionStore(env.db)
+    [todo] = [t for t in s.reconcile([], [env.case()]) if t['kind'] == 'liepin_greeting_contact']
+    assert todo['status'] == 'pending' and 'example-site' not in todo['detail'] and 'example-site' not in todo['title'] and '网址' in todo['detail'] and '测试职位A' in todo['detail']
+    # 岗位记录改好：待办自动关闭；下一次核对通过后清掉记录，照常交给管理员。
+    case = env.case();case['job_sourcing']['greeting'] = GREETING;env.store.save(case)
+    assert [t['status'] for t in s.reconcile([], [env.case()]) if t['kind'] == 'liepin_greeting_contact'] == ['resolved']
+    assert await env.contact() == 'handed_to_admin' and 'first_contact_hold' not in env.case()
+
+
+@pytest.mark.parametrize('step,kind,word', [('contact_once', 'greeting', '打招呼语'), ('contact_once', 'job', '职位'), ('contact_once', 'verify', '复核'), ('prepare', 'job', '职位')])
+async def test_auto_phase_setup_mismatch_releases_claim_and_parks_job(liepin_env, monkeypatch, step, kind, word):
+    from cloakup import daily_report, liepin_contact
+    from cloakup.action_gateway import ActionLedger
+    from cloakup.attention import AttentionStore
+    env = liepin_env;_auto(monkeypatch);env.seen.fail[(step, 'res0000')] = liepin_contact.ContactSetupMismatch(kind)
+    job = env_job()
+    assert await ap.first_contact(env.m, job, env.session, env.case()) == 'blocked'
+    [(person, msg)] = _first_contacts(env)
+    # 一定没发出：释放占位（不是回执不明），候选人回到占位前的状态；岗位今天放下。
+    assert msg['status'] == 'stale' and msg['abort_reason'] == 'contact_setup_mismatch' and person['status'] == 'profile_collected'
+    if step == 'contact_once': assert env.seen.claims == [person['id']] and ActionLedger(env.db).get(msg['operation_id'])['state'] == 'failed'
+    else: assert env.seen.claims == []
+    assert not any(a['kind'] == 'delivery_unknown' for a in env.case()['audit']) and ap.daily_attempts(env.store, 'first_contact', platform='liepin') == 0
+    assert job['outreach_exhausted'] == {ap.day_key(): [env.case_id]} and env.case()['first_contact_hold']['kind'] == 'contact_setup' and env.case()['first_contact_hold']['mismatch'] == kind
+    # fix round 1：记下当时在用的首聊话术和绑定职位（之后任一项改了待办就关闭）；同一原因再出现沿用原来的时间，不换一条待办。
+    held = env.case()['first_contact_hold'];assert held['greeting'] == GREETING and held['job_id'] == '12345678'
+    assert env.seen.detail_closes == 1 and env.session._boss_recommend_detail is None
+    [event] = [e for e in env.seen.events if '对不上' in e]
+    assert daily_report._classify({'kind': 'step', 'message': event}) == ('contact_setup', 'manual')
+    s = AttentionStore(env.db)
+    [todo] = [t for t in s.reconcile([], [env.case()]) if t['kind'] == 'liepin_contact_setup']
+    assert todo['status'] == 'pending' and word in todo['detail'] and '没有发出' in todo['detail']
+    assert await env.contact() == 'blocked' and env.case()['first_contact_hold'] == held
+    assert [t['status'] for t in s.reconcile([], [env.case()]) if t['kind'] == 'liepin_contact_setup'] == ['pending']
+    # 改好后下一次核对通过（开聊弹窗里选好并发出）：记录清掉，待办自动关闭。
+    env.seen.fail.clear()
+    assert await env.contact() == 'contacted' and 'first_contact_hold' not in env.case()
+    assert [t['status'] for t in s.reconcile([], [env.case()]) if t['kind'] == 'liepin_contact_setup'] == ['resolved']
+
+
+@pytest.mark.parametrize('step', ['candidate', 'contact_once'])
+async def test_auto_phase_already_contacted_moves_on(liepin_env, monkeypatch, step):
+    from cloakup import liepin_contact
+    env = liepin_env;_auto(monkeypatch);env.seen.fail[(step, 'res0000')] = liepin_contact.AlreadyContacted()
+    assert await env.contact() == 'contacted'
+    people = {p['profile']['geek_id']: p for p in env.case()['candidates'].values()}
+    first = people['res0000']['outbox'][-1];second = people['res0001']['outbox'][-1]
+    # 这一位在猎聘上已沟通过：没点、没发，记为 contacted_elsewhere（不是回执不明、不算当天首聊），接着看下一位并发出。
+    assert first['status'] == 'contacted_elsewhere' and people['res0000']['status'] == 'profile_collected' and not any(a['kind'] == 'delivery_unknown' for a in env.case()['audit'])
+    assert second['status'] == 'sent' and second['receipt']['delivery_status'] == 'submitted' and people['res0001']['status'] == 'waiting_reply'
+    assert env.seen.profiles == ['res0000', 'res0001'] and ap.daily_attempts(env.store, 'first_contact', platform='liepin') == 1
+    # 之后的批次不再打开这一位。
+    assert await env.contact() == 'contacted' and env.seen.profiles == ['res0000', 'res0001', 'res0002']
+
+
+async def test_auto_phase_submits_only_when_the_button_turned(liepin_env, monkeypatch):
+    # 12-02 Task 4 复核带来的要求：click_completed 为真还不够，详情页按钮变成“继续沟通”才记为已提交；发出后关掉详情标签。
+    env = liepin_env;_auto(monkeypatch)
+    assert await env.contact() == 'contacted'
+    [(person, msg)] = _first_contacts(env)
+    assert msg['status'] == 'sent' and msg['approval_actor'] == 'automation' and msg['text'] == GREETING and person['status'] == 'waiting_reply'
+    assert env.seen.steps == [('prepare', 'res0000'), ('candidate', 'res0000'), ('contact_once', 'res0000')] and env.seen.detail_closes == 1
+
+
+@pytest.mark.parametrize('result', [{'click_completed': True, 'button_after': '立即沟通'}, {'click_completed': True, 'button_after': ''}, {'click_completed': False, 'button_after': '继续沟通', 'error': 'dialog_not_shown'}])
+async def test_auto_phase_unclear_outcome_is_delivery_unknown_and_ends_the_batch(liepin_env, monkeypatch, result):
+    from cloakup import daily_report
+    env = liepin_env;_auto(monkeypatch);env.seen.result = result
+    assert await env.contact() == 'blocked'
+    [(person, msg)] = _first_contacts(env)
+    assert msg['status'] == 'delivery_unknown' and person['status'] == 'delivery_unknown' and env.seen.profiles == ['res0000']
+    assert any(daily_report._classify({'kind': 'step', 'message': e}) == ('delivery_unknown', 'manual') for e in env.seen.events)
+    # 不重试：这一位之后不再打开。
+    env.seen.result = {'click_completed': True, 'button_after': '继续沟通'}
+    assert await env.contact() == 'contacted' and env.seen.steps.count(('contact_once', 'res0000')) == 1
+
+
+async def test_auto_phase_other_errors_stay_delivery_unknown_and_certain_misses_release(liepin_env, monkeypatch):
+    from cloakup.account_execution import ActionBudgetExhausted
+    from cloakup.liepin_search import _item
+    from cloakup.sourcing import SourcingError
+    from cloakup.sourcing_platform import ProfileChanged
+    env = liepin_env;_auto(monkeypatch)
+    # 说不清有没有点出去的（上面几种之外的任何错误）：回执不明，不重试，照常向上抛。
+    env.seen.fail[('contact_once', 'res0000')] = _item('开聊弹窗已经变了，未点击')
+    with pytest.raises(SourcingError): await env.contact()
+    people = lambda: {p['profile']['geek_id']: p for p in env.case()['candidates'].values()}
+    assert people()['res0000']['outbox'][-1]['status'] == 'delivery_unknown'
+    # 点击前发现详情页不是预期的样子（ProfileChanged）、页面预算拒绝：一定没发出，释放占位。
+    env.seen.fail[('contact_once', 'res0001')] = ProfileChanged('简历详情页上还有没关掉的弹窗')
+    assert await env.contact() == 'blocked'
+    msg = people()['res0001']['outbox'][-1]
+    assert msg['status'] == 'stale' and msg['abort_reason'] == 'profile_changed' and people()['res0001']['status'] == 'profile_collected' and env.session._boss_recommend_detail is None
+    people()  # res0001 冷却中，下一批看 res0002
+    env.seen.fail[('contact_once', 'res0002')] = ActionBudgetExhausted('hour', time.time() + 600)
+    assert await env.contact() == 'blocked'
+    msg = people()['res0002']['outbox'][-1]
+    assert msg['status'] == 'stale' and msg['abort_reason'] == 'action_budget'
+
+
+async def test_auto_phase_needs_page_room_before_drafting(liepin_env, monkeypatch):
+    # 一次猎聘开聊最多 6 次页面点击：本小时剩下的不够就不起草、不占位，结束本批。
+    from cloakup import liepin_contact
+    env = liepin_env;_auto(monkeypatch);asked = []
+    monkeypatch.setattr(env.account, 'budget_headroom', lambda need, now=None, *, env='boss:default': asked.append((need, env)) or False)
+    assert await env.contact() == 'blocked'
+    assert asked == [(liepin_contact.ACTION_NEED, 'liepin:default')] and liepin_contact.ACTION_NEED == 6
+    assert _first_contacts(env) == [] and env.seen.built == 0 and env.seen.claims == []
+
+
+def test_expired_admin_handoff_is_voided_at_the_safe_point(liepin_env):
+    from cloakup import liepin_contact
+    env = liepin_env;case = env.case()
+    person = env.store.add_candidate(case, 'liepin-res:res0009', 'https://h.liepin.com/search/getConditionItem', {'geek_id': 'res0009', 'display_name': '候选人 1'})
+    msg = env.store.draft(case, person['id'], 'first_contact', GREETING)
+    env.store._message(env.store.candidate(case, person['id']), msg['id']).update(status='admin_pending', admin_pending_at=time.time() - 6.9 * 86400);env.store.save(case)
+    assert liepin_contact.expire_admin_pending(env.store) == 0
+    assert liepin_contact.expire_admin_pending(env.store, now=time.time() + 86400) == 1 and liepin_contact.expire_admin_pending(env.store, now=time.time() + 86400) == 0
+    [(p, m)] = _first_contacts(env)
+    assert m['status'] == 'expired' and any(a['kind'] == 'first_contact_admin_expired' for a in env.case()['audit'])
+
+
+async def test_boss_first_contact_unchanged(env, monkeypatch):  # noqa: F811
+    # BOSS 仍用 boss_recommend.BossRecommendContact：不看猎聘的开关、不查联系方式、不要求按钮文字，点击正常返回就记为已提交。
+    from cloakup import boss_recommend
+    m, c, seen = _first_contact_env(env, monkeypatch, 2, lambda geek: 'contact')
+    c = m.cases.load(c['id']);c['platform_greeting_text'] = c['desired_greeting'] = '您好，方便聊聊吗？微信 wx_abcde12';m.cases.save(c)
+    steps = []
+    class Adapter:
+        def __init__(self, session, require_greeting_proof=True): assert require_greeting_proof is False
+        async def prepare(self, case, person, message): steps.append('prepare');return {'geek_id': person['profile']['geek_id'], 'job_id': 'j'}
+        async def configure(self, label, text): steps.append('configure')
+        async def candidate(self, geek_id, job_id): steps.append('candidate')
+        async def contact_once(self, proof): steps.append('contact_once');return {'click_completed': True}
+    monkeypatch.setattr(boss_recommend, 'BossRecommendContact', Adapter)
+    assert await ap.first_contact(m, {}, NS(), m.cases.load(c['id'])) == 'contacted'
+    assert steps == ['prepare', 'configure', 'candidate', 'contact_once']
+    sent = [x for p in m.cases.load(c['id'])['candidates'].values() for x in p['outbox'] if x['intent'] == 'first_contact']
+    assert [x['status'] for x in sent] == ['sent'] and sent[0]['receipt']['evidence'] == '目标岗位和候选人已核验，打招呼点击正常返回' and 'first_contact_hold' not in m.cases.load(c['id'])
+
+
+def test_rehearsal_hint_when_the_recorded_greeting_is_not_on_the_platform():
+    # 设计 4.0：演练结束读到的平台招呼语里没有一条与岗位记录全等时加一句提示；读不出来、岗位没记录时不提示。
+    case = {'job': {'label': '测试职位A'}, 'desired_greeting': GREETING}
+    assert ap._rehearsal_greeting_hint(case, {'selected': GREETING, 'by_job': None}) == '' == ap._rehearsal_greeting_hint(case, {'selected': '别的', 'by_job': {'测试职位A': ' ' + GREETING + ' '}})
+    hint = ap._rehearsal_greeting_hint(case, {'selected': '您好，方便聊聊吗？', 'by_job': {}})
+    assert '岗位记录的招呼语在猎聘上找不到，首聊时会被放下' in hint
+    assert ap._rehearsal_greeting_hint(case, None) == '' == ap._rehearsal_greeting_hint({'job': {'label': 'x'}}, {'selected': 'a', 'by_job': {}})
+
+
+async def test_dismissed_admin_handoff_is_skipped_afterwards(liepin_env):
+    # 12-02 Task 5 fix round 1（复核 Minor 2）：管理员决定不联系、写说明关闭待办 → 安全点把记录作废，不再挡 7 天；当天仍只交一条，隔天交的是下一位。
+    from cloakup import liepin_contact
+    from cloakup.attention import AttentionStore
+    env = liepin_env;s = AttentionStore(env.db)
+    assert await env.contact() == 'handed_to_admin'
+    [todo] = [t for t in s.reconcile([], [env.case()]) if t['kind'] == 'liepin_first_contact']
+    s.update(todo['id'], {'status': 'resolved', 'note': '不联系这一位'})
+    assert ap._liepin_manual_hold(env.m, ap.adapter_of(env.session)) == 'handed_today' and await env.contact() == 'blocked'
+    [(person, msg)] = _first_contacts(env);assert msg['status'] == 'expired'
+    case = env.case();env.store._message(env.store.candidate(case, person['id']), msg['id'])['admin_pending_at'] -= 86400;env.store.save(case)
+    assert liepin_contact.manual_hold(env.store) is None and await env.contact() == 'handed_to_admin' and env.seen.profiles == ['res0000', 'res0001']
+
+
+async def test_auto_phase_closes_the_detail_tab_on_the_remaining_exits(liepin_env, monkeypatch):
+    # 12-02 Task 5 fix round 1（复核 Minor 3）：占位前发现任务不能发送（暂停、时段外、预算）而返回，以及开聊过程中出错记回执不明，都把详情标签页关掉。
+    # 关不掉不盖住原来的错误、不改回执不明；页面级问题不关（任务停下，页面留给人看）。
+    from cloakup.liepin_search import _item
+    from cloakup.sourcing import SourcingError
+    from cloakup import liepin_search
+    env = liepin_env;_auto(monkeypatch);allowed = [False]
+    # 准备阶段（开聊按钮核对）做完之后任务才变得不能发送：正是占位前再核一次的那个出口。
+    monkeypatch.setattr(env.account, 'can_send', lambda cid, **kw: allowed[0] or ('candidate', 'res0000') not in env.seen.steps)
+    assert await env.contact() == 'blocked' and env.seen.detail_closes == 1 and env.session._boss_recommend_detail is None and env.seen.claims == []
+    allowed[0] = True
+    people = lambda: {p['profile']['geek_id']: p for p in env.case()['candidates'].values()}
+    env.seen.fail[('contact_once', 'res0000')] = _item('开聊弹窗已经变了，未点击')
+    with pytest.raises(SourcingError, match='开聊弹窗已经变了'): await env.contact()
+    assert people()['res0000']['outbox'][-1]['status'] == 'delivery_unknown' and env.seen.detail_closes == 2 and env.session._boss_recommend_detail is None
+    # 关详情自己出错：原来的错误照常抛出，记录仍是回执不明。
+    async def broken(session): env.seen.detail_closes += 1;raise RuntimeError('标签页关不掉')
+    monkeypatch.setattr(liepin_search.recommend, 'close_detail', broken)
+    env.seen.fail[('contact_once', 'res0001')] = _item('开聊弹窗已经变了，未点击')
+    with pytest.raises(SourcingError, match='开聊弹窗已经变了'): await env.contact()
+    assert people()['res0001']['outbox'][-1]['status'] == 'delivery_unknown' and env.seen.detail_closes == 3
+    # 页面级问题（点了开聊按钮却没有弹窗、像是已发出）：什么都不再动，详情页留给人看。
+    env.seen.fail[('contact_once', 'res0002')] = SourcingError('点立即沟通后没有出现选择职位的窗口', error_level='page', error_code='contact_dialog_missing')
+    with pytest.raises(SourcingError, match='没有出现选择职位的窗口'): await env.contact()
+    assert people()['res0002']['outbox'][-1]['status'] == 'delivery_unknown' and env.seen.detail_closes == 3 and env.session._boss_recommend_detail is not None
+
+
+# ---- 12-02 猎聘第 3b 批 Task 6：管理员按系统记录代点后，系统在“我发起的”里对上并接手（设计 4.3）。 ----
+async def test_admin_handoff_is_matched_in_the_initiated_tab_and_the_todo_closes(liepin_env, monkeypatch):
+    # 人工阶段交出一条 → 管理员在猎聘上按记录的职位和招呼语打了招呼 → 下一轮读“我发起的”：称呼第一个字、沟通职位、首条我方消息＝招呼语原文都对上，
+    # 记录转 sent（admin_on_behalf）、待办自动关闭、会话按系统发起接手；计入当天和当小时的猎聘首聊次数（不重复计），不算系统发出的；开关改自动之前仍不开批。
+    import dataclasses
+    from cloakup import decision_runtime as dr, followup, job_quota, liepin_contact, resume_archive, sourcing_platform as sp
+    from cloakup.attention import AttentionStore
+    from test_conversation_origin import _Chat, _msg, _shown_now  # 12-02 终审 C1：时间读不出不再放过，替身写当下的时分
+    env = liepin_env;s = AttentionStore(env.db)
+    assert await env.contact() == 'handed_to_admin'
+    case = env.case();[(person, msg)] = _first_contacts(env)
+    case['candidates'][person['id']]['profile']['platform_label'] = '对**';env.store.save(case)  # 找人卡片上的脱敏姓名；替身的会话称呼是“对方<会话>”
+    assert [t['status'] for t in s.reconcile([], [env.case()]) if t['kind'] == 'liepin_first_contact'] == ['pending']
+    asked, talked = [], []
+    class Chat(_Chat):
+        async def open_menu(self, session, initiated=False): asked.append(initiated);return [dict(r) for r in self.rows]
+    chat = Chat([{'chat_id': 'i1', 'text': '您好', 'receiver': '对方i1', 'unread': False, 'new_greeting': False, 'initiated': True, 'time': _shown_now()}],
+                {'i1': {'messages': [_msg(1, 'out', GREETING)], 'first_direction': 'out', 'first_time': _shown_now()}})
+    monkeypatch.setitem(sp._ADAPTERS, 'liepin', dataclasses.replace(sp.adapter_for('liepin'), chat=chat))
+    async def noop(*a, **k): pass
+    async def run_conversation(manager, job, session, case_id, candidate_id, snap): talked.append(candidate_id)
+    monkeypatch.setattr(resume_archive, 'capture', noop);monkeypatch.setattr(dr, 'run_conversation', run_conversation)
+    assert ap.daily_attempts(env.store, 'first_contact', platform='liepin') == 0
+    await ap.sync_and_follow(env.m, {'id': 'run', 'params': {}}, env.session, env.case())
+    [(person, msg)] = _first_contacts(env)
+    assert asked == [True] and msg['status'] == 'sent' and msg['approval_actor'] == 'admin_on_behalf' and not msg.get('claimed_at') and msg['receipt']['conversation']['chat_id'] == 'i1'
+    assert person['conversation_origin'] == 'system' and person['conversation']['job_title'] == '测试职位A' and talked == [] and len(env.case()['candidates']) == 1
+    await ap.sync_and_follow(env.m, {'id': 'run', 'params': {}}, env.session, env.case())  # 接手在上一轮末尾才定，这一轮起照常处理这条会话
+    assert talked == [person['id']] and asked == [True, False]
+    assert [t['status'] for t in s.reconcile([], [env.case()]) if t['kind'] == 'liepin_first_contact'] == ['resolved']
+    # 计数：当天、当小时各 1 次；与系统发出的分得开（Task 7 的级别评估只数 automation）。
+    assert ap.daily_attempts(env.store, 'first_contact', platform='liepin') == 1 == job_quota.hour_attempts(env.store, time.time(), platform='liepin')
+    assert ap.daily_attempts(env.store, 'first_contact', platform='boss') == 0 and ap._automated_first_contact(msg) and msg['approval_actor'] != 'automation'
+    assert liepin_contact.manual_hold(env.store) == 'matched' and await env.contact() == 'blocked' and _ledger_rows(env.db) == 0
+    # 追聊：这条会话归系统，代点的首聊与系统发出的一样是追聊的起点（不再是 no_verified_send）。
+    assert followup.evaluate(env.case(), person, platform='liepin')['state'] not in ('no_verified_send', 'closed', 'disabled')
+
+
+def test_admin_on_behalf_first_contact_counts_once_by_its_sent_time():
+    from cloakup import job_quota
+    now = time.time();day = day_key(now)
+    done = {'intent': 'first_contact', 'status': 'sent', 'approval_actor': 'admin_on_behalf', 'sent_at': now, 'admin_pending_at': now - 2 * 86400}
+    assert job_quota.attempted_on(done, day, 'first_contact') and not job_quota.attempted_on(done, day_key(now - 2 * 86400), 'first_contact') and not job_quota.attempted_on(done, day, 'reply')
+    # 还在等管理员、已作废的不计；系统占位的仍只按占位时间计一次。
+    for status in ('admin_pending', 'expired'): assert not job_quota.attempted_on({**done, 'status': status}, day, 'first_contact'), status
+    assert job_quota.attempted_on({'intent': 'first_contact', 'status': 'sent', 'approval_actor': 'automation', 'claimed_at': now - 86400, 'sent_at': now}, day, 'first_contact') is False
+    store = NS(list=lambda: [{'id': 'l', 'platform': 'liepin', 'candidates': {'p': {'outbox': [done]}}}])
+    assert job_quota.hour_attempts(store, now, platform='liepin') == 1 and job_quota.hour_attempts(store, now + 7200, platform='liepin') == 0 and job_quota.hour_attempts(store, now, platform='boss') == 0
+
+
+# ---- 12-02 猎聘第 3b 批 Task 7：级别的每日评定（设计 6.3）。执行器每天第一轮对“上一个有执行的日子”评一次；人工阶段不评；BOSS 没有级别。 ----
+D1, D2, D3 = 1796176800.0, 1796263200.0, 1796349600.0   # 上海时间 2026-12-02、12-03、12-04 的 10:00（周三到周五）
+
+
+def _add_first_contact(env, at, status='sent', actor='automation', **extra):
+    case = env.case();n = len(case['candidates']) + 1
+    case['candidates']['p%d' % n] = {'id': 'p%d' % n, 'status': 'waiting_reply', 'inbox': [], 'outbox': [
+        {'id': 'm%d' % n, 'intent': 'first_contact', 'status': status, 'approval_actor': actor, 'claimed_at': at, **({'sent_at': at} if status == 'sent' else {}), **extra}]}
+    env.store.save(case)
+
+
+@pytest.fixture
+def liepin_runner(liepin_env, monkeypatch):
+    """猎聘自动首聊阶段的执行器场景：12-02 这天已经有执行（级别文档的 last_active_day），当天系统发出 2 条首聊。"""
+    from cloakup import outreach_level
+    _auto(monkeypatch)
+    liepin_env.db.put('outreach_level', 'liepin', {'id': 'liepin', 'level': 1, 'last_active_day': day_key(D1)})
+    _add_first_contact(liepin_env, D1);_add_first_contact(liepin_env, D1 + 600)
+    liepin_env.P = ap.adapter_for('liepin');liepin_env.level = lambda: outreach_level.current(liepin_env.db, 'liepin')
+    return liepin_env
+
+
+async def test_level_is_evaluated_once_on_the_first_round_of_a_new_day(liepin_runner):
+    # 12-02 Review Focus 5：重启后同一天不再评
+    from cloakup import daily_report
+    env = liepin_runner;job = {'id': 'r1'}
+    assert ap.evaluate_outreach_level(env.m, job, env.P, now=D1 + 3600) is None and env.level() == 1   # 当天不评当天
+    assert ap.evaluate_outreach_level(env.m, job, env.P, now=D2) == {'from': 1, 'to': 2, 'reason': 'clean_day'} and env.level() == 2
+    assert [e for e in env.seen.events if '首聊额度' in e] == ['猎聘首聊额度从每天 5 个调到 10 个（2026-12-02 首聊正常：没有风险提示、没有页面级暂停、回执不明不超过 1 条）；不需要处理']
+    assert daily_report._classify({'message': env.seen.events[-1]}) == ('outreach_level', 'raised')
+    doc = env.db.get('outreach_level', 'liepin');assert (doc['last_evaluated_day'], doc['last_active_day']) == ('2026-12-02', '2026-12-03')
+    revision = env.db.revision('outreach_level', 'liepin')
+    # 同一天后面的每一轮、以及重启后换了运行记录的第一轮都不再评、不再写库。
+    assert ap.evaluate_outreach_level(env.m, job, env.P, now=D2 + 1800) is None
+    assert ap.evaluate_outreach_level(env.m, {'id': 'r2'}, env.P, now=D2 + 3600) is None
+    assert env.level() == 2 and env.db.revision('outreach_level', 'liepin') == revision and len([e for e in env.seen.events if '首聊额度' in e]) == 1
+    # 12-03 没有系统发出的首聊：12-04 评 12-03，保持原级，不写事件。
+    assert ap.evaluate_outreach_level(env.m, {'id': 'r3'}, env.P, now=D3) == {'from': 2, 'to': 2, 'reason': 'no_outreach'}
+    assert env.level() == 2 and len([e for e in env.seen.events if '首聊额度' in e]) == 1
+
+
+async def test_no_evaluation_while_first_contact_is_manual(liepin_runner, monkeypatch):
+    from cloakup import liepin_contact
+    env = liepin_runner;monkeypatch.setattr(liepin_contact, 'LIEPIN_FIRST_CONTACT_AUTO', False)
+    before = env.db.get('outreach_level', 'liepin');revision = env.db.revision('outreach_level', 'liepin')
+    assert ap.evaluate_outreach_level(env.m, {'id': 'r1'}, env.P, now=D2) is None
+    # 人工阶段整个跳过：不评、不记“有执行的日子”、不写库、不写事件。
+    assert env.db.get('outreach_level', 'liepin') == before and env.db.revision('outreach_level', 'liepin') == revision and not [e for e in env.seen.events if '首聊额度' in e]
+
+
+def test_boss_has_no_level_evaluation(liepin_runner):
+    env = liepin_runner;job = {'id': 'r1'}
+    class NoDb:
+        def __getattr__(self, name): raise AssertionError('BOSS 不该为级别读写库：' + name)
+    assert ap.evaluate_outreach_level(NS(db=NoDb()), job, ap.adapter_for('boss'), now=D2) is None and job == {'id': 'r1'}
+    with pytest.raises(FileNotFoundError): env.db.get('outreach_level', 'boss')
+
+
+def test_day_facts_count_only_system_first_contacts_of_that_day(liepin_runner):
+    # 设计 6.3：管理员代点的那一次不计入级别判断；回执不明按当天系统首聊数；前一评定日另数。
+    env = liepin_runner
+    _add_first_contact(env, D1 + 60, actor='admin_on_behalf');_add_first_contact(env, D1 + 120, status='delivery_unknown')
+    _add_first_contact(env, D1 + 180, status='admin_pending', actor=None);_add_first_contact(env, D1 + 240, status='expired', actor=None)
+    _add_first_contact(env, D2, status='delivery_unknown');_add_first_contact(env, D2 + 60)
+    _add_first_contact(env, D1 - 86400, status='delivery_unknown');_add_first_contact(env, D1 - 86400 + 60, status='delivery_unknown')
+    case = env.case();case['candidates']['p1']['outbox'].append({'id': 'r', 'intent': 'reply', 'status': 'sent', 'approval_actor': 'automation', 'claimed_at': D1, 'sent_at': D1});env.store.save(case)
+    assert ap.outreach_day_facts(env.m, 'liepin', '2026-12-02') == {'risk': False, 'paused': False, 'sent': 2, 'unknown': 1, 'prev_unknown': 0}
+    env.db.put('outreach_level', 'liepin', {**env.db.get('outreach_level', 'liepin'), 'last_evaluated_day': '2026-12-01'})
+    assert ap.outreach_day_facts(env.m, 'liepin', '2026-12-02')['prev_unknown'] == 2
+    assert ap.outreach_day_facts(env.m, 'liepin', '2026-12-03') == {'risk': False, 'paused': False, 'sent': 1, 'unknown': 1, 'prev_unknown': 2}
+    # BOSS 岗位上的首聊不算进猎聘。
+    boss = env.store.create('https://www.zhipin.com/job_detail/x.html', '测试职位B');boss = env.store.load(boss['id'])
+    boss['candidates']['b'] = {'id': 'b', 'outbox': [{'id': 'bm', 'intent': 'first_contact', 'status': 'sent', 'approval_actor': 'automation', 'claimed_at': D1, 'sent_at': D1}]};env.store.save(boss)
+    assert ap.outreach_day_facts(env.m, 'liepin', '2026-12-02')['sent'] == 2
+
+
+def test_day_facts_see_that_days_risk_on_this_platform_only(liepin_runner):
+    env = liepin_runner;clean = {'risk': False, 'paused': False}
+    def facts(day='2026-12-02'): return {k: v for k, v in ap.outreach_day_facts(env.m, 'liepin', day).items() if k in clean}
+    # BOSS 的风险提示、冷静期、疑似字样都不算猎聘的。
+    env.account.set_task('boss-task', ['b1'], 'running')
+    env.db.put('account_task', 'boss-task', {**env.db.get('account_task', 'boss-task'), 'platform_risk': {'text': '操作过于频繁', 'at': D1}})
+    env.db.put('platform_risk_cooldown', 'boss', {'id': 'boss', 'text': '外挂', 'at': D1, 'level': 'hard'});env.db.put('platform_risk_suspect', 'boss', {'id': 'boss', 'day': '2026-12-02'})
+    assert facts() == clean
+    member = env.db.get('account_task', LP_TASK)
+    # 成员记录上的风险提示（含一闪而过的，source=flash）按出现那天算；后来升级为硬风控的那天也算。
+    env.db.put('account_task', LP_TASK, {**member, 'platform_risk': {'text': '操作过于频繁', 'at': D1 + 60, 'source': 'flash', 'idle': True}})
+    assert facts()['risk'] is True and facts('2026-12-03')['risk'] is False
+    env.db.put('account_task', LP_TASK, {**member, 'platform_risk': {'text': '操作过于频繁', 'at': D1 - 86400, 'upgraded_at': D1 + 60, 'level': 'hard'}})
+    assert facts()['risk'] is True
+    # 成员记录没有了（或被改写）：当天因风险提示暂停的历史仍在。修正轮 1 起风险按“从那天到评定这一刻”算，之后的日子不受更早的记录影响。
+    env.db.put('account_task', LP_TASK, {**member, 'history': [*member['history'], {'at': D1 + 60, 'status': 'paused', 'actor': 'system', 'reason': 'platform_risk_notice'}]})
+    assert facts()['risk'] is True and facts('2026-12-03')['risk'] is False
+    env.db.put('account_task', LP_TASK, member);assert facts() == clean
+    # 账号级记录：没有任务可记时的硬风控、疑似风险字样。
+    env.db.put('platform_risk_cooldown', 'liepin', {'id': 'liepin', 'text': '外挂', 'at': D1 + 60, 'level': 'hard'});assert facts()['risk'] is True and facts('2026-12-03')['risk'] is False
+    env.db.delete('platform_risk_cooldown', 'liepin');env.db.put('platform_risk_suspect', ap.adapter_for('liepin').state_key, {'day': '2026-12-02', 'phrase': '账号存在异常'})
+    assert facts()['risk'] is True and facts('2026-12-03')['risk'] is False
+
+
+def test_day_facts_see_a_system_pause_during_first_contact(liepin_runner):
+    # 首聊阶段的页面级暂停记在成员的状态历史上（stage='first_contact'，workbench 暂停时写）：重启后仍在。别的阶段、管理员暂停、别的日子不算。
+    env = liepin_runner;member = env.db.get('account_task', LP_TASK)
+    def paused(history, day='2026-12-02'):
+        env.db.put('account_task', LP_TASK, {**member, 'history': [*member['history'], *history]});return ap.outreach_day_facts(env.m, 'liepin', day)['paused']
+    assert paused([{'at': D1, 'status': 'paused', 'actor': 'system', 'reason': 'executor_error:SourcingError'}]) is False
+    assert paused([{'at': D1, 'status': 'paused', 'actor': 'admin', 'reason': 'manual', 'stage': 'first_contact'}]) is False
+    assert paused([{'at': D1, 'status': 'paused', 'actor': 'system', 'reason': 'executor_error:SourcingError', 'stage': 'first_contact'}]) is True
+    assert paused([{'at': D1, 'status': 'paused', 'actor': 'system', 'reason': 'executor_error:SourcingError', 'stage': 'first_contact'}], '2026-12-03') is False
+
+
+async def test_risk_pause_or_unknown_receipts_hold_or_lower_the_level(liepin_runner):
+    env = liepin_runner;member = env.db.get('account_task', LP_TASK)
+    env.db.put('outreach_level', 'liepin', {**env.db.get('outreach_level', 'liepin'), 'level': 3})
+    env.db.put('account_task', LP_TASK, {**member, 'history': [*member['history'], {'at': D1, 'status': 'paused', 'actor': 'system', 'reason': 'executor_error:SourcingError', 'stage': 'first_contact'}]})
+    assert ap.evaluate_outreach_level(env.m, {'id': 'r1'}, env.P, now=D2)['reason'] == 'paused' and env.level() == 3
+    # 12-03、12-04 连续两天回执不明超过 1 条：下一个有执行的日子退一级，事件写明原因。
+    for at in (D2, D2 + 60, D2 + 120, D3, D3 + 60): _add_first_contact(env, at, status='delivery_unknown')
+    _add_first_contact(env, D2 + 180);_add_first_contact(env, D3 + 120)
+    assert ap.evaluate_outreach_level(env.m, {'id': 'r2'}, env.P, now=D3)['reason'] == 'delivery_unknown' and env.level() == 3
+    assert ap.evaluate_outreach_level(env.m, {'id': 'r3'}, env.P, now=D3 + 3 * 86400) == {'from': 3, 'to': 2, 'reason': 'delivery_unknown_two_days'}
+    assert [e for e in env.seen.events if '首聊额度' in e] == ['猎聘首聊额度从每天 20 个调到 10 个（连续两天首聊回执不明超过 1 条）；已生成待办，请核对']   # 修正轮 1：降级要人核对（设计 6.3）
+
+
+# ---- 12-02 Task 7 修正轮 1 ----
+async def test_idle_risk_notice_the_morning_after_a_clean_day_keeps_the_level_at_one(liepin_runner, monkeypatch):
+    # 评审复现：级别 3，12-02 干净；12-03 早上第一轮之前出现风险提示（任务当时没在运行，只记下 idle），管理员恢复 → 退回 1。
+    # 第一轮不能再拿 12-02 这个干净的日子把级别升回去；12-03（恢复当天）也不评；12-04 干净，12-05 才升到 2。
+    from cloakup import outreach_level
+    env = liepin_runner;member = env.db.get('account_task', LP_TASK)
+    env.db.put('outreach_level', 'liepin', {**env.db.get('outreach_level', 'liepin'), 'level': 3})
+    env.db.put('account_task', LP_TASK, {**member, 'platform_risk': {'text': '操作过于频繁', 'at': D2 - 3600, 'idle': True, 'source': 'flash'}})
+    # 即使没有回退，评 12-02 时也看得到之后（到评定这一刻为止）的风险记录：不升。
+    assert ap.outreach_day_facts(env.m, 'liepin', '2026-12-02')['risk'] is True
+    monkeypatch.setattr(outreach_level, 'day_key', lambda *a: '2026-12-03');outreach_level.reset(env.db, 'liepin', 'platform_risk')
+    assert env.level() == 1
+    assert ap.evaluate_outreach_level(env.m, {'id': 'r1'}, env.P, now=D2) is None and env.level() == 1
+    _add_first_contact(env, D2 + 600);_add_first_contact(env, D3 + 600)
+    assert ap.evaluate_outreach_level(env.m, {'id': 'r2'}, env.P, now=D3) is None and env.level() == 1
+    assert ap.evaluate_outreach_level(env.m, {'id': 'r3'}, env.P, now=D3 + 86400) == {'from': 1, 'to': 2, 'reason': 'clean_day'}
+    assert not [e for e in env.seen.events if '调到 5 个' in e]
+
+
+def test_day_facts_count_risk_records_from_that_day_up_to_now(liepin_runner):
+    # 修正轮 1：被评的那天之后、评定之前出现的风险记录也算（成员记录、冷静期、疑似字样、风险暂停历史）；更早的不算。
+    env = liepin_runner;member = env.db.get('account_task', LP_TASK)
+    def risk(day): return ap.outreach_day_facts(env.m, 'liepin', day)['risk']
+    env.db.put('account_task', LP_TASK, {**member, 'platform_risk': {'text': '操作过于频繁', 'at': D2}})
+    assert risk('2026-12-02') and risk('2026-12-03') and not risk('2026-12-04')
+    env.db.put('account_task', LP_TASK, {**member, 'history': [*member['history'], {'at': D2, 'status': 'paused', 'actor': 'system', 'reason': 'platform_risk_notice'}]})
+    assert risk('2026-12-02') and not risk('2026-12-04')
+    env.db.put('account_task', LP_TASK, member);env.db.put('platform_risk_cooldown', 'liepin', {'id': 'liepin', 'text': '外挂', 'at': D2, 'level': 'hard'})
+    assert risk('2026-12-02') and not risk('2026-12-04')
+    env.db.delete('platform_risk_cooldown', 'liepin');env.db.put('platform_risk_suspect', ap.adapter_for('liepin').state_key, {'day': '2026-12-03'})
+    assert risk('2026-12-02') and risk('2026-12-03') and not risk('2026-12-04')
+    # 首聊阶段的暂停仍只看当天。
+    env.db.put('account_task', LP_TASK, {**member, 'history': [*member['history'], {'at': D2, 'status': 'paused', 'actor': 'system', 'reason': 'executor_error:X', 'stage': 'first_contact'}]})
+    assert ap.outreach_day_facts(env.m, 'liepin', '2026-12-02')['paused'] is False and ap.outreach_day_facts(env.m, 'liepin', '2026-12-03')['paused'] is True
+
+
+async def test_level_change_event_is_emitted_even_when_marking_today_conflicts(liepin_runner, monkeypatch):
+    # 修正轮 1（M1）：评定已写成功、接着记“今天有执行”时与管理员的调整撞上：升降级事件照样写出；今天的标记下一轮再记，不会再评一次。
+    from cloakup import outreach_level
+    env = liepin_runner;job = {'id': 'r1'};real = outreach_level.mark_active;fails = [1]
+    def mark(db, platform, day):
+        if fails:fails.pop();raise ValueError('配置已被其他操作修改，请刷新后再保存')
+        return real(db, platform, day)
+    monkeypatch.setattr(outreach_level, 'mark_active', mark)
+    assert ap.evaluate_outreach_level(env.m, job, env.P, now=D2)['to'] == 2
+    assert len([e for e in env.seen.events if '首聊额度从每天 5 个调到 10 个' in e]) == 1 and 'outreach_level_day' not in job
+    assert ap.evaluate_outreach_level(env.m, job, env.P, now=D2 + 60) is None and job['outreach_level_day'] == '2026-12-03'
+    assert env.level() == 2 and len([e for e in env.seen.events if '首聊额度' in e]) == 1 and env.db.get('outreach_level', 'liepin')['last_active_day'] == '2026-12-03'
+
+
+async def test_level_bookkeeping_errors_never_stop_the_executor(liepin_runner, monkeypatch):
+    # 修正轮 1（M2）：评定的记账（读事实、读写级别文档）出任何错都只记一条日志、跳过这一轮，不抛到执行器外面；平台风险提示和页面级错误不吞。
+    from cloakup.sourcing_platform import PlatformRiskNotice, SourcingError
+    env = liepin_runner;job = {'id': 'r1'};logs = []
+    monkeypatch.setattr(ap, 'log', lambda category, **fields: logs.append((category, fields)))
+    def boom(*a): raise KeyError('candidates')
+    monkeypatch.setattr(ap, 'outreach_day_facts', boom)
+    assert ap.evaluate_outreach_level(env.m, job, env.P, now=D2) is None and ap.evaluate_outreach_level(env.m, job, env.P, now=D2 + 60) is None
+    assert logs == [('error', {'type': 'outreach_level_bookkeeping', 'platform': 'liepin', 'reason': 'KeyError'})]
+    assert env.level() == 1 and 'outreach_level_day' not in job and not env.db.get('outreach_level', 'liepin').get('last_evaluated_day')
+    for exc in (PlatformRiskNotice('操作过于频繁'), SourcingError('登录已失效')):
+        def stop(*a, exc=exc): raise exc
+        monkeypatch.setattr(ap, 'outreach_day_facts', stop)
+        with pytest.raises(type(exc)): ap.evaluate_outreach_level(env.m, job, env.P, now=D2 + 120)
+
+
+async def test_two_day_unknown_streak_at_level_one_emits_an_event(liepin_runner):
+    # 修正轮 2（设计 6.3）：第 1 级连续两天回执不明：额度不再下调，但事件照写、待办照出（自动首聊就是从第 1 级开始的）。
+    from cloakup import daily_report
+    env = liepin_runner
+    for at in (D1 + 60, D1 + 120, D2, D2 + 60): _add_first_contact(env, at, status='delivery_unknown')
+    _add_first_contact(env, D2 + 120)
+    assert ap.evaluate_outreach_level(env.m, {'id': 'r1'}, env.P, now=D2)['reason'] == 'delivery_unknown'
+    assert ap.evaluate_outreach_level(env.m, {'id': 'r2'}, env.P, now=D3) == {'from': 1, 'to': 1, 'reason': 'delivery_unknown_two_days'}
+    events = [e for e in env.seen.events if '首聊' in e and '额度' in e]
+    assert events == ['猎聘首聊连续两天有多条回执不明，额度已是最低档（每天 5 个），未再下调；已生成待办，请核对']
+    assert daily_report._classify({'kind': 'step', 'message': events[0]}) == ('outreach_level', 'kept_lowest')
+    assert env.db.get('outreach_level', 'liepin')['demoted'] == {'day': '2026-12-03', 'from': 1, 'to': 1} and env.level() == 1
+
+
+@pytest.mark.parametrize('auto', [False, True])
+async def test_detail_tab_is_closed_when_the_contact_decision_is_held_12_02(liepin_env, monkeypatch, auto):
+    # 12-02 15:43 猎聘：候选人通过初筛，但首聊决定因“缺少当前有效的任务计划”被挡下（initial_contact_decision 返回 None），
+    # 这一批直接结束，候选人的简历详情标签页留在执行浏览器里（noVNC 里看到鼠标停在“立即沟通”上）。人工、自动阶段都要关掉详情页。
+    from cloakup import decision_runtime
+    env = liepin_env
+    if auto:_auto(monkeypatch)
+    async def held(*_a, **_k):return None
+    monkeypatch.setattr(decision_runtime, 'initial_contact_decision', held)
+    assert await env.contact() == 'blocked'
+    assert env.seen.detail_closes == 1 and env.session._boss_recommend_detail is None and env.seen.claims == []

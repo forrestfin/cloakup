@@ -1,0 +1,382 @@
+"""11-29 猎聘第 2 批 Task 9b：执行环境页按平台各一张卡片、猎聘任务标明只读接入（cloakup/web/platform.js）。
+用 node 直接跑页面脚本（桩掉 app.js／agents.js／sourcing.js 里的函数）；没有 node 时跳过。"""
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+PRELUDE = r'''
+const handlers=[];const document={addEventListener(type,fn){handlers.push([type,fn]);},querySelectorAll(){return [];}};
+const calls=[];const notes=[];
+function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function badge(text,tone='neutral'){return `<span class="badge ${tone}"><span></span>${esc(text)}</span>`;}
+const active=new Set(['queued','running','pausing','paused','waiting','compiling','cancelling','closing']);
+const statuses={queued:'排队中',running:'执行中',paused:'已暂停',succeeded:'已完成',failed:'未完成'};
+function tag(s){return badge(statuses[s]||s);}
+function pageHead(t,d,a=''){return `<header><h1>${esc(t)}</h1><p>${esc(d)}</p>${a}</header>`;}
+function empty(t){return `<div class="empty">${esc(t)}</div>`;}
+function icon(){return '';}
+function stamp(t){return t?'T'+t:'—';}
+function fullStamp(t){return t?'F'+t:'未记录';}
+function notify(m){notes.push(m);}
+function render(){}
+function jobName(id){return state.cases.find(c=>c.id===id)?.job.label||'未关联岗位';}
+async function api(path,body){calls.push([path,body]);if(path.includes('/platform-cases'))return {case_id:'c9',summary:'已建岗位',attached:true};if(path==='/api/runs')return {id:'r1'};return path.startsWith('/api/boss/jobs?')?{jobs:[],pending:[],recent:[]}:{};}
+async function guarded(fn){await fn();}
+function agentData(){return {releases:[],drafts:[],sessions:[],tests:[]};}
+function taskParametersEditor(){return 'PUBLISH-EDITOR';}
+function greetingReadinessPanel(){return 'GREETING';}
+function communicationHistory(){return '';}
+function auditView(){return '';}
+function candidates(c){return Object.values(c.candidates||{});}
+function interaction(){return '';}
+const ui={view:'tasks',forms:{},selected:new Set(),pending:false};
+const boss={id:'boss:default',label:'BOSS · 当前招聘账号',owner_run_id:null,browser_alive:false,browser_url:'http://127.0.0.1:6080/vnc.html',members:[{id:'tb',status:'paused',case_ids:['cb']}]};
+const liepin={id:'liepin:default',label:'猎聘 · 当前招聘账号',owner_run_id:null,browser_alive:false,browser_url:'http://127.0.0.1:6080/vnc.html',members:[],budget:{hour_used:3,hour_limit:40,day_used:9,day_limit:250,navigate_used:1,navigate_limit:6,exhausted:null}};
+let state={token:'tk',runs:[],cases:[{id:'cb',job:{label:'BOSS 岗位'},candidates:{}},{id:'cl',platform:'liepin',job:{label:'数据工程师'},platform_source:{encrypt_id:'11112222'},candidates:{}}],
+ definitions:[{id:'tb',revision:3,config:{name:'BOSS 寻访',website:'https://www.zhipin.com/',scenario:'候选人寻访与跟进',goal:'g',engine:'boss_sourcing',case_ids:['cb']}},{id:'tl',revision:2,config:{name:'猎聘寻访',website:'https://h.liepin.com/',scenario:'候选人寻访与跟进',goal:'g',engine:'liepin_sourcing',case_ids:['cl']}}],
+ platforms:{boss:{label:'BOSS',writes_enabled:true,outreach_enabled:true},liepin:{label:'猎聘',writes_enabled:false,outreach_enabled:false}},account_execution:boss,account_environments:[boss,liepin],job_overview:{tb:{jobs:[],changes:[]},tl:{jobs:[],changes:[]}},attention:[]};
+function el(html,attr){const m=html.match(new RegExp('<(?:button|a)[^>]*'+attr+'[^>]*>'));if(!m)throw Error('no element '+attr);const attrs={};for(const [,k,v] of m[0].matchAll(/(data-[a-z-]+|disabled)(?:="([^"]*)")?/g))attrs[k]=v??'';
+ const dataset={};for(const [k,v] of Object.entries(attrs))if(k.startsWith('data-'))dataset[k.slice(5).replace(/-([a-z])/g,(_,c)=>c.toUpperCase())]=v;
+ const node={dataset,disabled:'disabled' in attrs,closest(sel){return sel.split(',').some(s=>{const q=s.trim().match(/^\[([a-z-]+)(?:=["']?([^"'\]]*)["']?)?\]$/);return q&&q[1] in attrs&&(q[2]===undefined||attrs[q[1]]===q[2]);})?node:null;}};return node;}
+async function click(node){for(const [type,fn] of handlers)if(type==='click')fn({target:node});await new Promise(r=>setTimeout(r,0));}
+function assert(ok,msg){if(!ok)throw Error(msg);}
+'''
+
+
+def run_js(body, with_sourcing=False):
+    node = shutil.which('node')
+    if not node:pytest.skip('node unavailable')
+    source = Path('cloakup/web/platform.js').read_text()
+    prelude = PRELUDE
+    if with_sourcing:
+        # 连同 sourcing.js 的全局点击监听一起跑（index.html 里它先于 platform.js 加载），去掉与它同名的桩。
+        prelude = re.sub(r'function (candidates|communicationHistory|auditView)\(.*\n', '', prelude) + 'function rememberForms(){}\n'
+        source = Path('cloakup/web/sourcing.js').read_text().replace('"use strict";', '') + source
+    script = prelude + source + '\n;(async()=>{' + body + '\n})().catch(e=>{console.error(e.stack||e);process.exit(1);});'
+    run = subprocess.run([node, '-e', script], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr
+
+
+def test_environments_page_has_one_card_per_platform_and_boss_unchanged():
+    run_js(r'''
+const legacy=(()=>{const s=state.account_environments;delete state.account_environments;const h=environmentsView();state.account_environments=s;return h;})();
+state.account_environments=[boss];const bossOnly=environmentsView();
+state.account_environments=[boss,liepin];const both=environmentsView();
+assert(bossOnly===legacy,'BOSS-only page differs from the page without account_environments');
+assert(!bossOnly.includes('猎聘')&&!bossOnly.includes('data-platform-env'),'BOSS page mentions liepin');
+assert(both.startsWith(bossOnly),'BOSS part changed when the liepin card was added');
+const card=both.slice(bossOnly.length);
+assert((card.match(/data-platform-env=/g)||[]).length===1&&card.includes('data-platform-env="liepin:default"'),'expected exactly one liepin card');
+for(const t of ['猎聘 · 当前招聘账号','只读接入：只读取沟通列表、回执与额度，不发送任何消息','没有活动浏览器窗口','本小时 3 / 40','今天 9 / 250','本小时整页跳转 1 / 6','>登录<','>打开浏览器<'])assert(card.includes(t),'card misses '+t);
+''')
+
+
+def test_liepin_card_buttons_post_platform_runs():
+    run_js(r'''
+const html=environmentsView();
+const login=el(html,'data-platform-run="login"');assert(!login.disabled,'login disabled');
+await click(login);
+assert(JSON.stringify(calls)===JSON.stringify([['/api/runs',{mode:'login',params:{platform:'liepin'}}]]),'login body '+JSON.stringify(calls));
+assert(ui.view==='execution'&&ui.run==='r1','login does not open the run');
+calls.length=0;await click(el(html,'data-platform-run="browser_open"'));
+assert(JSON.stringify(calls)===JSON.stringify([['/api/runs',{mode:'browser_open',params:{platform:'liepin'}}]]),'browser_open body '+JSON.stringify(calls));
+// 猎聘执行器在跑时两个按钮都不可用；BOSS 忙不影响猎聘按钮
+liepin.owner_run_id='lr';state.runs=[{id:'lr',status:'running',mode:'liepin_autopilot',account_runner:true,environment_id:'liepin:default'}];
+const busy=environmentsView();assert(el(busy,'data-platform-run="login"').disabled&&el(busy,'data-platform-run="browser_open"').disabled,'buttons enabled while liepin busy');
+liepin.owner_run_id=null;state.runs=[{id:'br',status:'running',mode:'boss_autopilot',account_runner:true,environment_id:'boss:default'}];state.busy='br';
+assert(!el(environmentsView(),'data-platform-run="login"').disabled,'BOSS run blocks liepin login');
+''')
+
+
+def test_liepin_task_marked_readonly_without_publish_or_explore():
+    run_js(r'''
+ui.workspaceTask=null;ui.task=null;
+const list=taskList();
+const rows=list.split('<tr>').slice(2);
+assert(rows.find(r=>r.includes('猎聘寻访')).includes('只读接入'),'liepin row not marked');
+assert(!rows.find(r=>r.includes('BOSS 寻访')).includes('只读接入'),'BOSS row marked');
+ui.platformJobs={'liepin:tl':{data:{jobs:[],pending:[],recent:[]},at:Date.now()}};
+ui.workspaceTask='tl';
+for(const tab of ['overview','settings','strategy']){ui.workspaceTab=tab;const h=taskWorkspace();
+ assert(h.includes('只读接入'),tab+' misses 只读接入');
+ for(const bad of ['PUBLISH-EDITOR','agent-workspace','data-task-facts-edit','data-task-explore','data-task-settings','data-job-revalidate','data-task-schedule-publish','data-task-scoped-publish'])assert(!h.includes(bad),tab+' offers '+bad);}
+ui.workspaceTab='overview';assert(taskWorkspace().includes('data-readonly-jobs="tl"'),'liepin jobs panel missing');
+ui.workspaceTab='settings';ui.workspaceTask='tb';assert(taskWorkspace().includes('PUBLISH-EDITOR'),'BOSS settings lost its editor');
+''')
+
+
+def test_liepin_member_controls_use_its_own_environment():
+    run_js(r'''
+liepin.members=[{id:'tl',status:'running',case_ids:['cl']}];liepin.owner_run_id='lr';state.runs=[{id:'lr',status:'running',mode:'liepin_autopilot',account_runner:true}];
+const c=taskControls(null,'tl');
+assert(c.includes('data-account-task="tl"')&&c.includes('data-account-action="pause"')&&c.includes('猎聘 · 当前招聘账号'),'liepin member controls: '+c);
+assert(taskControls(null,'tb').includes('BOSS · 当前招聘账号'),'BOSS member controls changed');
+''')
+
+
+def test_readonly_jobs_panel_creates_and_binds_cases():
+    run_js(r'''
+const t=state.definitions[1];
+ui.platformJobs={'liepin:tl':{data:{read_at:5,jobs:[{encrypt_id:'11112222',title:'数据工程师',detail:'上海',status_text:'正在发布'},{encrypt_id:'33334444',title:'算法工程师',detail:'北京',status_text:'正在发布'}],pending:[],recent:[],quota:{read_at:6,used:2,total:10,remaining:8}},at:Date.now()}};
+const h=readonlyJobsPanel(t);
+assert(h.includes('剩余 8 / 共 10'),'quota missing');
+assert(!h.includes('data-platform-case-create="tl" data-eid="11112222"'),'offers to build a case twice');
+await click(el(h,'data-eid="33334444"'));
+assert(JSON.stringify(calls[0])===JSON.stringify(['/api/tasks/tl/platform-cases',{encrypt_id:'33334444'}]),'create body '+JSON.stringify(calls));
+calls.length=0;
+const bind=el(h,'data-platform-bind="liepin"');bind.closest=(sel=>sel==='[data-readonly-jobs]'?{dataset:{readonlyJobs:'tl'}}:(sel==='[data-platform-bind]'?bind:null));
+await click(bind);
+assert(JSON.stringify(calls[0])===JSON.stringify(['/api/boss/jobs/bind',{platform:'liepin',case_id:'cl',encrypt_ids:['11112222']}]),'bind body '+JSON.stringify(calls));
+calls.length=0;await click(el(h,'data-platform-refresh="liepin"'));
+assert(notes.at(-1).includes('直接起一次只读操作'),'refresh notice: '+notes.at(-1));
+assert(JSON.stringify(calls[0])===JSON.stringify(['/api/boss/jobs/refresh',{platform:'liepin'}]),'refresh body '+JSON.stringify(calls));
+// 绑定好后：显示职位、提示启用自动化
+state.cases[1].platform_job={platform:'liepin',encrypt_id:'11112222',title:'数据工程师'};
+ui.platformJobs['liepin:tl'].data.pending=[{id:'p1',kind:'job_list',status:'pending',waiting:'没有在 猎聘 上执行：当前不在系统允许的执行时段'}];
+assert(readonlyJobsPanel(t).includes('暂未执行：没有在 猎聘 上执行：当前不在系统允许的执行时段'),'waiting reason not shown');
+const after=readonlyJobsPanel(t);assert(after.includes('待启用自动化')&&after.includes('data-autonomy-case="cl" data-enabled="true"'),'bound case not offered autonomy');
+''')
+
+
+def test_bind_click_only_binds_and_stays_on_the_task_page():
+    # 11-29 Task 9b 审查 Important #1：绑定按钮带 data-case，sourcing.js 的全局 [data-case] 监听会跳到岗位与事实页签。
+    # 这里不桩 closest，按真实属性匹配，并让 sourcing.js 与 platform.js 的全部点击监听都收到这次点击。
+    run_js(r'''
+const t=state.definitions[1];ui.view='tasks';ui.workspaceTask='tl';ui.workspaceTab='overview';
+ui.platformJobs={'liepin:tl':{data:{read_at:5,jobs:[{encrypt_id:'11112222',title:'数据工程师',detail:'上海',status_text:'正在发布'}],pending:[],recent:[]},at:Date.now()}};
+const h=readonlyJobsPanel(t);
+const tag=h.match(/<button[^>]*data-platform-bind[^>]*>/)[0];
+assert(!/ data-case=/.test(tag),'bind button still carries data-case: '+tag);
+const bind=el(h,'data-platform-bind="liepin"');const panel={dataset:{readonlyJobs:'tl'}};const base=bind.closest;bind.closest=sel=>sel==='[data-readonly-jobs]'?panel:base(sel);
+await click(bind);
+assert(JSON.stringify(calls.filter(c=>c[1]))===JSON.stringify([['/api/boss/jobs/bind',{platform:'liepin',case_id:'cl',encrypt_ids:['11112222']}]]),'calls '+JSON.stringify(calls));
+assert(ui.view==='tasks'&&ui.workspaceTab==='overview'&&!ui.case,'bind click navigated: '+JSON.stringify({view:ui.view,tab:ui.workspaceTab,case:ui.case}));
+''', with_sourcing=True)
+
+
+def test_jobs_page_new_job_can_pick_liepin_source_without_a_task():
+    # 11-30 上线现场：第一个猎聘任务保存不了（任务须至少 1 个岗位，猎聘岗位原来只能在任务里建）。管理员：新增岗位要能选猎聘来源。
+    # 岗位页“新增岗位”切到“来源：猎聘”：用职位列表建岗位走 /api/platform-cases（不带任务），刷新、绑定照旧；BOSS 来源仍是原来的选择器。
+    run_js(r'''
+state.definitions=[state.definitions[0]];state.cases[1].platform_source={encrypt_id:'11112222'};
+ui.view='sourcing';ui.showBind=true;ui.bossJobs={jobs:[],pending:[],recent:[]};ui.bossJobsAt=Date.now();
+let h=sourcing();
+assert(h.includes('从 BOSS 选择已发布的岗位')&&h.includes('data-bind-source="liepin"'),'boss picker or source tab missing');
+await click(el(h,'data-bind-source="liepin"'));assert(ui.bindSource==='liepin','source tab did not switch');
+ui.platformJobs={'liepin:':{data:{read_at:5,jobs:[{encrypt_id:'11112222',title:'数据工程师',detail:'上海',status_text:'正在发布'},{encrypt_id:'33334444',title:'算法工程师',detail:'北京',status_text:'正在发布'}],pending:[],recent:[]},at:Date.now()}};
+h=sourcing();
+assert(h.includes('从猎聘正在发布的职位新增岗位')&&!h.includes('从 BOSS 选择已发布的岗位'),'liepin panel not shown');
+assert(h.includes('数据工程师')&&h.includes('data-platform-bind="liepin"'),'existing liepin case not listed for binding');
+assert(!h.includes('data-platform-case-create'),'job-page panel must not need a task');
+await click(el(h,'data-platform-new-case="liepin" data-eid="33334444"'));
+assert(JSON.stringify(calls.filter(c=>c[1]))===JSON.stringify([['/api/platform-cases',{platform:'liepin',encrypt_id:'33334444'}]]),'create body '+JSON.stringify(calls));
+''', with_sourcing=True)
+
+
+def test_liepin_task_form_points_to_the_jobs_page():
+    js = Path('cloakup/web/platform.js').read_text()
+    assert '先在“岗位 → 新增岗位”选来源“猎聘”' in js and '保存任务后，在任务概览里从猎聘正在发布的职位建岗位并绑定' not in js
+
+
+def test_jobs_list_shows_and_filters_by_source():
+    # 11-30 管理员：岗位要区分来源，BOSS 就是 BOSS 的、猎聘就是猎聘的，都从平台同步。岗位列表加“来源”列和按来源筛选；
+    # 猎聘岗位不再显示成“BOSS 直聘”，显示绑定的猎聘职位（没绑定时写“尚未绑定猎聘职位”）。
+    run_js(r'''
+state.definitions=[state.definitions[0]];ui.view='sourcing';ui.showBind=false;
+state.cases[0].job.snapshot={company:'某公司',location:'上海'};
+let h=sourcing();
+assert(h.includes('<th>来源</th>'),'no source column');
+assert(h.includes('data-job-source="all"')&&h.includes('data-job-source="boss"')&&h.includes('data-job-source="liepin"'),'no source filter');
+const rows=h.match(/<tr data-job-row[\s\S]*?<\/tr>/g);assert(rows.length===2,'rows '+rows.length);
+assert(rows[0].includes('>BOSS<')&&rows[0].includes('某公司 · 上海'),'boss row: '+rows[0]);
+assert(rows[1].includes('>猎聘<')&&!rows[1].includes('BOSS 直聘')&&rows[1].includes('尚未绑定猎聘职位'),'liepin row: '+rows[1]);
+state.cases[1].platform_job={platform:'liepin',encrypt_id:'11112222',title:'数据工程师',city:'北京'};
+assert(sourcing().includes('猎聘职位：数据工程师 · 北京'),'bound liepin job not shown');
+await click(el(h,'data-job-source="liepin"'));assert(ui.jobSource==='liepin','filter not set');
+h=sourcing();const only=h.match(/<tr data-job-row[\s\S]*?<\/tr>/g);
+assert(only.length===1&&only[0].includes('数据工程师')&&h.includes('1 个岗位'),'filter did not apply');
+''', with_sourcing=True)
+
+
+def test_candidate_evidence_loads_full_audit_and_audit_page_counts_totals():
+    # 11-30 工作台刷新慢：状态里每个岗位只带最近的审计（audit_total 为总数）。候选人“执行依据”按候选人取完整记录，审计页按总数计条数。
+    run_js(r'''
+const api0=api;let audits=0;api=async(path,body)=>{if(path.startsWith('/api/cases/cb/audit?candidate_id=p1')){audits++;return {audit:[{kind:'harness_decision',at:1,candidate_id:'p1',details:{}},{kind:'harness_decision',at:2,candidate_id:'p1',details:{}}]};}return api0(path,body);};
+const c=state.cases[0];c.audit=[];c.audit_total=5000;c.candidates={p1:{id:'p1',profile:{display_name:'候选人'},status:'waiting_reply',outbox:[],history:[]}};
+ui.chatTab='messages';
+candidateAudit(c,c.candidates.p1);await new Promise(r=>setTimeout(r,0));
+assert(audits===1&&candidateAudit(c,c.candidates.p1).length===2,'full candidate audit not loaded');
+candidateAudit(c,c.candidates.p1);assert(audits===1,'refetched within 30s');
+ui.view='audit';ui.auditCase='';state.cases[1].audit=[];state.cases[1].audit_total=3;
+const h=auditView();assert(h.includes('5003 条记录')&&h.includes('当前展示最近一百条'),'audit count not from totals');
+''', with_sourcing=True)
+
+
+def test_state_polling_never_overlaps():
+    js = Path('cloakup/web/app.js').read_text()
+    assert 'let refreshInFlight=null;' in js and 'if(refreshInFlight){if(!force)return;' in js
+
+
+REHEARSAL_DATA = r'''
+const batch={kind:'outreach_rehearsal',at:1,details:{at:1700000000,record_id:'r1',budget:{actions:14,navigations:3},ended:'完成',
+ searches:[{conditions:{keywords:{mode:'all',words:['数仓','建模']},titles:{words:['数据工程师'],scope:'current'},companies:{words:[]},city:'上海',years:[3,5],education:'本科',unified:true,industry:'',current_title:'',active:'近一个月'},total:2600,skipped:['unified']},{conditions:{keywords:{mode:'any',words:['数仓']},titles:{words:[]},companies:{words:[]},city:null,years:null,education:null,active:null},total:180,skipped:[]}],
+ people:[{candidate_id:'x9',number:3,card_outcome:'已打开详情',screening:{outcome:'pass',items:[{id:'m1',verdict:'met',evidence:'五年数仓经验'},{id:'m2',verdict:'unclear',evidence:'资料未提及'}]},decision:'contact',reason:'经验匹配'},
+  {candidate_id:'x8',number:4,card_outcome:'已打开详情',screening:{outcome:'reject',items:[{id:'m1',verdict:'unmet',evidence:'无相关经历'}]},decision:null,reason:'不符合必须项：m1'},
+  {candidate_id:'x7',number:null,card_outcome:'已沟通或不可联系',screening:null,decision:null,reason:''}],
+ greetings:{selected:'您好，想和您聊聊这个职位',by_job:null},greeting_note:'将用选中的通用打招呼语：您好，想和您聊聊这个职位'}};
+const failedGreeting={kind:'outreach_rehearsal',at:2,details:{at:1700000100,record_id:'r2',budget:{actions:null,navigations:null},ended:'预算用完，已看 0 位',searches:[],people:[],greetings:null,greeting_note:'未能确定招呼语（整页跳转余量不够，这次没读打招呼语）'}};
+'''
+
+
+def test_liepin_job_page_shows_rehearsal_button_and_results():
+    # 11-30 猎聘外联演练 Task 7：猎聘岗位页“演练一批”按钮与“首聊演练”区。每批：时间、预算用量、每次搜索的条件（中文标签）与结果数、
+    # 每位候选人（只显示编号，不显示姓名）的卡片结论、必须项逐条结论与依据、Harness 决定与理由、招呼语原文或“未能确定招呼语”、结束原因。
+    run_js(REHEARSAL_DATA + r'''
+let fetched=0;const api0=api;api=async(path,body)=>{if(path==='/api/cases/cl/rehearsals'){fetched++;return {case_id:'cl',rehearsals:[failedGreeting,batch],pending:[],failed:[]};}return api0(path,body);};
+const c=state.cases[1];c.job_sourcing={must_haves:[{id:'m1',text:'五年以上数据仓库经验'},{id:'m2',text:'熟悉实时计算'}]};
+c.candidates={x9:{id:'x9',profile:{display_name:'王小明'},outbox:[]}};
+let h=rehearsalPanel(c);assert(h.includes('首聊演练')&&h.includes('data-rehearse="cl"')&&h.includes('演练一批'),'button missing');
+await new Promise(r=>setTimeout(r,0));assert(fetched===1,'not fetched');
+h=rehearsalPanel(c);rehearsalPanel(c);assert(fetched===1,'refetched within cache window');
+for(const s of ['T1700000000','页面操作 14 次','整页跳转 3 次','关键词（全部）：数仓 建模','职位名称（目前）：数据工程师','城市：上海','工作年限：3–5 年','学历：本科','统招：是','活跃度：近一个月','页面上没填：统招','结果 2600 人','关键词（任意）：数仓','结果 180 人',
+  '候选人 3','候选人 4','已打开详情','已沟通或不可联系','五年以上数据仓库经验','符合','五年数仓经验','熟悉实时计算','看不出','资料未提及','不符合','无相关经历','联系','经验匹配','不联系','不符合必须项',
+  '您好，想和您聊聊这个职位','未能确定招呼语','预算用完，已看 0 位','结束：完成'])assert(h.includes(esc(s)),'missing '+s);
+assert(!h.includes('王小明')&&!h.includes('x9')&&!h.includes('x8'),'identity leaked');
+assert(h.indexOf('T1700000100')<h.indexOf('T1700000000'),'newest batch first');
+await click(el(h,'data-rehearse="cl"'));
+assert(JSON.stringify(calls.filter(x=>x[0].includes('/rehearsal')&&x[1]))==='[["/api/platform-cases/cl/rehearsal",{}]]','post '+JSON.stringify(calls));
+assert(notes.includes('已排队，执行器在安全点处理，约几分钟'),'notice '+JSON.stringify(notes));
+api=async(path,body)=>path==='/api/cases/cl/rehearsals'?{case_id:'cl',rehearsals:[],pending:[{id:'e1',status:'pending',at:5,waiting:'猎聘执行器没有在运行，演练请求保持排队'}],failed:[{id:'e0',status:'failed',at:4,error:'岗位没有开启自动沟通，演练不开批'}]}:api0(path,body);
+ui.rehearsals={};rehearsalPanel(c);await new Promise(r=>setTimeout(r,0));h=rehearsalPanel(c);
+assert(h.includes('演练排队中')&&h.includes('猎聘执行器没有在运行')&&/data-rehearse="cl"[^>]*disabled/.test(h),'queued state '+h);
+assert(h.includes('岗位没有开启自动沟通，演练不开批'),'last failure not shown');
+''', with_sourcing=True)
+
+
+def test_rehearsal_button_hidden_for_boss_jobs():
+    run_js(r'''
+let fetched=0;const api0=api;api=async(path,body)=>{if(path.includes('/rehearsals'))fetched++;return api0(path,body);};
+assert(rehearsalPanel(state.cases[0])==='','boss job shows rehearsal');await new Promise(r=>setTimeout(r,0));assert(fetched===0,'boss job fetched rehearsals');
+''', with_sourcing=True)
+    js = Path('cloakup/web/sourcing.js').read_text()
+    assert "(c.platform||'boss')!=='boss'?platformMustHaves(c)+rehearsalPanel(c):''" in js
+
+
+def test_writable_liepin_task_uses_publish_flow_and_reply_only_labels():
+    # 12-01 第 3a 批 Task 7 修正轮 1：服务端开关为“可写不首聊”时，猎聘任务走草案、验收与发布（执行设置用发布编辑器、岗位与事实用发布流程），
+    # 各处标“只回复不首聊”、不再写“只读接入”；不提供探索；岗位区仍是猎聘职位绑定；必须项保存走验收。来源标签仍列猎聘。
+    run_js(r'''
+state.platforms.liepin={label:'猎聘',writes_enabled:true,outreach_enabled:false};
+state.agent_workspace={releases:[{id:'tl',validation:'legacy_unverified'}]};
+globalThis.taskFactsDraft=()=>null;globalThis.taskFactsEditor=()=>'FACTS-EDITOR';globalThis.mustHavePanel=()=>'MUST-HAVES';
+ui.workspaceTask=null;ui.task=null;
+const rows=taskList().split('<tr>').slice(2),lp=rows.find(r=>r.includes('猎聘寻访'));
+assert(lp.includes('只回复不首聊')&&!lp.includes('只读接入'),'liepin row: '+lp);
+assert(!rows.find(r=>r.includes('BOSS 寻访')).includes('只回复不首聊'),'BOSS row marked');
+ui.platformJobs={'liepin:tl':{data:{jobs:[],pending:[],recent:[]},at:Date.now()}};
+ui.workspaceTask='tl';
+ui.workspaceTab='settings';let h=taskWorkspace();assert(h.includes('PUBLISH-EDITOR')&&!h.includes('只读接入'),'settings: '+h.slice(0,400));
+ui.workspaceTab='strategy';h=taskWorkspace();assert(h.includes('data-task-facts-edit')&&!h.includes('只读接入'),'strategy: '+h.slice(0,400));
+ui.workspaceTab='overview';h=taskWorkspace();
+assert(h.includes('只回复不首聊')&&h.includes('data-readonly-jobs="tl"')&&h.includes('data-task-settings="tl"'),'overview misses reply-only / jobs / settings');
+assert(!h.includes('只读接入')&&!h.includes('data-task-explore')&&!h.includes('本批不经草案'),'overview still read-only');
+assert(readonlyTask(state.definitions[1])===false&&readonlyTask(state.definitions[0])===false,'readonlyTask');
+const card=environmentsView();assert(card.includes('只回复不首聊')&&!card.includes('只读接入'),'env card');
+// 编辑任务配置：有发布记录、不是只读 → 进任务工作空间的执行设置（草案与验收），不进直接保存的配置编辑器。
+ui.workspaceTask=null;await click(el('<button data-task-edit="tl">','data-task-edit'));
+assert(ui.workspaceTask==='tl'&&ui.workspaceTab==='settings'&&!ui.task,'task edit routes to plain config editor');
+// 只读开关回来时照旧只读。
+state.platforms.liepin.writes_enabled=false;assert(readonlyTask(state.definitions[1])===true&&environmentsView().includes('只读接入'),'readonly fallback');
+''')
+
+
+def test_task_page_shows_the_liepin_outreach_level_line():
+    # 12-02 猎聘第 3b 批 Task 7：猎聘任务页一行文字显示当前首聊级别与每天上限（取 /api/state 的 platforms.<平台>.outreach_level），没有控件；
+    # BOSS 没有级别、旧状态没有这一项时不显示，BOSS 任务页与原来一字不差。
+    run_js(r'''
+state.platforms.liepin={label:'猎聘',writes_enabled:true,outreach_enabled:false};
+state.agent_workspace={releases:[{id:'tl',validation:'legacy_unverified'}]};
+ui.platformJobs={'liepin:tl':{data:{jobs:[],pending:[],recent:[]},at:Date.now()}};
+ui.workspaceTab='overview';
+ui.workspaceTask='tl';const before=taskWorkspace();ui.workspaceTask='tb';const bossBefore=taskWorkspace();
+assert(!before.includes('首聊级别')&&!bossBefore.includes('首聊级别'),'level shown without server data');
+state.platforms.liepin.outreach_level={level:2,locked:false,daily:10};
+ui.workspaceTask='tl';let h=taskWorkspace();
+assert(h.includes('<p class="meta">首聊级别 L2 · 每天上限 10</p>'),'level line missing: '+h.slice(0,900));
+assert(h.replace('<p class="meta">首聊级别 L2 · 每天上限 10</p>','')===before,'more than one line changed');
+state.platforms.liepin.outreach_level={level:1,locked:true,daily:5};h=taskWorkspace();
+assert(h.includes('<p class="meta">首聊级别 L1 · 每天上限 5 · 已锁定</p>'),'locked line missing');
+assert(!/<(button|input|select)[^>]*outreach-level/.test(h),'level line has controls');
+ui.workspaceTask='tb';assert(taskWorkspace()===bossBefore,'BOSS task page changed');
+''')
+
+
+def test_liepin_first_contact_phase_labels_and_task_limit_follow_the_server():
+    # 12-02 猎聘第 3b 批 Task 8：服务端开关为“可写可首聊、首聊人工阶段”时，猎聘各处标“首聊人工阶段”并写明系统不点击、交给管理员亲手打招呼，
+    # 不再写“只回复不首聊”；开关改自动（没有 first_contact_manual）后不再标注，新建任务的说明里也不留下半句“猎聘。”。
+    # 猎聘任务的每日新联系上限可填到服务端给的最大值（级别表最高一级），说明里写明这个数；BOSS 任务的范围与说明一字不差。仍不提供探索。
+    run_js(r'''
+state.platforms.liepin={label:'猎聘',writes_enabled:true,outreach_enabled:true,first_contact_manual:true,outreach_level:{level:1,locked:false,daily:5},daily_limit_max:50};
+state.agent_workspace={releases:[{id:'tl',validation:'legacy_unverified'}]};
+ui.platformJobs={'liepin:tl':{data:{jobs:[],pending:[],recent:[]},at:Date.now()}};
+const rows=taskList().split('<tr>').slice(2),lp=rows.find(r=>r.includes('猎聘寻访')),bossRow=rows.find(r=>r.includes('BOSS 寻访'));
+assert(lp.includes('首聊人工阶段')&&!lp.includes('只回复不首聊')&&!lp.includes('只读接入'),'liepin row: '+lp);
+assert(!bossRow.includes('首聊人工阶段')&&!bossRow.includes('只回复不首聊'),'BOSS row marked');
+ui.workspaceTab='overview';ui.workspaceTask='tl';let h=taskWorkspace();
+assert(h.includes('当前招聘账号 · 首聊人工阶段')&&h.includes('交给管理员亲手打招呼')&&h.includes('首聊级别 L1 · 每天上限 5'),'overview: '+h.slice(0,900));
+assert(!h.includes('只回复不首聊')&&!h.includes('不首聊；')&&!h.includes('data-task-explore'),'overview still reply-only or offers explore');
+let card=environmentsView();assert(card.includes('首聊人工阶段 · ')&&!card.includes('只回复不首聊'),'env card');
+assert(platformModeText('boss')===''&&platformModeBadge('boss')==='','BOSS mode text changed');
+const lpFields=taskPolicyFields({engine:'liepin_sourcing'}),bossFields=taskPolicyFields({engine:'boss_sourcing'});
+assert(lpFields.includes('每日新联系上限（最高50；实际按首聊级别逐步放开）<input id="shared-daily_new_limit" name="shared_daily_new_limit" type="number" min="0" max="50" value="8" required>'),'liepin limit: '+lpFields.slice(0,1800));
+assert(bossFields.includes('每日新联系上限（账号每天最多8，超过按8）<input id="shared-daily_new_limit" name="shared_daily_new_limit" type="number" min="0" max="20" value="8" required>'),'BOSS limit changed');
+assert(taskPolicyFields({},'liepin_sourcing')===lpFields&&taskPolicyFields({})===bossFields,'engine argument');
+ui.task='new';ui.newTaskConfig={name:'',website:'',scenario:'',goal:'',engine:'liepin_sourcing',params:{},output_schema:{type:'object'},max_steps:40,plan:null,case_ids:[]};h=taskEditor();
+assert(h.includes('猎聘与 BOSS 各是一个场景、一个任务。猎聘首聊在人工阶段')&&h.includes('max="50"'),'new liepin task form: '+h.slice(0,600));
+// 开自动之后：不再标人工阶段；旧状态（服务端没给最大值）按原来的 20。
+delete state.platforms.liepin.first_contact_manual;
+assert(platformModeText('liepin')===''&&platformModeBadge('liepin')===''&&!environmentsView().includes('首聊人工阶段'),'auto phase still marked');
+h=taskEditor();assert(h.includes('猎聘与 BOSS 各是一个场景、一个任务。先在')&&!h.includes('猎聘。'),'dangling sentence without a mode');
+ui.task=null;ui.workspaceTask='tl';ui.workspaceTab='overview';h=taskWorkspace();assert(h.includes('由账号任务运行')&&!h.includes('首聊人工阶段'),'auto overview');
+delete state.platforms.liepin.daily_limit_max;assert(taskPolicyFields({engine:'liepin_sourcing'})===bossFields,'fallback max');
+''')
+
+
+
+def test_job_page_daily_limit_follows_the_platform_maximum():
+    # 12-02 猎聘第 3b 批 Task 8 修正轮 1：岗位页“执行策略”里的每日主动联系上限原来对所有平台都写“账号每天最多8”、最大 20，
+    # 而猎聘岗位的配置校验收到 50。猎聘岗位按服务端 platforms.liepin.daily_limit_max 显示范围与说明；BOSS 岗位的文字与范围一字不差。
+    run_js(r'''
+globalThis.platformMustHaves=()=>'';globalThis.rehearsalPanel=()=>'';
+const cfg={revision:1,jd:'x',plan:null,anonymous_job:null,greeting:'您好',faq:[],facts:[],filters:[],execution:{daily_new_limit:8,outreach_terms:[]}};
+state.definitions=[];state.platforms.liepin={label:'猎聘',writes_enabled:true,outreach_enabled:true,first_contact_manual:true,daily_limit_max:50};
+for(const c of state.cases){c.editable_config=JSON.parse(JSON.stringify(cfg));c.job.snapshot={company:'某公司',location:'上海'};}
+ui.jobTab='execution';
+const field=id=>new RegExp('<label>([^<]*)<input id="cfg-'+id+'-daily_new_limit" name="daily_new_limit" type="number" min="0" max="(\\d+)"');
+const boss=jobDetail(state.cases[0]).match(field('cb')),lp=jobDetail(state.cases[1]).match(field('cl'));
+assert(boss&&boss[1]==='每日主动联系上限（账号每天最多8，超过按8）'&&boss[2]==='20','BOSS job limit changed: '+(boss&&boss.slice(1)));
+assert(lp&&lp[1]==='每日主动联系上限（最高50；实际按首聊级别逐步放开）'&&lp[2]==='50','liepin job limit: '+(lp&&lp.slice(1)));
+delete state.platforms.liepin.daily_limit_max;const old=jobDetail(state.cases[1]).match(field('cl'));
+assert(old&&old[1]===boss[1]&&old[2]==='20','fallback without server maximum');
+''', with_sourcing=True)
+
+
+def test_overview_daily_limit_form_follows_the_platform_maximum_12_02():
+    # 12-02 16:00 管理员要把猎聘任务每日首聊总额改到 50：岗位总览的“每日首聊总额”表单写死 0–20（前端校验也拦 20 以上），只能直接调接口。
+    # 猎聘任务按服务端 platforms.liepin.daily_limit_max；BOSS 任务的文字、范围与提交校验一字不差。
+    run_js(r'''
+state.platforms.liepin={label:'猎聘',writes_enabled:true,outreach_enabled:true,daily_limit_max:50};
+state.agent_workspace={releases:[],tests:[]};
+const quota={limit:8,target:5,used:0,account_used:0,account_cap:5};
+state.job_overview={tb:{jobs:[],changes:[],quota},tl:{jobs:[],changes:[],quota}};
+const def=id=>state.definitions.find(d=>d.id===id);
+const form=h=>h.match(/每日首聊总额（0–(\d+)）<input class="job-weight" id="job-limit-[a-z]+" type="number" min="0" max="(\d+)"/);
+const lp=form(taskJobsPanel(def('tl'))),boss=form(taskJobsPanel(def('tb')));
+assert(lp&&lp[1]==='50'&&lp[2]==='50','liepin overview limit form: '+(lp&&lp.slice(1)));
+assert(boss&&boss[1]==='20'&&boss[2]==='20','BOSS overview limit form changed: '+(boss&&boss.slice(1)));
+assert(jobLimitMax('tl')===50&&jobLimitMax('tb')===20,'submit check maximum');
+delete state.platforms.liepin.daily_limit_max;assert(jobLimitMax('tl')===20,'fallback without server maximum');
+''')

@@ -21,7 +21,55 @@ TERMINAL = {"recommended", "closed", "do_not_contact"}
 
 
 class SourcingError(ValueError):
-    pass
+    """寻访流程里的业务错误。11-28 第三批 E：产生错误的地方可直接带上类型（error_level、error_code），暂停整单还是只放下一条按类型判断（classify）。
+    error_level='page'：页面级问题（PAGE_CODES），暂停整单等人处理；'item'：单条问题（ITEM_CODES），只放下这一条。
+    不带类型时两者为 None，由 page_level 按调用处原有的关键词表兜底。用属性而不是子类：类型名会出现在暂停原因（executor_error:<类型>）和给管理员的报错里，不能变。"""
+    error_level = None
+    error_code = None
+
+    def __init__(self, *args, error_level=None, error_code=None):
+        super().__init__(*args)
+        if error_level is not None:
+            if (error_level, error_code) not in {('page', c) for c in PAGE_CODES} | {('item', c) for c in ITEM_CODES}:raise ValueError('未知错误类型：' + str(error_level) + '/' + str(error_code))
+            self.error_level, self.error_code = error_level, error_code
+
+
+# 页面级：登录失效、平台验证、风险提示、未发送草稿、页面换了、只读接入的平台被要求写入（sourcing_platform.PlatformWriteDisabled）、
+# 看不懂的模态弹窗（猎聘 liepin_access.unknown_dialog，11-29 第 2 批 Task 7）。单条级：这条会话打不开、对不上、读取超时。
+# 12-02 猎聘第 3b 批 Task 4：contact_dialog_missing（页面级）——点开聊按钮后没出现选职位的弹窗却像是已发出，页面行为与设计不符；
+# already_contacted、contact_setup_mismatch（单条级）——这一位已沟通过；弹窗里的职位或打招呼语与岗位记录对不上（没有发出）。
+PAGE_CODES = ('login_required', 'verification_required', 'platform_risk_notice', 'draft_present', 'page_changed', 'platform_write_disabled', 'unknown_dialog', 'contact_dialog_missing')
+ITEM_CODES = ('chat_unavailable', 'identity_mismatch', 'read_timeout', 'action_budget', 'rehearsal_precondition', 'ask_resume_auto_not_ready', 'already_contacted', 'contact_setup_mismatch')  # 11-30 Task 6：演练开批前检查不满足，只把这一条代办记失败；12-01 3a Task 5：猎聘自动要简历未上线，只放下这一条
+
+
+def classify(exc):
+    """错误类型：('page'|'item', 原因码)；没有类型返回 (None, None)。平台风险提示（access.PlatformRiskNotice，故意不是 SourcingError）算页面级。"""
+    from .access import PlatformRiskNotice
+    if isinstance(exc, PlatformRiskNotice):return 'page', 'platform_risk_notice'
+    level = getattr(exc, 'error_level', None)
+    return (level, getattr(exc, 'error_code', None)) if level in ('page', 'item') else (None, None)
+
+
+_UNTYPED_SEEN = set()
+
+
+def note_untyped(exc, where, page_level):
+    """过渡期：没有类型的错误按旧关键词表判断时记一条日志（同一处、同一条文字每个进程只记一次），便于找出还没加类型的报错点。"""
+    key = (where, type(exc).__name__, str(exc)[:200])
+    if key in _UNTYPED_SEEN:return
+    if len(_UNTYPED_SEEN) >= 1000:_UNTYPED_SEEN.clear()
+    _UNTYPED_SEEN.add(key)
+    from .logbook import log
+    log('state', type='untyped_error_fallback', where=where, exception_type=type(exc).__name__, page_level=page_level, summary=str(exc)[:200])
+
+
+def page_level(exc, marks, where):
+    """是否页面级问题（暂停整单）。有类型按类型；没有类型按调用处原有的关键词表 marks 判断，并记过渡日志。"""
+    level, _ = classify(exc)
+    if level:return level == 'page'
+    hit = any(mark in str(exc) for mark in marks)
+    note_untyped(exc, where, hit)
+    return hit
 
 
 def _fingerprint(value: Any) -> str:

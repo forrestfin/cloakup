@@ -1,0 +1,622 @@
+# 11-30 猎聘外联演练 Task 5b：猎聘找人页、简历详情、打招呼语的只读页面动作（liepin_search）。
+# 页面替身把夹具装进 node 假 DOM（tests/liepin_dom.py）；点击、输入经替身记录，并按被点元素改写页面（下拉展开、勾选、开新标签页、关弹窗、切标签）。
+import json
+from types import SimpleNamespace as NS
+
+import pytest
+
+from cloakup import liepin_chat, liepin_search as ls
+from cloakup.access import PlatformRiskNotice
+from cloakup.account_execution import ActionBudgetExhausted
+from cloakup.sourcing import SourcingError
+from cloakup.sourcing_platform import PlatformWriteDisabled, ProfileChanged
+from tests.liepin_dom import fixture, evaluate, run
+
+COND = {'keywords': {'mode': 'any', 'words': ['示例词一', '示例词二']}, 'titles': {'scope': 'current', 'words': ['示例职位甲']}, 'companies': {'scope': 'all', 'words': []},
+        'city': '示例城市甲', 'years': '5-10年', 'education': '本科', 'unified': True, 'industry': '示例行业', 'current_title': None, 'active': '3天内活跃'}
+CASE = {'id': 'case1', 'platform_job': {'platform': 'liepin', 'encrypt_id': '12345678'}, 'job': {'label': '测试职位A'}}
+OPTIONS = {'switch-keyword-type': ['包含全部关键词', '包含任意关键词'], 'switch-type': ['全部', '目前', '过往'], 'sfilter-other-select': ['不限', '今天活跃', '3天内活跃', '一周内活跃']}
+PROMO = ('<div class="ant-modal-root"><div class="ant-modal-mask"></div><div tabindex="-1" class="ant-modal-wrap" role="dialog"><div role="document" class="ant-modal" aria-modal="true"><div class="ant-modal-content">'
+         '<button type="button" aria-label="Close" class="ant-modal-close"><span class="ant-modal-close-x">×</span></button><div class="ant-modal-body"><div class="coupon"><p>TEXT</p>'
+         '<button type="button" class="ant-btn ant-btn-primary"><span>立即抢!</span></button></div></div></div></div></div></div>')
+WRITE_WORDS = ('立即沟通', '继续沟通', '立即开聊', '超级聊聊', '立即抢', '查看联系方式', '索要附件', '收藏', '转发', '推荐职位', '保存条件', '新增', '批量查看', '设置', '编辑')
+
+# 替身点击：按 chain 找到唯一目标，返回它的文字、类名、所在卡片行类名，以及它是否落在写入按钮或年龄、性别区域里。
+TARGET_JS = r'''setup(V.html,V.url);let set=[document];for(const [css,n] of V.chain){const next=[];for(const p of set)for(const e of Array.from(p.querySelectorAll(css)))if(!next.includes(e))next.push(e);set=n==null?next:(next[n]?[next[n]]:[])}
+ if(set.length!==1)return {count:set.length};const e=set[0];const tr=e.closest('tr');const sel=e.closest('.ant-select');
+ return {count:1,text:String(e.innerText||'').replace(/\s+/g,''),cls:e.getAttribute('class')||'',tag:e.tagName,row:tr?tr.getAttribute('class'):null,select:sel?sel.getAttribute('class'):null,
+  forbidden:!!e.closest(V.forbid)||!!e.querySelector(V.forbid)}'''
+
+
+class Ctx:
+    def __init__(self):self.pages, self.clicks, self.fills, self.chosen, self.keys = [], [], [], [], []
+
+
+class Page:
+    def __init__(self, ctx, url, html):
+        self.ctx, self.url, self.html, self.closed = ctx, url, html, False
+        self._stealth_world = NS(evaluate=self._eval)
+        async def press(key):
+            ctx.keys.append(key)
+            if key == 'Escape':
+                self.suggest_open = False
+                if self.cover_escapes:self.cover = set()
+            self.html = self.html.replace(self._dropdown(), '') if '<div class="ant-select-dropdown"' in self.html else self.html
+        self.keyboard = NS(press=press)
+        self.on_click = None
+        self.box_open, self.dd_kind = False, None  # 职位／公司条件框是否展开（展开时才看得到“确定”）；当前展开的是哪个下拉
+        self.loading_reads = 0  # 12-01 第五批现场：勾选“隐藏已查看”后结果区转圈加载（ant-spin-blur），这几次读取期间点击被遮罩挡住
+        self.cover, self.cover_escapes, self.cover_by = set(), True, 'help-child'
+        async def wheel(dx, dy):
+            ctx.keys.append(('wheel', dy))
+            if self.cover_by == 'suck-top-box' and dy < 0:self.cover = set()  # 滚回上面，吸顶栏不再压着工具栏
+        self.mouse = NS(wheel=wheel)
+        self.suggest_open = False  # 12-01 现场：关键词输入后的联想下拉，盖住下面职位名称一行，开着时点别处被它挡住
+    def _dropdown(self):
+        start = self.html.index('<div class="ant-select-dropdown"');return self.html[start:self.html.index('<!--/DD-->') + len('<!--/DD-->')]
+    def is_closed(self):return self.closed
+    async def _eval(self, expr):
+        if expr == '1':return 1
+        value = evaluate(self.html, expr, self.url)
+        if self.cover and isinstance(value, dict) and value.get('count') == 1 and 'elementFromPoint' in expr and any(c in expr for c in self.cover):value.update(covered=True, cover=self.cover_by)
+        if self.loading_reads:
+            self.loading_reads -= 1
+            if not self.loading_reads:self.html = self.html.replace(SPIN_BLUR, SPIN)
+        return value
+    def locator(self, css):return Loc(self, [[css, None]])
+    async def close(self):
+        self.closed = True
+        if self in self.ctx.pages:self.ctx.pages.remove(self)
+    async def bring_to_front(self):pass
+
+
+class Loc:
+    def __init__(self, page, chain):self.page, self.chain = page, chain
+    def nth(self, i):return Loc(self.page, self.chain[:-1] + [[self.chain[-1][0], i]])
+    def locator(self, css):return Loc(self.page, self.chain + [[css, None]])
+    def _target(self):
+        info = run(TARGET_JS, html=self.page.html, url=self.page.url, chain=self.chain, forbid=ls.FORBIDDEN)
+        assert info['count'] == 1, (self.chain, info)
+        return info
+    async def click(self, **_kw):
+        info = self._target();info['page'] = self.page.url
+        if SPIN_BLUR in self.page.html:
+            raise TimeoutError('Locator.click: Timeout 15000ms exceeded. ant-spin-nested-loading subtree intercepts pointer events')
+        if self.page.suggest_open and 'ant-select-item-option' not in info['cls']:
+            raise TimeoutError('Locator.click: Timeout 15000ms exceeded. ant-select-item-option-content subtree intercepts pointer events')
+        # 12-01 现场：条件框收起后“确定”不可见，真实页面上点击等 15 秒超时。
+        if 'shadow-box-submit-btn' in info['cls'] and not any('year-custom-box' in css for css, _ in self.chain):
+            if not self.page.box_open:raise TimeoutError('Locator.click: Timeout 15000ms exceeded. element is not visible')
+            self.page.box_open = False
+        self.page.ctx.clicks.append(info)
+        if self.page.on_click:self.page.on_click(self.page, info)
+    async def fill(self, text, **_kw):
+        info = self._target();self.page.ctx.fills.append((info, text))
+        self.page.suggest_open = any('auto-input-wrap' in css for css, _ in self.chain)  # 输关键词弹出联想；在别处输入会收起它
+        if 'auto-select-base' in str(info['select']):self.page.box_open = True  # 在条件框里输入会展开它
+
+
+class Account:
+    def __init__(self, left=6):self.left = left
+    def navigation_room(self, need, **_kw):return self.left >= need
+
+
+SPIN = '<div class="ant-spin-container"><div class="resume-spin-box">'
+SPIN_BLUR = '<div class="ant-spin-container ant-spin-blur"><div class="resume-spin-box">'
+CHIP = '<div class="swiper-slide"><label>上次的条件甲<span class="text-choose ellipsis">5-10年</span><span class="anticon icon-close"><svg></svg></span></label></div>'
+
+
+def search_html(total='128'):
+    return fixture('search.html').replace('>128</i>', '>' + str(total) + '</i>')
+
+
+def search_clicks(totals):
+    """找人页的点击效果：下拉展开／选中、勾选框勾上、点搜索换结果数、点卡片姓名开新标签页。"""
+    totals = list(totals)
+    def on_click(page, info):
+        ctx = page.ctx;cls = info['cls']
+        if 'ant-select-item-option' in cls:
+            ctx.chosen.append(info['text']);page.html = page.html.replace(page._dropdown(), '')
+            if page.dd_kind == 'switch-type':page.box_open = False  # 12-01 现场：选了“全部／目前／过往”，条件框随即收起
+            return
+        if info['select'] and 'ant-select-dropdown' not in cls:
+            kind = next(k for k in OPTIONS if k in info['select'])
+            page.dd_kind = kind
+            if kind == 'switch-type':page.box_open = True  # 点范围下拉会展开条件框
+            dd = '<div class="ant-select-dropdown">' + ''.join('<div class="ant-select-item ant-select-item-option" title="%s">%s</div>' % (o, o) for o in OPTIONS[kind]) + '</div><!--/DD-->'
+            page.html = page.html.replace('<!--DROPDOWN-->', dd + '<!--DROPDOWN-->');return
+        for name in ('hide-view-checkbox', 'hide-chat-checkbox'):
+            if name in cls:
+                page.html = page.html.replace('ant-checkbox-wrapper ' + name + '"', 'ant-checkbox-wrapper ' + name + ' ant-checkbox-wrapper-checked"').replace(SPIN, SPIN_BLUR, 1)
+                page.loading_reads = 6  # 勾选后结果区重新加载（真实页面上持续一两秒）
+        if 'search-clear' in cls:page.html = page.html.replace(CHIP, '')
+        if 'search-btn' in cls:
+            html = search_html(totals.pop(0))
+            for name in ('hide-view-checkbox', 'hide-chat-checkbox'):  # 换结果不清勾选框
+                if 'ant-checkbox-wrapper ' + name + ' ant-checkbox-wrapper-checked"' in page.html:html = html.replace('ant-checkbox-wrapper ' + name + '"', 'ant-checkbox-wrapper ' + name + ' ant-checkbox-wrapper-checked"')
+            page.html = html
+        if 'new-resume-personal-name' in cls:
+            rid = info['row'].split()[0][2:]
+            url = ctx.detail_url or 'https://h.liepin.com/resume/showresumedetail/?res_id_encode=' + ctx.detail_ids.get(rid, rid) + '&index=0&cur_page=0'
+            detail = Page(ctx, url, ctx.resume_html)
+            detail.on_click = resume_clicks;ctx.pages.append(detail)
+    return on_click
+
+
+def resume_clicks(page, info):
+    if 'ant-modal-close' in info['cls']:page.html = page.html[:page.html.index('<div class="ant-modal-root">')] + page.html[page.html.index('<!--/PROMO-->'):]
+
+
+def greeting_clicks(by_job):
+    def on_click(page, info):
+        if info['text'] == '按职位设置':page.html = by_job
+    return on_click
+
+
+class Session:
+    def __init__(self, totals=(128,), *, left=6, resume_html=None, pages=None, by_job=None, job=True):
+        self.context = ctx = Ctx();ctx.detail_ids = {};ctx.detail_url = None;self.before_act = None;ctx.resume_html = resume_html or fixture('resume.html')
+        self.page = Page(ctx, liepin_chat.CHAT_URL, fixture('chat_list.html'));ctx.pages.append(self.page)
+        self.navs, self.kinds, self.risks, self.exempt_kinds = [], [], [], []
+        self.pages = {ls.SEARCH_URL: lambda: search_html(), ls.GREETING_URL: lambda: fixture('greetings.html'), liepin_chat.CHAT_URL: lambda: fixture('chat_list.html'), **(pages or {})}
+        self.clicks = {ls.SEARCH_URL: search_clicks(totals), ls.GREETING_URL: greeting_clicks(by_job or fixture('greetings_by_job.html'))}
+        self.manager = NS(cases=NS(audit=lambda *a, **k: None), account_execution=Account(left), platform_risk_stop=lambda job, notice, **kw: self.risks.append(notice))
+        if job:self.job = {'id': 'run1'}
+        self.platform = 'liepin'
+    async def navigate(self, url):
+        if getattr(self, '_budget_exempt', False) and type(self) is Session:self.exempt_kinds.append('navigate')
+        self.navs.append(url);self.kinds.append('navigate')
+        self.page.url, self.page.html = url, self.pages[url]()
+        self.page.on_click = self.clicks.get(url)
+    async def _act(self, kind, fn):
+        self.kinds.append(kind)
+        if self.before_act:self.before_act(kind)  # 节奏等待期间页面可能变了
+        return await fn()
+
+
+@pytest.fixture(autouse=True)
+def fast(monkeypatch):
+    async def sleep(_):pass
+    monkeypatch.setattr(ls.asyncio, 'sleep', sleep)
+    from cloakup import liepin_jobs
+    monkeypatch.setattr(liepin_jobs.asyncio, 'sleep', sleep)
+
+
+@pytest.fixture
+def plans(monkeypatch):
+    calls = []
+    outputs = [COND, {**COND, 'keywords': {'mode': 'all', 'words': ['示例词一']}}, {**COND, 'city': None}]
+    async def plan_search(manager, case, history, *, llm=None):
+        calls.append(json.loads(json.dumps(history, ensure_ascii=False)));return outputs[len(calls) - 1]
+    monkeypatch.setattr(ls, 'plan_search', plan_search)
+    return calls
+
+
+def clicked_texts(s):return [c['text'] for c in s.context.clicks]
+
+
+async def test_open_list_fills_conditions_and_hides_contacted(plans):
+    s = Session()
+    cards = await ls.open_list(s, CASE)
+    assert plans == [[]]
+    # 填入的值等于 plan_search 输出：关键词（任意）、职位名称（目前）、城市、年限、学历、活跃度。
+    assert [(f[0]['cls'], f[1]) for f in s.context.fills] == [('ant-select-selection-search-input', '示例词一 示例词二'), ('ant-select-selection-search-input', '示例职位甲')]
+    assert s.context.fills[1][0]['select'].startswith('ant-select ant-select-lg ant-select-auto-complete auto-select-base')
+    assert s.context.chosen == ['包含任意关键词', '目前', '3天内活跃']
+    assert {'示例城市甲', '5-10年', '本科', '搜索', '隐藏已查看', '隐藏已沟通'} <= set(clicked_texts(s))
+    assert '隐藏已沟通' in clicked_texts(s) and 'ant-checkbox-wrapper-checked' in s.page.html.split('hide-chat-checkbox', 1)[1][:40]
+    # 预算：1 次整页跳转加若干次页面操作；年龄、性别、写入按钮都没碰。
+    assert s.navs == [ls.SEARCH_URL] and s.kinds.count('navigate') == 1 and s.kinds.count('click') >= 9 and s.kinds.count('type') == 2
+    assert not any(c['forbidden'] for c in s.context.clicks) and not any(f[0]['forbidden'] for f in s.context.fills)
+    assert not any('age' in (c['cls'] + str(c['select'])) or 'sexSelectStyle' in str(c['select']) for c in s.context.clicks)
+    # 页面表达不了的条件跳过并记下；条件与结果数存在会话上。
+    assert s._liepin_search['searches'] == [{'conditions': COND, 'total': 128, 'skipped': ['unified', 'industry']}] and s._liepin_search['job_id'] == '12345678'
+    assert [(c['geek_id'], c['id_source'], c['contact_label']) for c in cards] == [
+        ('a1b2c3d4e5f6', 'ext', '打招呼'), ('b2c3d4e5f6a1', 'ext', '打招呼'), ('c3d4e5f6a1b2', 'ext', '继续沟通'), ('d4e5f6a1b2c3', 'class', '打招呼')]
+    assert cards[0]['platform_label'] == '测**' and '示例公司A' in cards[0]['work_history'] and '立即沟通' not in cards[0]['work_history']
+    assert '暂不考虑' in cards[3]['availability'] and '6年' in cards[0]['summary']
+
+
+async def test_title_scope_is_chosen_before_typing_so_the_box_stays_open(plans):
+    # 12-01 首次演练现场：第二次搜索的职位名称范围选“目前”后条件框收起，“确定”不可见，点击超时，整批演练失败。
+    # 先选范围、再输入职位名称（输入会重新展开条件框），最后点“确定”。
+    s = Session()
+    await ls.open_list(s, CASE)
+    order = [('choose', c['text']) if 'ant-select-item-option' in c['cls'] else ('submit', None) for c in s.context.clicks if 'ant-select-item-option' in c['cls'] or 'shadow-box-submit-btn' in c['cls']]
+    assert order == [('choose', '包含任意关键词'), ('choose', '目前'), ('submit', None), ('choose', '3天内活跃')]
+    assert s.context.fills[1][1] == '示例职位甲'
+
+
+async def test_keyword_suggestions_are_closed_before_clicking_below(plans):
+    # 12-01 第三批演练现场：关键词输入后联想下拉没收起，盖住职位名称一行的“全部／目前／过往”，点击 15 秒超时、整批失败。
+    s = Session()
+    await ls.open_list(s, CASE)
+    assert 'Escape' in s.context.keys and s.context.chosen[:2] == ['包含任意关键词', '目前']
+
+
+async def test_ticks_wait_for_the_result_list_to_finish_loading(plans):
+    # 12-01 第五批演练现场：勾上“隐藏已查看”后结果区转圈重新加载，紧接着点“隐藏已沟通”被加载遮罩挡住，15 秒超时、整批失败。
+    s = Session()
+    await ls.open_list(s, CASE)
+    assert '隐藏已查看' in clicked_texts(s) and '隐藏已沟通' in clicked_texts(s)
+    assert 'ant-spin-blur' not in s.page.html
+
+
+@pytest.mark.parametrize('escapes', [True, False])
+async def test_a_covered_condition_is_escaped_once_then_skipped(plans, escapes):
+    # 12-01 第七批演练现场：关键词下方的帮助面板（不是 antd 下拉，Esc 未必收得掉）盖住职位名称的范围下拉，点击 15 秒超时、整批失败。
+    # 现在点之前先看目标有没有被盖住：盖住先按一次 Esc；还盖住就只跳过这一项条件、记下，其余条件照填、照常搜索。
+    s = Session()
+    real = s.navigate
+    async def navigate(url):
+        await real(url)
+        if url == ls.SEARCH_URL:s.page.cover, s.page.cover_escapes = {'switch-type'}, escapes
+    s.navigate = navigate
+    await ls.open_list(s, CASE)
+    search = s._liepin_search['searches'][0]
+    if escapes:assert 'titles' not in search['skipped'] and '目前' in s.context.chosen
+    else:assert 'titles' in search['skipped'] and '目前' not in s.context.chosen and '示例职位甲' not in [f[1] for f in s.context.fills]
+    assert '搜索' in clicked_texts(s) and search['total'] == 128
+
+
+async def test_a_covered_hide_checkbox_is_recorded_unticked_not_a_failure(plans):
+    # 12-01 第八批演练现场：“隐藏已沟通”被浮层盖住，按 Esc 后仍盖住，整批失败。勾选框只是筛选，没勾上记下、照常读卡片。
+    s = Session()
+    real = s.navigate
+    async def navigate(url):
+        await real(url)
+        if url == ls.SEARCH_URL:s.page.cover, s.page.cover_escapes = {'label.hide-chat-checkbox\"'}, False
+    s.navigate = navigate
+    cards = await ls.open_list(s, CASE)
+    assert 'unticked_hide_chat' in s._liepin_search['searches'][0]['skipped'] and cards
+
+
+async def test_sticky_search_bar_over_the_toolbar_is_scrolled_away(plans):
+    # 12-01 第九批演练现场：页面往下滚过后，找人页顶部吸顶的搜索栏（suck-top-box）压在结果工具栏上，“隐藏已沟通”一直没勾上。
+    # 盖住它的是吸顶栏时先往上滚一点再看；滚开了就照常勾上。
+    s = Session()
+    real = s.navigate
+    async def navigate(url):
+        await real(url)
+        if url == ls.SEARCH_URL:s.page.cover, s.page.cover_escapes, s.page.cover_by = {'label.hide-chat-checkbox\"'}, False, 'suck-top-box'
+    s.navigate = navigate
+    await ls.open_list(s, CASE)
+    assert 'unticked_hide_chat' not in s._liepin_search['searches'][0]['skipped'] and '隐藏已沟通' in clicked_texts(s)
+    assert any(isinstance(k, tuple) and k[0] == 'wheel' and k[1] < 0 for k in s.context.keys) and 'scroll' in s.kinds
+
+
+async def test_first_search_learns_from_previous_batches(plans):
+    # 12-01 演练现场：每批都从零定条件，连续几批都是 3000+。第一次定条件就带上本岗位以往几批的条件、结果数和通过初筛的人数（不带任何候选人资料）。
+    old = {**COND, 'city': None}
+    audit = [{'kind': 'outreach_rehearsal', 'details': {'searches': [{'conditions': old, 'total': 3001, 'skipped': ['industry']}, {'conditions': COND, 'total': 300, 'skipped': []}],
+                                                        'people': [{'screening': {'outcome': 'pass'}}, {'screening': {'outcome': 'reject'}}, {'screening': None}]}},
+             {'kind': 'search_plan', 'details': {}}]
+    s = Session()
+    await ls.open_list(s, {**CASE, 'audit': audit})
+    assert plans[0] == [{'conditions': old, 'total': 3001, 'passed': 0, 'skipped': ['industry']}, {'conditions': COND, 'total': 300, 'passed': 1, 'skipped': []}]
+
+
+async def test_open_list_retries_once_when_results_are_empty(plans):
+    s = Session(totals=(0, 0))
+    assert await ls.open_list(s, CASE) == []
+    # 第 2 次带着 history：只有本批 plan_search 的输出、读到的结果数和没用上的条件名，没有页面文字；第 3 次不会发生。
+    assert plans == [[], [{'conditions': COND, 'total': 0, 'passed': 0, 'skipped': ['unified', 'industry']}]]  # 12-01 起也带没用上的条件名
+    assert s.navs == [ls.SEARCH_URL, ls.SEARCH_URL] and [x['total'] for x in s._liepin_search['searches']] == [0, 0]
+
+
+async def test_open_list_retries_when_results_are_too_many_and_reads_the_second(plans):
+    s = Session(totals=('3000+', 60))
+    cards = await ls.open_list(s, CASE)
+    assert len(plans) == 2 and plans[1][0]['total'] == 3001 and plans[1][0]['conditions'] == COND and len(cards) == 4
+    assert [x['total'] for x in s._liepin_search['searches']] == [3001, 60]
+
+
+async def test_back_to_chat_ends_the_batch_so_the_next_open_list_searches_again(plans):
+    # fix round 1 Minor 4：调用方忘了 reset，回沟通页后下一批照样重新定条件、搜索；本批记录仍留着给调用方。
+    s = Session(totals=(128, 128))
+    await ls.open_list(s, CASE)
+    assert await ls.back_to_chat(s) is True and s._liepin_search['ended'] is True and s._liepin_search['searches']
+    assert len(await ls.open_list(s, CASE)) == 4 and len(plans) == 2
+
+
+async def test_back_to_chat_winds_down_past_the_navigation_budget(plans):
+    # 终审 Important 2：回沟通页是收尾（与登录后回原页面相同）：照常计数、不被整页跳转余量拦下，最多跳 1 次。
+    s = Session()
+    await ls.open_list(s, CASE)
+    s.manager.account_execution.left = 0
+    assert await ls.back_to_chat(s) is True and s.navs == [ls.SEARCH_URL, liepin_chat.CHAT_URL] and s.exempt_kinds == ['navigate']
+
+
+class BudgetSession(Session):
+    """页面操作预算替身：exhausted 后非收尾的页面动作抛 ActionBudgetExhausted；收尾（_budget_exempt）照常做并记下。整页跳转按 6 次每小时计。"""
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw);self.exhausted = False
+        self.manager.account_execution = NS(navigation_room=lambda need, **_kw: 6 - self.kinds.count('navigate') >= need)
+    def _gate(self, kind):
+        if getattr(self, '_budget_exempt', False):self.exempt_kinds.append(kind)
+        elif self.exhausted:raise ActionBudgetExhausted('hour', None)
+    async def navigate(self, url):
+        self._gate('navigate');await super().navigate(url)
+    async def _act(self, kind, fn):
+        self._gate(kind);return await super()._act(kind, fn)
+
+
+async def test_action_budget_running_out_still_closes_the_detail_and_returns_to_chat(plans):
+    # 终审 Important 2：详情开着时页面操作用完：关详情、回沟通页走收尾，不被拦，不留标签页、会话不停在找人页。
+    s = BudgetSession()
+    cards = await ls.open_list(s, CASE)
+    await ls.open_profile(s, cards[0]['geek_id'], '12345678', '测试职位A')
+    s.exhausted = True
+    with pytest.raises(ActionBudgetExhausted):await ls.close_profile(s)
+    assert await ls.back_to_chat(s) is True
+    assert len(s.context.pages) == 1 and s._boss_recommend_detail is None and liepin_chat.is_chat_page(s.page) and s.exempt_kinds == ['close_tab', 'navigate']
+
+
+async def test_a_full_batch_reads_greetings_within_six_navigations(plans):
+    # 终审 Important 1：找人 1 次 + 3 份详情 3 次 + 从找人页去打招呼语页再回沟通页 2 次 = 6 次，正好在每小时 6 次以内；回沟通页不再跳转。
+    s = BudgetSession()
+    cards = await ls.open_list(s, CASE)
+    for card in [c for c in cards if c['contact_label'] == '打招呼'][:3]:
+        await ls.open_profile(s, card['geek_id'], '12345678', '测试职位A')
+        assert await ls.close_profile(s) is True
+    assert (await ls.read_greetings(s))['by_job']
+    assert await ls.back_to_chat(s) is True and s.kinds.count('navigate') == 6 and s.navs[-2:] == [ls.GREETING_URL, liepin_chat.CHAT_URL] and s.exempt_kinds == []
+
+
+async def test_read_greetings_closes_a_leftover_detail_first(plans):
+    s = BudgetSession()
+    cards = await ls.open_list(s, CASE)
+    await ls.open_profile(s, cards[0]['geek_id'], '12345678', '测试职位A')
+    await ls.read_greetings(s)
+    assert len(s.context.pages) == 1 and s._boss_recommend_detail is None and liepin_chat.is_chat_page(s.page) and s.exempt_kinds == ['close_tab']
+
+
+async def test_open_list_skips_the_retry_without_navigation_headroom(plans):
+    s = Session(totals=(0,), left=3)  # 第 1 次够（搜索 + 回沟通页），再搜一次还要留打开详情的余量：不够就不再搜
+    assert await ls.open_list(s, CASE) == [] and len(plans) == 1 and s.navs == [ls.SEARCH_URL]
+
+
+async def test_reentry_in_the_same_batch_does_not_search_again(plans):
+    s = Session()
+    await ls.open_list(s, CASE)
+    assert len(await ls.open_list(s, CASE)) == 4 and len(plans) == 1 and s.navs == [ls.SEARCH_URL]
+    s.page.url = liepin_chat.CHAT_URL
+    assert await ls.open_list(s, CASE) == [] and len(plans) == 1
+    ls.reset(s)
+    assert s._liepin_search is None
+
+
+async def test_leftover_conditions_are_cleared_and_unlisted_options_skipped(monkeypatch, plans):
+    # 打开找人页时带着上次留下的条件：先点一次“清空”；页面上没有的活跃度选项按 Esc 收起下拉、记为跳过；页面文字（条件标签）不进 history。
+    s = Session(totals=(0, 60), pages={ls.SEARCH_URL: lambda: search_html().replace('<!--CHIPS-->', CHIP)})
+    async def plan_search(manager, case, history, *, llm=None):
+        plans.append(json.loads(json.dumps(history, ensure_ascii=False)));return {**COND, 'active': '半年内活跃', 'city': '别的城市'}
+    monkeypatch.setattr(ls, 'plan_search', plan_search)
+    await ls.open_list(s, CASE)
+    assert clicked_texts(s).count('清空') == 2 and s.context.keys == ['Escape'] * 4  # 每次搜索：关键词联想收起 1 次、活跃度没这一项收起 1 次
+    assert s._liepin_search['searches'][0]['skipped'] == ['city', 'unified', 'industry', 'active']
+    assert '上次的条件甲' not in json.dumps(plans, ensure_ascii=False) and plans[1][0]['total'] == 0
+
+
+async def test_custom_year_range_uses_the_custom_inputs(monkeypatch):
+    async def plan_search(manager, case, history, *, llm=None):return {**COND, 'years': [2, 4], 'titles': {'scope': 'all', 'words': []}, 'keywords': {'mode': 'all', 'words': ['示例词一']}}
+    monkeypatch.setattr(ls, 'plan_search', plan_search)
+    s = Session()
+    await ls.open_list(s, CASE)
+    assert [(f[0]['cls'], f[1]) for f in s.context.fills][1:] == [('ant-input ant-input-disabled ant-input-lg interval-input', '2'), ('ant-input ant-input-disabled ant-input-lg interval-input', '4')]
+    assert '自定义' in clicked_texts(s) and s.context.chosen == ['3天内活跃']  # 关键词方式已是“全部”、职位名称没有词：不动这两个下拉
+
+
+async def test_detail_in_new_tab_is_closed_and_chat_tab_stays(plans):
+    s = Session()
+    cards = await ls.open_list(s, CASE)
+    search_page = s.page
+    out = await ls.open_profile(s, cards[0]['geek_id'], '12345678', '测试职位A')
+    assert out['geek_id'] == 'a1b2c3d4e5f6' and len(s.context.pages) == 2 and s.page is search_page
+    detail = s._boss_recommend_detail
+    assert detail['page'] is s.context.pages[1] and detail['res_id_encode'] == 'a1b2c3d4e5f6'
+    assert '负责示例工作一' in detail['overview'] and '示例大学' in detail['overview'] and '求职意向' in detail['overview']
+    assert '对方尚未授权' not in detail['overview'] and '测**' not in detail['overview'] and '联系方式' not in detail['overview']
+    # 打开详情按 1 次整页跳转计（点击以 navigate 计），关闭标签页是页面操作。
+    assert s.kinds.count('navigate') == 2 and s.navs == [ls.SEARCH_URL]
+    assert await ls.close_profile(s) is True
+    assert s.context.pages == [search_page] and s._boss_recommend_detail is None and s.kinds[-1] == 'close_tab'
+    await ls.verify_list(s, '12345678', '测试职位A')
+    assert len(await ls.read_cards(s)) == 4
+    # 批次结束回沟通页：会话所在标签页跳回沟通页，执行器下一轮能找到唯一的沟通页。
+    assert await ls.back_to_chat(s) is True and s.navs == [ls.SEARCH_URL, liepin_chat.CHAT_URL]
+    assert liepin_chat._selection_page(s) is search_page
+    assert await ls.back_to_chat(s) is True and len(s.navs) == 2  # 已在沟通页：不再跳转
+
+
+async def test_detail_open_needs_navigation_headroom(plans):
+    s = Session()
+    cards = await ls.open_list(s, CASE)
+    s.manager.account_execution.left = 1
+    clicks = len(s.context.clicks)
+    with pytest.raises(ActionBudgetExhausted) as caught:await ls.open_profile(s, cards[0]['geek_id'], '12345678', '测试职位A')
+    assert caught.value.scope == 'navigate' and caught.value.error_code == 'action_budget'
+    assert len(s.context.clicks) == clicks and len(s.context.pages) == 1
+
+
+async def test_open_profile_refuses_contacted_or_missing_cards(plans):
+    s = Session()
+    await ls.open_list(s, CASE)
+    with pytest.raises(ProfileChanged):await ls.open_profile(s, 'c3d4e5f6a1b2', '12345678', '测试职位A')  # 继续沟通
+    with pytest.raises(ProfileChanged):await ls.open_profile(s, 'zzzzzzzzzzzz', '12345678', '测试职位A')
+    with pytest.raises(SourcingError):await ls.open_profile(s, 'a1b2c3d4e5f6', '99999999', '别的职位')  # 不是本岗位这一批
+    assert len(s.context.pages) == 1
+
+
+async def test_open_profile_closes_a_detail_that_does_not_match_the_card(plans):
+    s = Session()
+    s.context.detail_ids['a1b2c3d4e5f6'] = 'ffffffffffff'
+    await ls.open_list(s, CASE)
+    with pytest.raises(ProfileChanged):await ls.open_profile(s, 'a1b2c3d4e5f6', '12345678', '测试职位A')
+    assert len(s.context.pages) == 1 and s._boss_recommend_detail is None
+
+
+async def test_class_source_card_with_a_different_detail_id_is_refused(plans):
+    # fix round 1 Important 1：标识取自行类名的卡片，详情网址里的 res_id_encode 不同也要放下（失败即关），不再接受。
+    s = Session()
+    s.context.detail_ids['d4e5f6a1b2c3'] = 'ffffffffffff'
+    cards = await ls.open_list(s, CASE)
+    assert cards[3]['id_source'] == 'class'
+    with pytest.raises(ProfileChanged):await ls.open_profile(s, 'd4e5f6a1b2c3', '12345678', '测试职位A')
+    assert len(s.context.pages) == 1 and s._boss_recommend_detail is None and s.kinds[-1] == 'close_tab'
+    s.context.detail_ids.clear()
+    assert (await ls.open_profile(s, 'd4e5f6a1b2c3', '12345678', '测试职位A'))['geek_id'] == 'd4e5f6a1b2c3'
+
+
+async def test_list_redrawn_before_the_click_opens_nobody(plans):
+    # fix round 1 Important 1：节奏等待期间列表重画、同一位置换了人：点击前当场核对卡片行标识，对不上就不点。
+    s = Session()
+    cards = await ls.open_list(s, CASE)
+    def swap(kind):
+        if kind == 'navigate':s.page.html = s.page.html.replace('r-a1b2c3d4e5f6 ', 'r-zzzzzzzzzzzz ').replace('%22a1b2c3d4e5f6%22', '%22zzzzzzzzzzzz%22')
+    s.before_act = swap
+    clicks = len(s.context.clicks)
+    with pytest.raises(ProfileChanged):await ls.open_profile(s, cards[0]['geek_id'], '12345678', '测试职位A')
+    assert len(s.context.clicks) == clicks and len(s.context.pages) == 1
+
+
+async def test_click_that_opens_no_resume_tab_closes_what_it_opened(plans):
+    # fix round 1 Minor 1：点开后不是唯一的简历标签页：关掉这次新开的标签页，不留没人看着的标签页。
+    s = Session()
+    s.context.detail_url = 'https://h.liepin.com/other/page'
+    cards = await ls.open_list(s, CASE)
+    with pytest.raises(SourcingError) as caught:await ls.open_profile(s, cards[0]['geek_id'], '12345678', '测试职位A')
+    assert caught.value.error_level == 'item' and len(s.context.pages) == 1 and s.context.pages[0] is s.page and s.kinds[-1] == 'close_tab'
+
+
+async def test_write_buttons_are_never_clicked(plans):
+    s = Session(resume_html=fixture('resume.html').replace('<!--PROMO-->', PROMO.replace('TEXT', '金领券低至3.4折') + '<!--/PROMO-->'))
+    html = fixture('search.html') + fixture('resume.html')
+    assert all(w in html for w in ('立即沟通', '立即开聊', '超级聊聊', '保存条件', '批量查看', '查看联系方式', '索要附件'))
+    cards = await ls.open_list(s, CASE)
+    for card in (cards[0], cards[1]):
+        await ls.open_profile(s, card['geek_id'], '12345678', '测试职位A')
+        assert await ls.close_profile(s) is True
+    await ls.read_greetings(s)
+    assert s.context.clicks and not any(c['forbidden'] for c in s.context.clicks)
+    assert not any(w in c['text'] for c in s.context.clicks for w in WRITE_WORDS if c['text'] != '按职位设置'), clicked_texts(s)  # 分类标签“按职位设置”是只读点击
+    # 写入按钮不在允许点击的登记项里；当场核对挡住落在年龄区域里的目标。
+    with pytest.raises(SourcingError):await ls._click(s, s.page, ls.GREETING_PATH, [('search.card_button', None)])
+    await ls.back_to_chat(s);await s.navigate(ls.SEARCH_URL)
+    with pytest.raises(SourcingError, match='写入按钮或不使用的条件'):await ls._click(s, s.page, ls.SEARCH_PATH, [('search.other_item', 0), ('search.box_submit', None)])
+
+
+async def test_promo_popup_is_closed_only_via_its_close(plans):
+    s = Session(resume_html=fixture('resume.html').replace('<!--PROMO-->', PROMO.replace('TEXT', '金领券低至3.4折') + '<!--/PROMO-->'))
+    cards = await ls.open_list(s, CASE)
+    await ls.open_profile(s, cards[0]['geek_id'], '12345678', '测试职位A')
+    on_detail = [c for c in s.context.clicks if 'resume' in c['page']]
+    assert [(c['cls'], c['text']) for c in on_detail] == [('ant-modal-close', '×')]
+    assert 'ant-modal-root' not in s.context.pages[1].html and s._boss_recommend_detail['overview']
+
+
+@pytest.mark.parametrize('text,error', [('金领券低至3.4折，账号异常请处理', PlatformRiskNotice), ('您有一条新的服务通知', SourcingError)])
+async def test_risky_or_unknown_popup_on_the_detail_still_stops(plans, text, error):
+    s = Session(resume_html=fixture('resume.html').replace('<!--PROMO-->', PROMO.replace('TEXT', text).replace('立即抢!', '我知道了') + '<!--/PROMO-->'))
+    cards = await ls.open_list(s, CASE)
+    with pytest.raises(error) as caught:await ls.open_profile(s, cards[0]['geek_id'], '12345678', '测试职位A')
+    assert not any('resume' in c['page'] for c in s.context.clicks)  # 弹窗上什么都没点
+    if error is SourcingError:assert caught.value.error_level == 'page' and caught.value.error_code == 'unknown_dialog'
+    else:assert s.risks
+
+
+@pytest.mark.parametrize('variant', ['two_closes', 'two_dialogs', 'challenge'])
+async def test_promo_like_popups_that_do_not_fit_are_not_touched(plans, variant):
+    # fix round 1 Minor 2、5：两个关闭、两个弹窗都不算促销弹窗，按未识别弹窗停下；页面要求验证时先按验证停下，不去关弹窗。
+    promo = PROMO.replace('TEXT', '金领券低至3.4折')
+    if variant == 'two_closes':promo = promo.replace('<div class="ant-modal-body">', '<div class="ant-modal-body"><button type="button" class="ant-modal-close"><span>×</span></button>')
+    if variant == 'two_dialogs':promo = promo + PROMO.replace('TEXT', '示例券').replace('ant-modal-root', 'ant-modal-root second')
+    if variant == 'challenge':promo = promo + '<div class="nc-captcha-box">拖动滑块</div>'
+    s = Session(resume_html=fixture('resume.html').replace('<!--PROMO-->', promo + '<!--/PROMO-->'))
+    cards = await ls.open_list(s, CASE)
+    with pytest.raises(SourcingError) as caught:await ls.open_profile(s, cards[0]['geek_id'], '12345678', '测试职位A')
+    assert not any('resume' in c['page'] for c in s.context.clicks) and not s.risks
+    assert caught.value.error_level == 'page' and caught.value.error_code == ('verification_required' if variant == 'challenge' else 'unknown_dialog')
+
+
+async def test_risk_dialog_on_search_page_stops(plans):
+    s = Session(pages={ls.SEARCH_URL: lambda: fixture('risk_dialog.html')})
+    with pytest.raises(PlatformRiskNotice):await ls.open_list(s, CASE)
+    assert s.risks and s.navs == [ls.SEARCH_URL] and not s.context.clicks and not s.context.fills
+
+
+async def test_draft_in_the_chat_editor_keeps_us_on_the_chat_page(plans):
+    s = Session()
+    s.page.html = fixture('chat_read.html').replace('im-ui-textarea"></textarea>', 'im-ui-textarea">没发出去的文字</textarea>')
+    with pytest.raises(SourcingError) as caught:await ls.open_list(s, CASE)
+    assert caught.value.error_code == 'draft_present' and s.navs == []
+
+
+@pytest.mark.parametrize('by_job,expected', [
+    ('greetings_by_job_empty.html', {}),
+    ('one', {'测试职位A': '你好，测试职位A 的示例打招呼语。'}),
+    ('greetings_by_job.html', {'测试职位A': '你好，测试职位A 的示例打招呼语。', '测试职位B': '你好，测试职位B 的示例打招呼语。'})])
+async def test_read_greetings_returns_all_texts(by_job, expected):
+    html = fixture('greetings_by_job.html')
+    if by_job == 'one':html = html[:html.index('<div class="by-position-setting-item">', html.index('by-position-setting-item') + 10)] + html[html.index('<span class="ant-typography'):]
+    else:html = fixture(by_job)
+    s = Session(by_job=html)
+    s.page.url = ls.SEARCH_URL;s.page.html = search_html()
+    assert await ls.read_greetings(s) == {'selected': '你好，看了你的简历，方便聊聊吗？', 'by_job': expected}
+    assert s.navs == [ls.GREETING_URL, liepin_chat.CHAT_URL] and clicked_texts(s) == ['按职位设置']
+
+
+async def test_read_greetings_without_a_selected_one_and_budget():
+    s = Session(pages={ls.GREETING_URL: lambda: fixture('greetings.html').replace(' text-radio-active', '')})
+    assert (await ls.read_greetings(s))['selected'] is None
+    # fix round 1 Minor 3：“按职位设置”标签找不到、或条目读不全：by_job 为 None（{} 表示读到了、没有设置）。
+    s = Session(pages={ls.GREETING_URL: lambda: fixture('greetings.html').replace('按职位设置', '别的分类')})
+    assert await ls.read_greetings(s) == {'selected': '你好，看了你的简历，方便聊聊吗？', 'by_job': None} and not s.context.clicks
+    s = Session(by_job=fixture('greetings_by_job.html').replace('<div class="by-position-setting-item-content">你好，测试职位B 的示例打招呼语。</div>', ''))
+    assert (await ls.read_greetings(s))['by_job'] is None
+    s = Session(left=1)
+    with pytest.raises(ActionBudgetExhausted):await ls.read_greetings(s)
+    assert s.navs == []
+
+
+async def test_greeting_is_reusable_and_write_members_refuse(monkeypatch):
+    import dataclasses
+    from cloakup import sourcing_platform as sp
+    monkeypatch.setitem(sp._ADAPTERS, 'liepin', dataclasses.replace(sp.adapter_for('liepin'), outreach_enabled=False))  # 12-02 第 3b 批 Task 8：真适配已放开首聊，这里测没放开时的第二道闸
+    r = ls.recommend
+    assert r.greeting_reusable(None, {}, None, {}) is True and r.RECOMMEND_URL == ls.SEARCH_URL
+    # 12-02 第 3b 批 Task 4 fix round 1：首聊页面动作已有真实现（liepin_contact），但猎聘适配没放开首聊（outreach_enabled=False）时照旧一建就拒绝。
+    with pytest.raises(PlatformWriteDisabled):r.BossRecommendContact(None, require_greeting_proof=False)
+    with pytest.raises(PlatformWriteDisabled):await r.switch_job(None, 'j', 't')
+    with pytest.raises(PlatformWriteDisabled):r.checked_filters([])
+    assert r.job_identity(CASE) == '12345678' and r.card_fingerprint({'geek_id': 'a'}) == r.card_fingerprint({'geek_id': 'a', 'id_source': 'ext'})
+    assert await r.close_profile(None) is False
+
+
+def test_adapter_uses_the_search_namespace():
+    from cloakup import sourcing_platform as sp
+    assert sp.adapter_for('liepin').recommend is ls.recommend
+
+
+def test_search_page_never_lists_age_or_gender_targets():
+    # 年龄、性别条件所在区域都在禁区里；允许点击的登记项不包括它们。
+    assert {'search.age', 'search.gender'}.isdisjoint(ls.CLICKABLE)
+    page = fixture('search.html')
+    assert run('setup(V.html,V.url);return document.querySelectorAll(V.f).length', html=page, url=ls.SEARCH_URL, f=ls.FORBIDDEN) >= 10
+    assert evaluate(page, ls.FORM_JS, ls.SEARCH_URL)['other'][1]['title'] == '活跃度'
+
+
+async def test_search_page_is_brought_to_front_after_navigating_12_02(plans, monkeypatch):
+    # 12-02 16:18／16:27：找人页在后台标签页里（前台是恢复出来的空白页或详情页），后台不跑动画帧，“全部／目前／过往”下拉点击 15 秒超时。
+    # 跳到找人页后先把它切到前台，再填条件。
+    s = Session()
+    order = []
+    async def front():order.append(('front', s.page.url))
+    monkeypatch.setattr(s.page, 'bring_to_front', front)
+    real_click = ls._click
+    async def click(session, page, path, chain, **kw):
+        order.append(('click', page.url));return await real_click(session, page, path, chain, **kw)
+    monkeypatch.setattr(ls, '_click', click)
+    await ls.open_list(s, CASE)
+    first_click = next(i for i, e in enumerate(order) if e[0] == 'click')
+    assert ('front', ls.SEARCH_URL) in order[:first_click]

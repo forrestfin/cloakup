@@ -37,10 +37,11 @@ def test_no_reply_candidate_gets_at_most_one_follow_up():
  s=evaluate(c,p,NOW);assert s['state']=='exhausted' and s['attempts']==1
 
 def test_replied_candidate_gets_at_most_two_and_new_reply_resets_count():
- inbox=[{'external_id':'r1','text':'在的','observed_at':NOW-400*HOUR}]
- c,p=setup(age=300,inbox=inbox);c['execution']['nudge_max_attempts']=3
+ # 11-30 管理员：近一周没有沟通就放弃追聊，原来 300～400 小时前的时间线改到 7 天以内，次数上限的判断不变。
+ inbox=[{'external_id':'r1','text':'在的','observed_at':NOW-160*HOUR}]
+ c,p=setup(age=150,inbox=inbox);c['execution']['nudge_max_attempts']=3
  s=evaluate(c,p,NOW);assert s['due'] and s['max_attempts']==2
- nudge(p,0,anchor='r1',age=250);nudge(p,1,anchor='r1',age=150)
+ nudge(p,0,anchor='r1',age=120);nudge(p,1,anchor='r1',age=90)
  s=evaluate(c,p,NOW);assert s['state']=='exhausted' and s['attempts']==2
  p['inbox'].append({'external_id':'new','text':'感兴趣','observed_at':NOW})
  s=evaluate(c,p,NOW);assert s['attempts']==0 and s['state']=='reply_waiting'
@@ -89,3 +90,40 @@ def test_old_wrong_compensation_reply_gets_one_prefixed_correction():
  p['outbox'].append({'id':'fix','status':'sent','approval_actor':'automation','sent_at':NOW,'claimed_at':NOW,'text':text,
                      'decision':{'nudge':True,'nudge_anchor':'q','nudge_variant':'clarify_previous','nudge_correction_hash':key},'receipt':{'delivery_status':'read'}})
  assert 'clarify_previous' not in evaluate(c,p,NOW+100*HOUR)['variants']
+
+
+import pytest
+
+
+@pytest.mark.real_limits
+def test_followup_is_also_limited_by_the_boss_window_ceiling():
+ # 11-28 警告后降强度：追聊自己的 9–20 点规则照旧，另外还要落在执行时段上限内（工作日 9:30–12:00、13:30–18:00）：周一 19 点、周六 10 点都不追。
+ wide={'enabled':True,'timezone':'Asia/Shanghai','weekdays':[0,1,2,3,4,5,6],'windows':[{'start':'09:00','end':'23:30'}]}
+ def state(day,hour):
+  at=datetime(2026,11,day,hour,tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
+  c={'execution':{'nudge_enabled':True},'autonomy':{'max_messages_per_candidate_day':6},'task_policy':{'schedule':wide}}
+  p={'id':'p','status':'waiting_reply','inbox':[],'resumes':[],'outbox':[{'id':'initial','status':'sent','approval_actor':'automation','sent_at':at-100*HOUR,'claimed_at':at-100*HOUR,'text':'岗位问候','receipt':{'delivery_status':'read','message_id':'m'}}]}
+  return evaluate(c,p,at)
+ assert state(16,15)['state']!='outside_hours' and state(16,19)['state']=='outside_hours' and state(21,10)['state']=='outside_hours'
+
+
+def test_follow_up_is_abandoned_after_a_week_without_contact():
+ # 11-30 管理员：追聊到时已超过 7 天没有任何收发消息，就放弃这次追聊（不再为它滚动查找、打开会话）。已结束的照旧是已结束。
+ from cloakup.followup import contact_stale,last_contact_at
+ inbox=[{'external_id':'r1','text':'在的','observed_at':NOW-200*HOUR}]
+ c,p=setup(age=210,inbox=inbox)
+ s=evaluate(c,p,NOW);assert s['state']=='stale' and not s['due'] and s['why']=='no_contact_7d'
+ assert contact_stale(p,NOW) and last_contact_at(p)==NOW-200*HOUR
+ c,p=setup(age=160);assert not contact_stale(p,NOW) and evaluate(c,p,NOW)['due']
+ c,p=setup(age=200);nudge(p,0,age=180);assert evaluate(c,p,NOW)['state']=='exhausted'
+ assert not contact_stale({'inbox':[],'outbox':[]},NOW)
+ assert not contact_stale({'outbox':[{'status':'draft','created_at':NOW-900*HOUR}]},NOW)
+
+def test_admin_on_behalf_first_contact_is_a_nudge_anchor_like_an_automated_one():
+ # 12-02 猎聘第 3b 批 Task 6：管理员按系统记录代点、系统已在会话里对上的首聊（admin_on_behalf），会话归系统：追聊规则与系统发出的首聊相同；
+ # 别的发出方（管理员自己发的）仍不作为追聊起点。体验底线不变：未读不追、已读后 72 小时、无回复最多 1 次。
+ c,p=setup(age=94);p['outbox'][0]['approval_actor']='admin_on_behalf';p['outbox'][0].pop('claimed_at')
+ s=evaluate(c,p,NOW);assert s['due'] and s['anchor']=='initial' and s['max_attempts']==1
+ c,p=setup(age=71);p['outbox'][0]['approval_actor']='admin_on_behalf';assert not evaluate(c,p,NOW)['due']
+ c,p=setup(status='delivered',age=30);p['outbox'][0]['approval_actor']='admin_on_behalf';assert evaluate(c,p,NOW)['state']=='waiting_read'
+ c,p=setup(age=94);p['outbox'][0]['approval_actor']='admin';assert evaluate(c,p,NOW)['state']=='no_verified_send'

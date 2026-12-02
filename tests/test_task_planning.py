@@ -60,3 +60,15 @@ async def test_plan_boundary_preserves_job_settings_locally_without_disclosing_r
  assert '{{岗位首聊}}' in wire[0]['system']
  original=planning_signature(d,[c]);c['job_sourcing']['greeting']='新首聊'
  assert planning_signature(d,[c])!=original
+
+
+def test_must_have_drafts_do_not_stale_the_plan():
+    # 11-30 Task 4 fix round 1 Important 1：JD 必须项草稿只等管理员核对，不改执行配置；每次重读 JD 写草稿不应让计划签名过期。
+    from cloakup.task_planning import planning_signature
+    definition={'revision':1,'config':{'engine':'liepin_sourcing','name':'t'}}
+    sourcing={'greeting':'您好','outreach_terms':[],'recommend_filters':[],'must_haves':[]}
+    plain={'id':'c1','config_revision':1,'job_sourcing':dict(sourcing)}
+    drafted={'id':'c1','config_revision':1,'job_sourcing':{**sourcing,'must_have_drafts':[{'id':'mh_d','text':'本科及以上学历','source':'jd','note':''}]}}
+    assert planning_signature(definition,[plain])==planning_signature(definition,[drafted])
+    assert planning_signature(definition,[plain])!=planning_signature(definition,[{**plain,'job_sourcing':{**sourcing,'must_haves':[{'id':'mh_a','text':'x','source':'jd'}]}}])
+    assert planning_signature(definition,[{'id':'c1','config_revision':1,'job_sourcing':None}])  # 没有寻访配置的旧岗位照常算

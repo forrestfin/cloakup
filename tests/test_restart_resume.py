@@ -8,6 +8,7 @@ from cloakup.account_execution import AccountExecution
 from cloakup.agent_workspace import StartBlocked
 from cloakup.attention import AttentionStore
 from cloakup.storage import Database
+from cloakup import workbench
 from cloakup.workbench import Workbench
 
 
@@ -43,8 +44,13 @@ def make(tmp_path, *, current=True, preflight_passes=True, start_error=None):
             raise start_error
         account.set_task(tid, ['case'], 'running', actor=actor, reason=reason)
 
+    def request_auto_release(tid, trigger, **kw):
+        calls.append(('auto_release', tid, trigger))
+        return True
+
     manager = NS(restart_resume=['task'], account_execution=account, latest_readiness=lambda: readiness,
-                 test_environment=test_environment, preflight_task=None, start_account_task=start_account_task)
+                 test_environment=test_environment, preflight_task=None, start_account_task=start_account_task,
+                 request_auto_release=request_auto_release)
     return manager, account, calls
 
 
@@ -71,10 +77,75 @@ def test_runs_the_environment_check_first_when_the_executor_changed(tmp_path):
     # 11-24 09:26 重建后实际发生的情况：代码更新使发布签名失效。
     ({'start_error': StartBlocked('模型、执行代码或策略依据已变化', 'release_changed')}, 'auto_resume_failed:release_changed'),
     ({'start_error': RuntimeError('boom')}, 'auto_resume_failed:RuntimeError')])
-def test_failure_keeps_the_task_paused_with_a_reason(tmp_path, kwargs, reason):
+def test_failure_keeps_the_task_paused_with_a_reason(tmp_path, kwargs, reason, monkeypatch):
+    monkeypatch.setattr(workbench, 'backoff_sleep', no_wait([]))
     manager, account, calls = make(tmp_path, **kwargs)
     assert asyncio.run(Workbench.resume_after_restart(manager, delay=0)) == []
     assert status(account) == ('paused', reason)
+
+
+def test_release_changed_after_restart_hands_over_to_the_auto_release(tmp_path, monkeypatch):
+    # 11-28 第二批 A：9 次服务重启里 7 次因 release_changed 停住等人；改为交给代码更新后的自动验收发布（内容不变时）
+    monkeypatch.setattr(workbench, 'backoff_sleep', no_wait([]))
+    manager, account, calls = make(tmp_path, start_error=StartBlocked('模型、执行代码或策略依据已变化', 'release_changed'))
+    assert asyncio.run(Workbench.resume_after_restart(manager, delay=0)) == []
+    assert status(account) == ('paused', 'auto_resume_failed:release_changed') and calls[-1] == ('auto_release', 'task', 'service_restart')
+    manager, account, calls = make(tmp_path / 'other', current=False, preflight_passes=False)
+    asyncio.run(Workbench.resume_after_restart(manager, delay=0))
+    assert not [c for c in calls if c[0] == 'auto_release']  # 环境检查没过不是版本问题，不发起
+
+
+def no_wait(waits):
+    async def backoff_sleep(seconds):
+        waits.append(seconds)
+    return backoff_sleep
+
+
+# 11-28 第一批 C：重启后的自动恢复原先只试一次，环境检查一次没过任务就一直停到管理员来。
+def test_environment_check_is_retried_three_more_times_with_backoff(tmp_path, monkeypatch):
+    waits = []
+    monkeypatch.setattr(workbench, 'backoff_sleep', no_wait(waits))
+    manager, account, calls = make(tmp_path, current=False, preflight_passes=False)
+    assert asyncio.run(Workbench.resume_after_restart(manager, delay=0)) == []
+    assert waits == [120, 300, 600] and calls == ['test_environment'] * 4
+    assert status(account) == ('paused', 'auto_resume_failed:environment_check_failed')
+
+
+def test_environment_check_passing_on_a_retry_resumes_the_task(tmp_path, monkeypatch):
+    waits = []
+    monkeypatch.setattr(workbench, 'backoff_sleep', no_wait(waits))
+    manager, account, calls = make(tmp_path, current=False, preflight_passes=False)
+    readiness = manager.latest_readiness()
+    first = manager.test_environment
+
+    async def test_environment():
+        await first()
+        readiness['executor_current'] = calls.count('test_environment') >= 3
+
+    manager.test_environment = test_environment
+    assert asyncio.run(Workbench.resume_after_restart(manager, delay=0)) == ['task']
+    assert waits == [120, 300] and status(account) == ('running', 'auto_resume_after_restart')
+
+
+def test_changed_release_is_not_retried(tmp_path, monkeypatch):
+    waits = []
+    monkeypatch.setattr(workbench, 'backoff_sleep', no_wait(waits))
+    manager, account, calls = make(tmp_path, start_error=StartBlocked('模型、执行代码或策略依据已变化', 'release_changed'))
+    assert asyncio.run(Workbench.resume_after_restart(manager, delay=0)) == []
+    # 自己不重试；11-28 第二批 A 起交给代码更新后的自动验收发布
+    assert waits == [] and calls == [('start', 'task', 'system', 'auto_resume_after_restart'), ('auto_release', 'task', 'service_restart')]
+    assert status(account) == ('paused', 'auto_resume_failed:release_changed')
+
+
+def test_admin_change_between_retries_stops_the_retrying(tmp_path, monkeypatch):
+    manager, account, calls = make(tmp_path, current=False, preflight_passes=False)
+
+    async def backoff_sleep(seconds):
+        account.set_task('task', ['case'], 'paused', actor='admin', reason='manual')
+
+    monkeypatch.setattr(workbench, 'backoff_sleep', backoff_sleep)
+    assert asyncio.run(Workbench.resume_after_restart(manager, delay=0)) == []
+    assert calls == ['test_environment'] and status(account) == ('paused', 'manual')
 
 
 def test_admin_change_during_the_wait_is_respected(tmp_path):
@@ -116,3 +187,23 @@ def test_ordinary_pauses_do_not_raise_the_todo(tmp_path):
     db = Database(tmp_path)
     AccountExecution(db).set_task('task', ['case'], 'paused', actor='admin', reason='manual')
     assert todos(db) == []
+
+
+def test_startup_hands_tasks_waiting_for_an_auto_release_to_the_flow(tmp_path, monkeypatch):
+    # 11-28 第二批 A 修正 1：重启前就因 release_changed 暂停的任务（不在 restart_resume 里）启动时也交给自动验收发布
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test-only')
+    account = AccountExecution(Database(tmp_path))
+    account.set_task('waiting', ['case'], 'paused', actor='system', reason='auto_resume_failed:release_changed')
+    account.set_task('admin', ['case2'], 'paused', actor='admin', reason='manual')
+    account.set_task('risk', ['case3'], 'paused', actor='system', reason='platform_risk_notice')
+    manager = Workbench(tmp_path)
+    try:
+        assert manager.release_resume == ['waiting'] and manager.release_resume_future is not None
+    finally:
+        manager.close()
+    monkeypatch.setenv('CLOAKUP_AUTO_RESUME', '0')
+    manager = Workbench(tmp_path)
+    try:
+        assert manager.release_resume == [] and manager.release_resume_future is None
+    finally:
+        manager.close()

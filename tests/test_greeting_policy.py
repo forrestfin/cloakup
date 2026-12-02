@@ -101,7 +101,7 @@ async def test_one_job_block_does_not_stop_inboxes_or_next_job(env,monkeypatch):
  # 任务含两个岗位；每轮每个任务只开一批首聊，被阻断的岗位暂缓后，下一轮轮到另一个岗位。
  task=copy.deepcopy(t);task['config'].pop('members',None);task['config']['case_ids']=list(store);task['config'].setdefault('execution',{})['daily_new_limit']=20
  m.definitions=NS(get=lambda tid:task)
- m.cases=NS(load=lambda cid:copy.deepcopy(store[cid]),list=lambda:list(store.values()));m.account_execution=NS(members=lambda:[{'id':t['id'],'status':'running','case_ids':list(store)}],case_ids=lambda:list(store),can_send=lambda _:True,begin_work=lambda _:None,finish_cycle=lambda _:None)
+ m.cases=NS(load=lambda cid:copy.deepcopy(store[cid]),list=lambda:list(store.values()));m.account_execution=NS(members=lambda:[{'id':t['id'],'status':'running','case_ids':list(store)}],case_ids=lambda env=None:list(store),can_send=lambda _:True,begin_work=lambda _:None,finish_cycle=lambda _:None)
  m.persist=lambda _:None
  async def sync(manager,job,session,case):calls.append('inbox:'+case['id']);return 1
  async def contact(manager,job,session,case):
@@ -116,7 +116,7 @@ async def test_one_job_block_does_not_stop_inboxes_or_next_job(env,monkeypatch):
  monkeypatch.setattr(ap.random,'randint',lambda lo,hi:hi)
  with pytest.raises(asyncio.CancelledError):await ap.run_account_executor(m,job,NS())
  assert calls[:2]==['inbox:'+c['id'],'inbox:other']
- assert sorted(x for x in calls if x.startswith('new:'))==sorted(['new:'+c['id'],*(['new:other']*3)])
+ assert sorted(x for x in calls if x.startswith('new:'))==sorted(['new:'+c['id'],*(['new:other']*2)])  # 11-28 警告后降强度：每小时首聊最多 2 次
  assert m.db.list('greeting_readiness')[0]['status']=='blocked'
 
 async def test_native_sync_checks_dialog_job_and_saves_once(monkeypatch):

@@ -38,7 +38,7 @@ services:
     secrets: [postgres_password]
     ports:
       - '127.0.0.1:${CLOAKUP_PUBLIC_PORT:-8766}:8765'
-      - '127.0.0.1:${CLOAKUP_BROWSER_PORT:-6080}:6080'
+      # 12-02：执行浏览器画面经工作台端口查看（/browser/<平台>/），不再单独开 noVNC 端口。
     volumes:
       - workspace-data:/data
       # 日志与日报直接落到本机 data/ 下，便于在本机查看和持续分析（data/ 不入库）。

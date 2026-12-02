@@ -176,14 +176,15 @@ def resume_text_invite_open(person):
     return bool(pending) and all(a.get('kind')=='ask_resume' for a in pending)
 
 
-def model_input(case,person,plan):
-    from .boss_resume import is_permission_text
+def model_input(case,person,plan,platform:str='boss'):
+    from .sourcing_platform import adapter_for
+    is_permission_text=adapter_for(platform).resume.is_permission_text
     turns=[]
     for msg in person.get('history',[])[-12:]:
         if msg.get('direction') not in ('in','out') or not msg.get('text') or msg.get('platform_control') or msg.get('resume') or msg.get('attachment') or is_permission_text(msg['text']):continue
         turns.append({'role':'candidate' if msg['direction']=='in' else 'consultant','text':redact(msg['text'],person)})
     from .decision_runtime import reply_target,_resume_card
-    incoming=reply_target(person)
+    incoming=reply_target(person,platform)
     if incoming and _resume_card(incoming):
         incoming=next((m for m in reversed(person.get('inbox',[])) if not m.get('platform_control') and not is_permission_text(m.get('text',''))),None)
     if incoming:

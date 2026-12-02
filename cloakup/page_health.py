@@ -7,6 +7,7 @@
 - 自愈逐级：刷新当前页（最多 RELOAD_ATTEMPTS 次）→ 重置标签页（关闭多余空白页、新开一个干净标签）
   → 从菜单进入（11-24 20:40 沟通页卡在启动页，刷新、重开都无效，从推荐牛人页点左侧菜单“消息”才恢复）：
   先打开另一个 BOSS 页面，再原生点击左侧菜单里可见、唯一、未被遮挡的那一项。
+- 固定招数用尽后交给恢复顾问（page_advisor，11-28 第四批 A）：模型只看页面结构快照，在只读导航动作里选一步，程序核对后执行、复查；有上限。
 - 绝不在有草稿、掉登录、平台验证时刷新；全程不点击业务控件、不发送。
 - 全部失败后进入冷却，期间不再反复刷新；结果写入 state 日志和 page_health 记录，供管理员待办使用。
 """
@@ -17,6 +18,8 @@ import re
 import time
 from urllib.parse import urlparse
 
+from .access import CANDIDATE_AREAS, RISK_FLASH_JS, RISK_NOTICE_JS, PlatformRiskNotice, pick_risk, stop_for_risk_notice
+from .sourcing_platform import adapter_for, adapter_of
 from .logbook import log
 from .pacing import jitter
 
@@ -27,28 +30,31 @@ RELOAD_ATTEMPTS = 2
 SETTLE_READS = 8          # 刷新后最多读几次等页面画好（每次间隔约 1.5 秒）
 COOLDOWN_SECONDS = 600    # 全部自愈失败后，这段时间内不再刷新重置
 
-HEALTH_JS = r'''(()=>{
+_SELECTORS = adapter_for('boss').selectors  # 本模块的页面脚本与网址目前只覆盖 BOSS
+HEALTH_JS = _SELECTORS.inject(r'''(()=>{
  const t=((document.body&&document.body.innerText)||'').trim();
  const visible=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};
- const editors=Array.from(document.querySelectorAll('[contenteditable="true"],textarea'));
+ const editors=Array.from(document.querySelectorAll('@@chat.editor@@'));
  return {text_len:t.length,loading:t.length<200&&t.includes('加载中'),
-  chat_rows:document.querySelectorAll('.geek-item[data-id]:not(.group-item)').length,
+  chat_rows:document.querySelectorAll('@@chat.row@@').length,
   editor_count:editors.length,
   has_draft:editors.some(e=>(e.value||e.innerText||'').trim().length>0),
   recommend_tab:Array.from(document.querySelectorAll('li')).some(e=>(e.innerText||'').trim()==='推荐'),
   login:!!Array.from(document.querySelectorAll('input[type="password"]')).find(visible)||
    !!Array.from(document.querySelectorAll('button')).find(e=>visible(e)&&/^(登录\/注册|扫码登录|密码登录|短信登录)$/.test((e.innerText||'').trim())),
-  challenge:/环境存在异常|操作过于频繁|账号存在异常|请完成安全验证|请完成验证|拖动滑块/.test(t)||
+  risk_notice:__RISK_NOTICE__,
+  risk_flash:__RISK_FLASH__,
+  challenge:/请完成安全验证|请完成验证|拖动滑块/.test(t)||
    !!Array.from(document.querySelectorAll('iframe[src*="captcha"],iframe[src*="verify"],[class*="captcha"]')).find(visible)};
-})()'''
+})()''').replace('__RISK_NOTICE__', RISK_NOTICE_JS).replace('__RISK_FLASH__', RISK_FLASH_JS)
 
-ADMIN_REASONS = {'login_required', 'verification_required', 'draft_present'}
+ADMIN_REASONS = {'login_required', 'verification_required', 'draft_present', 'platform_risk_notice'}
 
 # 从另一页进入时点的左侧菜单文字（按顺序取第一个出现的）；“沟通”是旧版菜单名。
 MENU_LABELS = {'chat': ('消息', '沟通'), 'recommend': ('推荐牛人',)}
 # 只认左侧导航：元素右边缘在视口左侧 LEFT_NAV 范围内；弹窗、对话框里的同名文字一律不算。
-MENU_DIALOGS = '[role="dialog"],[aria-modal="true"],[class*="dialog"],[class*="popup"],[class*="modal"],[class*="popover"],[class*="tooltip"]'
-MENU_SKIP = '.geek-item,.chat-conversation,.message-item,.chat-message-list,.candidate-card-wrap,[data-geekid],button,input,textarea,[contenteditable="true"]'
+MENU_DIALOGS = _SELECTORS.selector('nav.dialogs')
+MENU_SKIP = CANDIDATE_AREAS + ',button,input,textarea,[contenteditable="true"]'
 # 主页面左侧导航里文字恰为菜单名的可见元素（不在候选人区域、按钮、输入框或弹窗里）：给出中心点和命中测试结果，用于原生点击。
 MENU_JS = r'''((labels,skip,dialogs)=>{const vis=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};
  const left=e=>e.getBoundingClientRect().right<=Math.min(360,window.innerWidth*0.35);
@@ -61,6 +67,13 @@ MENU_JS = r'''((labels,skip,dialogs)=>{const vis=e=>{const r=e.getBoundingClient
  return [];})'''
 
 
+
+def _view_url():
+    """BOSS 执行浏览器画面链接（工作台端口下，browser_view.browser_url）；page_health 只用于 BOSS（猎聘 self_heal=False）。"""
+    from .browser_view import browser_url
+    from .sourcing_platform import adapter_for
+    return browser_url(adapter_for('boss'))
+
 def verdict(kind, url, frames):
     """根据各 frame 的只读状态判断页面是否可用。返回 healthy、reason、needs_admin、has_draft。"""
     path = urlparse(url or '').path
@@ -69,6 +82,10 @@ def verdict(kind, url, frames):
         return {'healthy': reason is None, 'reason': reason, 'needs_admin': reason in ADMIN_REASONS, 'has_draft': has_draft}
     if any(p in path for p in ('/web/user', '/login', '/passport', '/signin')) or any(f.get('login') for f in frames):
         return result('login_required')
+    # 当场看到的（risk_notice）和记录器取出的（risk_flash）都算；有硬风控词优先（11-28 外挂警告加固）。
+    notice = pick_risk(*[f.get('risk_notice') for f in frames], *[f.get('risk_flash') for f in frames])
+    if notice:
+        return {**result('platform_risk_notice'), 'notice': notice, 'source': 'surface' if any(f.get('risk_notice') == notice for f in frames) else 'flash'}
     if any(f.get('challenge') for f in frames):
         return result('verification_required')
     if path != PAGES[kind][1]:
@@ -104,7 +121,12 @@ async def check(session, kind):
         url, frames = await read_frames(session, kind)
     except Exception as exc:
         return {'healthy': False, 'reason': 'unreadable', 'needs_admin': False, 'has_draft': False, 'error': type(exc).__name__}
-    return verdict(kind, url, frames)
+    state = verdict(kind, url, frames)
+    # 平台风险提示不是“平台要求验证”：立即暂停任务交给管理员（11-28 第一批 D），不刷新、不等它消失。
+    if state['reason'] == 'platform_risk_notice':
+        log('state', type='page_health', kind=kind, step='platform_risk_notice', actor='system', reason='platform_risk_notice', notice=state['notice'], source=state['source'])
+        stop_for_risk_notice(session, state['notice'], state['source'])
+    return state
 
 
 async def _settle(session, kind):
@@ -138,10 +160,17 @@ async def _reset_tabs(session, url):
         pass
 
 
-async def _menu_targets(session, kind):
+async def drain_risk_flash(session):
+    """11-28 外挂警告加固 Fix round 1：点菜单离开当前页面前，只读取出一闪提示记录器（隔离环境随之更换，没取的词会丢）；有命中即停。"""
+    gate = getattr(session, 'check_risk_flash', None)
+    if callable(gate):
+        await gate()
+
+
+async def _menu_targets(session, kind, labels=None):
     import json
     from .dom_reader import read_dom
-    expression = '(' + MENU_JS + ')(' + json.dumps(MENU_LABELS[kind], ensure_ascii=False) + ',' + json.dumps(MENU_SKIP) + ',' + json.dumps(MENU_DIALOGS) + ')'
+    expression = '(' + MENU_JS + ')(' + json.dumps(labels or MENU_LABELS[kind], ensure_ascii=False) + ',' + json.dumps(MENU_SKIP) + ',' + json.dumps(MENU_DIALOGS) + ')'
     items = await read_dom(session.page, expression, timeout=6)
     return items if isinstance(items, list) else []
 
@@ -169,6 +198,7 @@ async def _menu_entry(session, kind):
     if not target.get('hit'):
         return _stopped('menu_obscured')
     await asyncio.sleep(jitter(1.5, .2))
+    await drain_risk_flash(session)
     async def click():
         # 点击前再核一次：仍是同一个唯一、未遮挡的菜单项，位置没有移动。
         again = await _menu_targets(session, kind)
@@ -188,10 +218,11 @@ def _record(session, kind, state, step):
     if db is None:
         return
     try:
-        db.put('page_health', 'boss', {'id': 'boss', 'kind': kind, 'step': step, 'healthy': state['healthy'],
+        key = adapter_of(session).state_key
+        db.put('page_health', key, {'id': key, 'kind': kind, 'step': step, 'healthy': state['healthy'],
                                        'reason': state.get('reason'), 'needs_admin': state.get('needs_admin', False),
                                        'exhausted': state.get('exhausted', False), 'screenshot': state.get('screenshot'),
-                                       'cause': state.get('cause'), 'steps': state.get('steps', []),
+                                       'cause': state.get('cause'), 'steps': state.get('steps', []), 'advisor': state.get('advisor'),
                                        'at': time.time()})
     except Exception:
         pass
@@ -212,10 +243,11 @@ async def _screenshot(session):
         return None
 
 
-async def heal(session, kind, *, force=False):
+async def heal(session, kind, *, force=False, advisor=True, advisor_key=None):
     """确保 kind 对应的页面可用；必要时逐级自愈。返回检查结果（含 healed_by、exhausted）。
 
-    force：暂停期间的定时自愈与环境检查自己控制间隔，不受执行中的冷却限制。"""
+    force：暂停期间的定时自愈与环境检查自己控制间隔，不受执行中的冷却限制。
+    advisor：固定招数用尽后是否请恢复顾问（环境检查传 False：诊断不调模型、不点击）；advisor_key：同一次暂停只请一次（暂停期间自愈传入）。"""
     url = PAGES[kind][0]
     # 刚打开的页面可能还在正常加载：先等它画好再判断，免得把“正在加载”当成“卡住”去刷新。
     state = await _settle(session, kind)
@@ -254,6 +286,8 @@ async def heal(session, kind, *, force=False):
     try:
         await _reset_tabs(session, url)
         state = await _settle(session, kind)
+    except PlatformRiskNotice:
+        raise  # 平台风险提示已即停（stop_for_risk_notice），不能吞成“重置失败”接着自愈
     except Exception as exc:
         state = {'healthy': False, 'reason': 'tab_reset_failed', 'needs_admin': False, 'has_draft': False, 'error': type(exc).__name__}
     if state['healthy']:
@@ -270,6 +304,8 @@ async def heal(session, kind, *, force=False):
     steps.append('menu_entry')
     try:
         state = await _menu_entry(session, kind)
+    except PlatformRiskNotice:
+        raise
     except Exception as exc:
         state = {'healthy': False, 'reason': 'menu_entry_failed', 'needs_admin': False, 'has_draft': False, 'error': type(exc).__name__}
     if state['healthy']:
@@ -281,11 +317,55 @@ async def heal(session, kind, *, force=False):
         state = {**state, 'steps': steps}
         _record(session, kind, state, 'needs_admin')
         return state
+    # 11-28 第四批 A：固定招数用尽，请恢复顾问看结构快照选一步只读导航（登录、验证、风险提示、草稿时它不介入；每次 3 步、每天 6 次）。
+    from . import page_advisor
+    from .sourcing import SourcingError
+    try:
+        advice = await page_advisor.run_advisor(getattr(session, 'manager', None), session, kind, cause=cause, incident_key=advisor_key) if advisor else None
+    except SourcingError:
+        raise  # 页面操作预算用完、任务被接管：交给调用方按原因处理
+    except PlatformRiskNotice:
+        raise
+    except Exception as exc:
+        advice = None
+        log('state', type='page_health', kind=kind, step='advisor_failed', error_type=type(exc).__name__)
+    info = None
+    if advice is not None:
+        if advice['steps']:
+            steps.append('advisor')
+        if advice['healthy'] and not advice['steps']:
+            # 顾问先看一眼时页面已经正常：没有请它处理，也不算一次，不发“顾问已让页面恢复”的事件。
+            log('state', type='page_health', kind=kind, step='healed', healed_by='recheck', reason=cause)
+            _record(session, kind, advice['state'], 'healed')
+            return {**advice['state'], 'healed_by': 'recheck', 'steps': steps}
+        if advice['healthy']:
+            log('state', type='page_health', kind=kind, step='healed', healed_by='advisor', reason=cause)
+            _record(session, kind, advice['state'], 'healed')
+            _event(session, '页面恢复顾问已让 BOSS ' + NAMES[kind] + '恢复正常（' + '、'.join(page_advisor.action_text(s['action']) for s in advice['steps']) + '）；只做了只读导航，未输入、未发送任何消息')
+            return {**advice['state'], 'healed_by': 'advisor', 'steps': steps}
+        if advice['state'].get('needs_admin'):
+            state = {**advice['state'], 'steps': steps}
+            log('state', type='page_health', kind=kind, step='needs_admin', reason=state['reason'])
+            _record(session, kind, state, 'needs_admin')
+            return state
+        state = advice['state']
+        info = {'outcome': advice['outcome'], 'reason': advice['reason'], 'summary': advice['summary']}
+        if advice['counted']:_event(session, '页面恢复顾问未能恢复 BOSS ' + NAMES[kind] + '：' + (advice['reason'] or '没有给出判断') + '；按原规则处理，待办里附有它的判断和页面结构摘要')
     session._page_health_exhausted_at = time.time()
-    state = {**state, 'exhausted': True, 'cause': cause, 'steps': steps, 'screenshot': await _screenshot(session)}
+    state = {**state, 'exhausted': True, 'cause': cause, 'steps': steps, 'screenshot': await _screenshot(session), **({'advisor': info} if info else {})}
     log('state', type='page_health', kind=kind, step='exhausted', reason=state['reason'], cause=cause)
     _record(session, kind, state, 'exhausted')
     return state
+
+
+def _event(session, message):
+    manager, job = getattr(session, 'manager', None), getattr(session, 'job', None)
+    if job is None or not callable(getattr(manager, 'event', None)):
+        return
+    try:
+        manager.event(job, 'step', message)
+    except Exception:
+        pass
 
 
 def kind_of(url):
@@ -294,9 +374,9 @@ def kind_of(url):
 
 
 NAMES = {'chat': '沟通页', 'recommend': '推荐牛人页'}
-HEALED_BY = {'reload': '刷新', 'tab_reset': '重新打开标签页', 'menu_entry': '从左侧菜单进入'}
+HEALED_BY = {'reload': '刷新', 'tab_reset': '重新打开标签页', 'menu_entry': '从左侧菜单进入', 'advisor': '恢复顾问选择导航', 'recheck': '再次检查'}
 REASON_TEXT = {'loading_stuck': '一直停在“加载中”', 'content_missing': '内容没出来（停在启动页或空白）', 'wrong_page': '没有停在该页',
-               'login_required': '登录已失效', 'verification_required': '平台要求验证', 'draft_present': '输入框里有没发出去的文字',
+               'login_required': '登录已失效', 'verification_required': '平台要求验证', 'platform_risk_notice': '平台出现风险提示', 'draft_present': '输入框里有没发出去的文字',
                'unreadable': '页面读不到', 'tab_reset_failed': '重新打开标签页失败', 'menu_missing': '另一页上找不到左侧菜单入口',
                'menu_not_unique': '左侧菜单入口不唯一，没有点', 'timed_out': '检查超时（超过时间预算），已停止检查', 'cooling_down': '刚自动处理过，冷却中', 'menu_obscured': '左侧菜单入口被遮挡，没有点', 'menu_entry_failed': '从菜单进入失败'}
 
@@ -311,7 +391,7 @@ async def check_pages(session):
     results = []
     for kind in ('chat', 'recommend'):
         try:
-            state = await asyncio.wait_for(heal(session, kind, force=True), PAGE_CHECK_SECONDS)
+            state = await asyncio.wait_for(heal(session, kind, force=True, advisor=False), PAGE_CHECK_SECONDS)
         except asyncio.TimeoutError:
             log('state', type='page_health', kind=kind, step='check_timed_out', seconds=PAGE_CHECK_SECONDS)
             results.append({'kind': kind, 'healthy': False, 'reason': 'timed_out', 'needs_admin': False, 'has_draft': False})
@@ -327,7 +407,7 @@ async def check_pages(session):
 def done_steps(steps):
     """把实际做过的自愈步骤写成“自动刷新 2 次、重新打开标签页 1 次……”；没有记录时返回空串。"""
     steps = list(steps or [])
-    parts = [text + ' ' + str(steps.count(step)) + ' 次' for step, text in (('reload', '刷新'), ('tab_reset', '重新打开标签页'), ('menu_entry', '从左侧菜单重新进入')) if step in steps]
+    parts = [text + ' ' + str(steps.count(step)) + ' 次' for step, text in (('reload', '刷新'), ('tab_reset', '重新打开标签页'), ('menu_entry', '从左侧菜单重新进入'), ('advisor', '请恢复顾问看页面结构处理')) if step in steps]
     return '自动' + '、'.join(parts) if parts else ''
 
 
@@ -345,5 +425,5 @@ def describe(results):
             done = '已' + (done_steps(r.get('steps')) or '自动处理') + '，仍未恢复' if r.get('exhausted') else '自动处理未完成'
             stuck = REASON_TEXT.get(r.get('cause') or r.get('reason'), str(r.get('cause') or r.get('reason')))
             last = '' if not r.get('cause') or r.get('cause') == r.get('reason') else '（最后一步：' + REASON_TEXT.get(r.get('reason'), str(r.get('reason'))) + '）'
-            parts.append(name + '不正常：' + stuck + '；' + done + last + '。请打开执行浏览器（http://127.0.0.1:6080）查看')
+            parts.append(name + '不正常：' + stuck + '；' + done + last + '。请打开执行浏览器（' + _view_url() + '）查看')
     return '；'.join(parts)

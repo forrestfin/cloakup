@@ -96,9 +96,10 @@ def local_brief(case, candidate):
     return brief
 
 
-def next_step(candidate):
+def next_step(candidate, platform: str = 'boss'):
     """A bounded conversation state machine, driven by actual new replies."""
-    from .boss_resume import is_permission_text
+    from .sourcing_platform import adapter_for
+    is_permission_text = adapter_for(platform).resume.is_permission_text
     incoming = [m for m in candidate.get('inbox', []) if not m.get('platform_control') and not is_permission_text(m.get('text',''))]
     if not incoming:
         return {'action':'wait','reason':'尚无新回复，不连续催促'}

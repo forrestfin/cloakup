@@ -329,7 +329,7 @@ def test_source_change_invalidates_only_that_job(setup):
 def test_runtime_change_invalidates_all(setup,monkeypatch):
     from cloakup import agent_workspace
     lab,m,t,c=setup;other=two_jobs(lab,m,t,c);publish_validated(lab,t)
-    monkeypatch.setattr(agent_workspace,'runtime_signature',lambda:'new-runtime')
+    monkeypatch.setattr(agent_workspace,'runtime_signature',lambda platform='boss':'new-runtime')
     assert validated_cases(lab.db,t['id'])==set()
     with pytest.raises(ValueError,match='执行代码') as raised:assert_release_ready(m,t['id'])
     assert raised.value.code=='release_changed' and other
@@ -348,7 +348,7 @@ async def test_validation_record_carries_its_coverage(setup):
     lab,m,t,c=setup;other=two_jobs(lab,m,t,c);draft=lab.draft(t['id'],{})
     record=lab.start_test(t['id'],{'draft_id':draft['id'],'mode':'validate'})
     assert record['covered']==coverage(draft['bundle']) and record['case_ids']==[c['id'],other['id']]
-    assert set(record['covered'])=={'runtime','task','sources'} and set(record['covered']['sources'])=={c['id'],other['id']}
+    assert set(record['covered'])=={'runtime','task','sources','inputs','wording'} and set(record['covered']['sources'])=={c['id'],other['id']}
 
 
 @pytest.mark.parametrize('name,change',[
@@ -405,3 +405,519 @@ def test_known_fact_question_matches_a_place_fact(monkeypatch,value,question):
     monkeypatch.setattr(aw,'case_for',lambda bundle,cid:{'confirmed_facts':[{'kind':'work_arrangement','value':value,'status':'confirmed'}]})
     known=[f for f in default_fixtures({'sources':[{'case_id':'c1'}]}) if f['id']=='c1:known_fact']
     assert [m['text'] for m in known[0]['messages']]==[value,question] and known[0]['expected_routes']==['answer']
+
+
+# ---- 11-28 第二批 A：代码更新后自动验收与发布。11-28 一天手动发布 6 次；9 次服务重启里 7 次因 release_changed 没能自动恢复。 ----
+def _auto_release(setup,monkeypatch,*,actor='system',reason='auto_resume_failed:release_changed',outcomes=None,error=None):
+    """生效版本已验收发布，之后只换了执行代码；验收、环境检查、启动都是假的。返回 (lab, manager, task, case, calls)。"""
+    import types
+    import cloakup.agent_workspace as aw
+    import cloakup.workbench as web
+    from cloakup.workbench import Workbench
+    lab,m,t,c=setup;publish_validated(lab,t)
+    m.account_execution.set_task(t['id'],[c['id']],'paused',actor=actor,reason=reason)
+    original=aw.runtime_files
+    monkeypatch.setattr(aw,'runtime_files',lambda platform='boss':{**original(platform),'autopilot.py':'new-code'})
+    calls={'validate':0,'starts':[],'events':[],'environment':[],'sleeps':[]}
+    async def simulate(bundle,fixtures,client,root,disclosure):
+        calls['validate']+=1
+        if error:raise error
+        failed=set(outcomes or ())
+        rows=[{'fixture_id':f['id'],'passed':f['id'] not in failed,'expected_routes':f['expected_routes'],'actual_route':'continue','harness_trace':{'runtime':'deepseek-harness'}} for f in fixtures]
+        return {'passed':not failed,'real_writes':0,'outcomes':rows}
+    monkeypatch.setattr(aw,'simulate_bundle',simulate)
+    async def no_sleep(seconds):calls['sleeps'].append(seconds)
+    monkeypatch.setattr(web,'backoff_sleep',no_sleep)
+    m.preflight_task=None;m.latest_readiness=lambda:{'executor_current':True}
+    m.runner_event=lambda job,message:calls['events'].append(message)
+    async def start(tid,*,actor='admin',reason='start_or_resume'):
+        Workbench._check_startable(m,tid)  # 与真实启动同一前置检查：发布验收、环境核验
+        calls['starts'].append((tid,actor,reason));m.account_execution.set_task(tid,[c['id']],'running',actor=actor,reason=reason);return {'id':'run'}
+    m.start_account_task=start
+    for name in ('request_auto_release','auto_release','_auto_release_environment','_await_release_test','account_task_action','resume_blocker'):
+        setattr(m,name,types.MethodType(getattr(Workbench,name),m))
+    return lab,m,t,c,calls
+
+
+def _todos(m,kind):
+    from cloakup.attention import AttentionStore
+    return [x for x in AttentionStore(m.db).reconcile([],m.cases.list()) if x['kind']==kind and x['status']!='resolved']
+
+
+async def test_code_only_change_is_validated_published_and_resumed_by_the_system(setup,monkeypatch):
+    # 11-28 一天手动发布 6 次：内容没变、只换了执行代码时，系统自己走草案 → 完整验收 → 发布 → 恢复任务
+    from cloakup.agent_workspace import assert_release_ready,StartBlocked
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch)
+    with pytest.raises(StartBlocked) as raised:assert_release_ready(m,t['id'])
+    assert raised.value.code=='release_changed'
+    before=lab.db.get('agent_release',t['id'])
+    assert m.request_auto_release(t['id'],'service_restart') is True
+    assert m.request_auto_release(t['id'],'service_restart') is True  # 同一任务同时只有一个流程
+    await m.auto_release_flows[t['id']]
+    assert calls['validate']==1 and calls['starts']==[(t['id'],'system','auto_release_after_code_change')]
+    release=lab.db.get('agent_release',t['id'])
+    assert release['revision']==before['revision']+1 and release['validation']=='passed' and assert_release_ready(m,t['id']) is None
+    version=lab.db.get('agent_bundle',release['version_id']);test=lab.db.get('agent_test',release['test_id'])
+    assert version['bundle']==lab.db.get('agent_bundle',before['version_id'])['bundle'] and test['mode']=='validate' and test['draft_id']
+    record=lab.db.get('auto_release',t['id'])
+    assert record['result']=='published' and record['attempts']==1
+    assert any('代码更新后系统开始自动验收' in e for e in calls['events']) and any('自动验收通过并已发布' in e for e in calls['events'])
+    assert not _todos(m,'auto_release_failed') and not _todos(m,'execution')
+    # 已为这份代码发布过：不再重复发起
+    assert m.request_auto_release(t['id'],'executor_watch') is False
+
+
+# 11-28 二批终审：conversation_semantics.py、decision_runtime.py、autonomy.py 里也有给候选人的话术和提示词，改了同样不自动发布（content_changed）。
+@pytest.mark.parametrize('change',['goal','model','plan','jd','prompts.py','greeting_policy.py','communication_policy.py','conversation_semantics.py','decision_runtime.py','autonomy.py'])
+async def test_any_content_difference_is_never_auto_published(setup,monkeypatch,change):
+    # 11-28：内容（任务设置、模型、参考计划、JD）哪怕一处与生效版本不同，都不自动发布，照旧交给管理员
+    import cloakup.agent_workspace as aw
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch)
+    if change=='goal':
+        task=m.definitions.get(t['id']);task['config']['goal']='未发布的新目标';lab.db.put('task',t['id'],task)
+    elif change=='model':
+        inputs=aw.runtime_inputs;monkeypatch.setattr(aw,'runtime_inputs',lambda platform='boss':{**inputs(platform),'model':'another-model'})
+    elif change=='plan':
+        lab.db.put('plan','p'*32,{'id':'p'*32,'task_id':t['id'],'plan':{'steps':['新计划'],'success_criteria':['x'],'risks':['y']},'at':9e9})
+    elif change=='jd':
+        case=lab.db.get('case',c['id']);case['job']['snapshot']['requirements']='改过的 JD';lab.db.put('case',c['id'],case)
+    else:
+        # 修正 1（裁定）：提示词、招呼语规则、沟通策略的代码决定候选人看到的话，算内容；新话术须管理员确认原文
+        files=aw.runtime_files;monkeypatch.setattr(aw,'runtime_files',lambda platform='boss':{**files(platform),change:'new-wording'})
+    before=lab.db.get('agent_release',t['id'])
+    assert m.request_auto_release(t['id'],'service_restart') is False
+    assert calls['validate']==0 and calls['starts']==[] and lab.db.get('agent_release',t['id'])==before
+    assert lab.db.get('auto_release',t['id'])['result']=='content_changed'
+    [todo]=_todos(m,'execution')
+    assert '没有自动验收发布' in todo['detail'] and not _todos(m,'auto_release_failed')
+    assert any('系统没有自动验收发布' in e for e in calls['events'])
+
+
+async def test_admin_confirmed_faq_already_live_is_republished_unchanged(setup,monkeypatch):
+    # 11-28：管理员补答的 FAQ 已在生效版本里（faq_answers 换绑），运行时就按它回答；重建草案与生效版本一致，可以自动发布，发布后 FAQ 不变
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch)
+    entry={'question':'结算周期','answer':'按月结算。','variants':[],'enabled':True}
+    edit_release(lab,t,lambda b:b['sources'][0]['faq'].append(entry))
+    assert m.request_auto_release(t['id'],'service_restart') is True
+    await m.auto_release_flows[t['id']]
+    release=lab.db.get('agent_release',t['id'])
+    assert entry in lab.db.get('agent_bundle',release['version_id'])['bundle']['sources'][0]['faq'] and entry in m.cases.load(c['id'])['faq']
+    assert calls['starts']==[(t['id'],'system','auto_release_after_code_change')]
+
+
+async def test_failed_scenario_stops_without_publishing_or_retrying(setup,monkeypatch):
+    # 11-28：验收有场景失败就不发布、不重试，待办列出失败的场景
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch,outcomes=[setup[3]['id']+':salary_boundary'])
+    before=lab.db.get('agent_release',t['id'])
+    assert m.request_auto_release(t['id'],'service_restart') is True
+    await m.auto_release_flows[t['id']]
+    assert calls['validate']==1 and calls['starts']==[] and lab.db.get('agent_release',t['id'])==before
+    record=lab.db.get('auto_release',t['id'])
+    assert record['result']=='validation_failed' and record['attempts']==1 and record['failed_scenarios']
+    [todo]=_todos(m,'auto_release_failed')
+    assert 'salary_boundary' in todo['detail'] and '招聘顾问' in todo['detail'] and todo['task_id']==t['id']
+    assert any('代码更新后自动验收未通过' in e for e in calls['events'])
+    assert m.request_auto_release(t['id'],'page_heal') is False and calls['validate']==1
+    from cloakup.attention import AUTO_CLOSE_ONLY
+    assert 'auto_release_failed' in AUTO_CLOSE_ONLY
+
+
+async def test_two_attempts_per_runtime_signature_even_across_a_service_restart(setup,monkeypatch):
+    # 11-28：验收中途出错算一次；同一份执行代码最多自动尝试 2 次，服务重启不清零，第 3 次不再尝试
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch,error=RuntimeError('gateway down'))
+    assert m.request_auto_release(t['id'],'service_restart') is True
+    await m.auto_release_flows[t['id']]
+    record=lab.db.get('auto_release',t['id'])
+    assert calls['validate']==2 and len(calls['sleeps'])==1 and record['result']=='failed' and record['attempts']==2
+    [todo]=_todos(m,'auto_release_failed');assert '2' in todo['detail']
+    m.auto_release_flows={}  # 模拟服务重启：内存里的流程没了，尝试记录还在
+    assert m.request_auto_release(t['id'],'service_restart') is False and calls['validate']==2
+    # 管理员按原流程手动验收发布后，待办自动关闭
+    draft=lab.draft(t['id'],{});test=passing_test(lab,draft)
+    lab.publish(t['id'],{'draft_id':draft['id'],'expected_revision':draft['revision'],'test_id':test['id']})
+    m.account_execution.set_task(t['id'],[c['id']],'running',actor='admin',reason='start_or_resume')
+    assert not _todos(m,'auto_release_failed')
+
+
+@pytest.mark.parametrize('actor,reason',[('admin','manual'),('system','platform_risk_notice')])
+async def test_admin_paused_and_risk_paused_tasks_are_published_for_but_never_resumed(setup,monkeypatch,actor,reason):
+    # 11-28：管理员手动暂停、平台风险提示暂停的任务，自动发布后也不由系统恢复
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch,actor=actor,reason=reason)
+    assert m.request_auto_release(t['id'],'page_heal') is True
+    await m.auto_release_flows[t['id']]
+    member=m.account_execution.members()[0]
+    assert calls['starts']==[] and member['status']=='paused' and member['history'][-1]['reason']==reason
+    assert lab.db.get('auto_release',t['id'])['result']=='published'
+
+
+async def test_admin_resume_hitting_release_changed_starts_the_flow_and_resumes_that_task(setup,monkeypatch):
+    # 11-28：管理员点“继续”遇到 release_changed：系统发起自动验收发布，通过后恢复这个任务
+    from cloakup.agent_workspace import StartBlocked
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch,actor='admin',reason='manual')
+    with pytest.raises(StartBlocked,match='系统已自动开始重新验收并发布'):await m.account_task_action(t['id'],{'action':'resume'})
+    await m.auto_release_flows[t['id']]
+    assert calls['starts']==[(t['id'],'system','auto_release_after_code_change')]
+
+
+async def test_page_heal_precondition_triggers_the_flow(setup,monkeypatch):
+    # 11-28：页面自愈恢复前查到 release_changed：发起自动验收发布（页面自愈下次检查再恢复任务）
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch,reason='selection_blocked:page')
+    assert '执行代码' in m.resume_blocker(t['id'])
+    await m.auto_release_flows[t['id']]
+    assert lab.db.get('auto_release',t['id'])['result']=='published' and calls['starts']==[] and m.resume_blocker(t['id']) is None
+
+
+async def test_failed_quick_test_is_retried_once_with_retry_failed(setup,monkeypatch):
+    # 11-28：发布后环境快速测试不通过，按管理员流程用 retry_failed 再跑一次
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch)
+    state={'current':False}
+    m.latest_readiness=lambda:{'executor_current':state['current']}
+    async def test_environment(body=None):
+        calls['environment'].append(body);state['current']=bool(body and body.get('retry_failed'))
+    m.test_environment=test_environment
+    async def finished():pass
+    m.preflight_finished=finished
+    assert m.request_auto_release(t['id'],'service_restart') is True
+    await m.auto_release_flows[t['id']]
+    assert calls['environment']==[None,{'retry_failed':True}] and calls['starts']==[(t['id'],'system','auto_release_after_code_change')]
+
+
+async def test_task_resumed_after_auto_release_starts_with_a_read_only_round(setup,monkeypatch):
+    # 11-28 第二批 A：自动发布后恢复的任务与看护重启一样，第一轮只读核对原会话（不回复、不首聊）
+    import types
+    from cloakup.workbench import Workbench
+    lab,m,t,c=setup;publish_validated(lab,t)
+    runner={'id':'r'*32,'account_runner':True,'params':{}}
+    m.preflight_task=None;m.latest_readiness=lambda:{'executor_current':True};m.busy=lambda:runner;m.jobs={};m.persist=lambda job:None
+    m.inherit_selection_recovery=types.MethodType(Workbench.inherit_selection_recovery,m)
+    await Workbench.start_account_task(m,t['id'],actor='system',reason='auto_release_after_code_change')
+    assert runner['restart_readonly']==[c['id']] and m.account_execution.members()[0]['history'][-1]['reason']=='auto_release_after_code_change'
+
+
+async def test_task_left_waiting_by_a_failed_flow_is_retried_for_new_code_after_restart(setup,monkeypatch):
+    # 修正 1：上一份代码自动验收没过（validation_failed），修好代码重建后，任务停在 auto_resume_failed:release_changed，没有任何触发点；启动时补发起
+    from cloakup.workbench import Workbench
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch)
+    lab.db.put('auto_release',t['id'],{'id':t['id'],'runtime':'previous-code','attempts':1,'result':'validation_failed'})
+    m.release_resume=[t['id']]
+    assert await Workbench.resume_release_waiting(m,delay=0)==[t['id']]
+    await m.auto_release_flows[t['id']]
+    record=lab.db.get('auto_release',t['id'])
+    assert record['result']=='published' and record['attempts']==1 and calls['starts']==[(t['id'],'system','auto_release_after_code_change')]
+
+
+async def test_flow_interrupted_by_a_restart_is_continued_and_counts_as_one_attempt(setup,monkeypatch):
+    # 修正 1：流程进行中服务又重建，记录停在 running；新进程里它不算在进行，接着做，被打断的那次算一次
+    from cloakup.agent_workspace import runtime_signature
+    from cloakup.workbench import Workbench
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch,actor='system',reason='auto_restart_exhausted')
+    member=m.account_execution.members()[0];member['auto_restart']={'exhausted':'release_changed'};lab.db.put('account_task',t['id'],member)
+    lab.db.put('auto_release',t['id'],{'id':t['id'],'runtime':runtime_signature(),'attempts':1,'result':'running','stage':'validate','updated_at':1})
+    m.release_resume=[t['id']]
+    assert await Workbench.resume_release_waiting(m,delay=0)==[t['id']]
+    await m.auto_release_flows[t['id']]
+    record=lab.db.get('auto_release',t['id'])
+    assert record['result']=='published' and record['attempts']==2 and calls['starts']==[(t['id'],'system','auto_release_after_code_change')]
+    # 被打断的那次也到了第 2 次时：不再尝试
+    lab.db.put('auto_release',t['id'],{**record,'result':'running'});m.auto_release_flows={}
+    m.account_execution.set_task(t['id'],[c['id']],'paused',actor='system',reason='auto_resume_failed:release_changed')
+    assert await Workbench.resume_release_waiting(m,delay=0)==[]
+
+
+async def test_only_tasks_still_waiting_for_the_release_are_handed_over_at_startup(setup,monkeypatch):
+    # 修正 1：启动后等待期间管理员动过任务（手动暂停），不再发起
+    from cloakup.workbench import Workbench
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch)
+    m.release_resume=[t['id']]
+    m.account_execution.set_task(t['id'],[c['id']],'paused',actor='admin',reason='manual')
+    assert await Workbench.resume_release_waiting(m,delay=0)==[] and not getattr(m,'auto_release_flows',{})
+
+
+async def test_risk_notice_during_a_release_wait_keeps_the_task_paused_after_the_flow_publishes(setup,monkeypatch):
+    # 11-28 二批终审：等自动发布（auto_resume_failed:release_changed）时出现平台风险提示，原来不改暂停原因，发布后被系统恢复。
+    # 现在：风险提示把它改成 platform_risk_notice 暂停；发布后任务仍暂停、待办保留；管理员恢复当天不首聊。
+    from cloakup.workbench import Workbench
+    from cloakup.autopilot import risk_notice_holds_outreach
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch)
+    m.event=lambda job,kind,message:None;m.persist=lambda job:None
+    Workbench.platform_risk_stop(m,{'id':'r'*32},'操作过于频繁')
+    member=m.account_execution.members()[0]
+    assert member['history'][-1]['reason']=='platform_risk_notice'
+    m.request_auto_release(t['id'],'page_heal')
+    if t['id'] in getattr(m,'auto_release_flows',{}):await m.auto_release_flows[t['id']]
+    member=m.account_execution.members()[0]
+    assert calls['starts']==[] and member['status']=='paused' and member['history'][-1]['reason']=='platform_risk_notice'
+    assert _todos(m,'platform_risk_notice')
+    m.account_execution.set_task(t['id'],[c['id']],'running',actor='admin',reason='start_or_resume')
+    assert risk_notice_holds_outreach(m.account_execution.members()[0])
+
+
+async def test_unacknowledged_risk_notice_blocks_every_system_resume(setup,monkeypatch):
+    # 11-28 二批终审：纵深防御。成员记录上的风险提示晚于管理员最后一次恢复时，任何系统恢复（自动发布、页面恢复、启动交接、看护、重启恢复）都拒绝。
+    import time as _t
+    from cloakup.agent_workspace import StartBlocked
+    from cloakup.workbench import Workbench
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch)
+    member=m.account_execution.members()[0];_t.sleep(0.01);member['platform_risk']={'text':'操作过于频繁','at':_t.time(),'idle':True};lab.db.put('account_task',t['id'],member)
+    assert m.request_auto_release(t['id'],'service_restart') is True
+    await m.auto_release_flows[t['id']]
+    assert calls['starts']==[] and m.account_execution.members()[0]['status']=='paused'
+    assert '风险提示' in m.resume_blocker(t['id'])
+    m.busy=lambda:None;m.preflight_task=None
+    with pytest.raises(StartBlocked) as raised:await Workbench.start_account_task(m,t['id'],actor='system',reason='page_recovered')
+    assert raised.value.code=='platform_risk_notice' and m.account_execution.members()[0]['status']=='paused'
+    # 管理员恢复之后（晚于提示），系统恢复照常
+    _t.sleep(0.01);m.account_execution.set_task(t['id'],[c['id']],'running',actor='admin',reason='start_or_resume')
+    m.account_execution.set_task(t['id'],[c['id']],'paused',actor='system',reason='auto_resume_failed:release_changed')
+    from cloakup.attention import risk_unacknowledged
+    assert not risk_unacknowledged(m.account_execution.members()[0])
+
+
+async def test_auto_release_failed_todo_is_the_only_todo_and_closes_once_a_passing_release_exists(setup,monkeypatch):
+    # 11-28 二批终审：自动验收没过时原来同时出“服务重启后任务未自动恢复”和“代码更新后自动验收未通过”两条同因待办；
+    # 管理员手动发布后，任务没恢复前待办一直不关。现在只出一条；当前代码有通过验收的发布就关闭，并在剩下的待办里写明请点继续。
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch,outcomes=[setup[3]['id']+':salary_boundary'])
+    assert m.request_auto_release(t['id'],'service_restart') is True
+    await m.auto_release_flows[t['id']]
+    [todo]=_todos(m,'auto_release_failed')
+    assert not _todos(m,'execution') and '点继续' in todo['detail']
+    draft=lab.draft(t['id'],{});test=passing_test(lab,draft)
+    lab.publish(t['id'],{'draft_id':draft['id'],'expected_revision':draft['revision'],'test_id':test['id']})
+    assert m.account_execution.members()[0]['status']=='paused' and not _todos(m,'auto_release_failed')
+    [left]=_todos(m,'execution')
+    assert '已有通过验收的发布' in left['detail'] and '点继续' in left['detail']
+
+
+@pytest.mark.parametrize('status',['stopped','completed'])
+async def test_auto_release_failed_todo_is_skipped_for_stopped_or_completed_tasks(setup,monkeypatch,status):
+    # 11-28 二批终审：已停止或已完成的任务不会再恢复，待办关不掉，不出。
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch,outcomes=[setup[3]['id']+':salary_boundary'])
+    assert m.request_auto_release(t['id'],'service_restart') is True
+    await m.auto_release_flows[t['id']]
+    m.account_execution.set_task(t['id'],[c['id']],status,actor='admin',reason='manual')
+    assert not _todos(m,'auto_release_failed')
+
+
+def test_adopting_a_selector_override_keeps_the_release_valid(setup,monkeypatch):
+    # 修正轮 1（控制方裁定）：自动换用读取类页面定位不进发布签名——换用后各岗位照常可发送、验收状态不变；带着替换记录重启后发布仍然有效。
+    import cloakup.agent_workspace as aw
+    from cloakup import boss_selectors as bs
+    monkeypatch.setattr(bs,'OVERRIDES',{})
+    lab,m,t,c=setup;publish_validated(lab,t);m.account_execution.set_task(t['id'],[c['id']],'running')
+    before=aw.validation_state(m.db,t['id']);state=m.account_execution.availability(c['id']);sig=aw.runtime_signature();inputs=aw.runtime_inputs()
+    monkeypatch.setitem(bs.OVERRIDES,'jobs.row','ul.job-list-v3 > li.job-card')  # 本进程内换用（与 candidate_round 换用时相同）
+    assert aw.runtime_signature()==sig and aw.runtime_inputs()==inputs and 'selectors' not in aw.coverage(lab.db.get('agent_bundle',lab.db.get('agent_release',t['id'])['version_id'])['bundle'])
+    assert aw.validation_state(m.db,t['id'])==before and before[2] is True
+    assert m.account_execution.availability(c['id'])==state and m.account_execution.can_send(c['id'])==bool(state and state['allowed'])
+    assert (state or {}).get('state')!='job_not_validated'
+    # 模拟重启：替换记录在库里，启动时读回
+    m.db.put(bs.OVERRIDE_KIND,'jobs.row',{'id':'jobs.row','name':'jobs.row','original':bs.REGISTRY['jobs.row']['selector'],'old':bs.REGISTRY['jobs.row']['selector'],'new':'ul.job-list-v3 > li.job-card','at':1})
+    bs.OVERRIDES.clear();assert bs.load_overrides(m.db)=={'jobs.row':'ul.job-list-v3 > li.job-card'}
+    assert assert_release_ready(m,t['id']) is None and aw.runtime_only_change(m,t['id']) is None
+    bs.OVERRIDES.clear();bs.rebind()
+
+
+# 11-28 猎聘第 1 批 Task 7：发布签名按平台拆分（共用文件 + 本平台文件），改一个网站的适配不使另一个网站的已发布版本失效。
+OLD_32=('agent_workspace.py','conversation_semantics.py','decision_runtime.py','autonomy.py','communication_policy.py','action_gateway.py','workbench.py','task_policy.py','account_execution.py','facts.py','faq.py','task_planning.py','prompts.py','browser.py','boss_chat.py','autopilot.py','selection_recovery.py','browser_diagnostics.py','dom_reader.py','executor_check.py','platform.py','scenario_workspace.py','harness_runtime.py','greeting_policy.py','frame_actions.py','boss_contact.py','boss_recommend.py','job_sourcing.py','screening.py','job_quota.py','boss_selectors.py','page_advisor.py')
+
+
+@pytest.fixture
+def platform_signatures():
+    import cloakup.agent_workspace as aw
+    aw.runtime_files.cache_clear()
+    boss,liepin=aw.runtime_signature('boss'),aw.runtime_signature('liepin')
+    yield aw,boss,liepin
+    aw.runtime_files.cache_clear()
+
+
+def fake_change(filename,monkeypatch):
+    import cloakup.agent_workspace as aw
+    original=Path.read_bytes
+    monkeypatch.setattr(Path,'read_bytes',lambda path:original(path)+b'\n# changed' if path.name==filename else original(path))
+    aw.runtime_files.cache_clear()  # 哈希按进程缓存：模拟“换代码后重启”
+
+
+def test_boss_runtime_files_are_old_set_plus_new(platform_signatures):
+    aw=platform_signatures[0]
+    assert len(OLD_32)==32 and set(aw.runtime_files('boss'))==set(OLD_32)|{'sourcing_platform.py','boss_adapter.py','boss_access.py','contact_filter.py','outreach_level.py'}  # 12-01 3a 任务 7：contact_filter 进共用签名；12-02 3b 任务 8：outreach_level（首聊额度级别，job_quota 用它算上限）进共用签名
+    # 11-29 猎聘第 2 批 Task 9（A7，修正轮 1 R2）：猎聘签名里的 BOSS 文件是 liepin_* 导入闭包里的 boss_chat 及它导入的 boss_contact、boss_selectors。
+    assert set(aw.runtime_files())==set(aw.runtime_files('boss')) and {n for n in aw.runtime_files('liepin') if n.startswith('boss_')}>={'boss_chat.py','boss_contact.py','boss_selectors.py'}
+
+
+def test_liepin_signature_ignores_boss_files(platform_signatures,monkeypatch):
+    aw,BOSS_BEFORE,LIEPIN_BEFORE=platform_signatures
+    # Task 9（A7／R2）起 boss_chat 及其导入的 boss_contact、boss_selectors 也签进猎聘，这里换成只属于 BOSS 的 boss_adapter.py。
+    before=aw.runtime_signature('liepin');fake_change('boss_adapter.py',monkeypatch)
+    assert aw.runtime_signature('liepin')==before==LIEPIN_BEFORE and aw.runtime_signature('boss')!=BOSS_BEFORE
+
+
+def test_liepin_signature_isolated(platform_signatures,monkeypatch):
+    # 11-29 猎聘第 2 批 Task 9：改猎聘页面模块只使猎聘的已发布版本失效，BOSS 签名不变；改 boss_chat.py 两边都变（liepin_chat 复用它）。
+    aw,BOSS_BEFORE,LIEPIN_BEFORE=platform_signatures
+    assert set(aw.runtime_files('liepin'))>=set(aw.SHARED_RUNTIME_FILES)|{'liepin_adapter.py','liepin_access.py','liepin_chat.py','liepin_jobs.py','liepin_readonly.py','liepin_selectors.py','boss_chat.py','boss_contact.py','boss_selectors.py'}
+    fake_change('liepin_chat.py',monkeypatch)
+    assert aw.runtime_signature('boss')==BOSS_BEFORE and aw.runtime_signature('liepin')!=LIEPIN_BEFORE
+    monkeypatch.undo();fake_change('boss_chat.py',monkeypatch)
+    assert aw.runtime_signature('boss')!=BOSS_BEFORE and aw.runtime_signature('liepin')!=LIEPIN_BEFORE
+
+
+def test_liepin_platform_imports_are_signed():
+    # A7 守卫（修正轮 1 R2 改为传递闭包）：从 liepin_* 出发，沿“导入了平台文件（任何平台登记过的页面模块、boss_*／liepin_*）”一路走下去，
+    # 闭包里的平台文件都必须在猎聘的登记里（或共用登记里）；否则改它不会使猎聘的已发布版本失效。
+    import ast
+    import cloakup.agent_workspace as aw
+    root=Path(aw.__file__).parent
+    platform_files={n for files in aw.PLATFORM_RUNTIME_FILES.values() for n in files}
+    signed=set(aw.PLATFORM_RUNTIME_FILES['liepin'])|set(aw.SHARED_RUNTIME_FILES)
+    def imports(name):
+        found=set()
+        for node in ast.walk(ast.parse((root/name).read_text(encoding='utf-8'))):
+            if isinstance(node,ast.ImportFrom) and node.level==1:found|={node.module+'.py'} if node.module else {a.name+'.py' for a in node.names}
+            elif isinstance(node,ast.ImportFrom) and node.module and node.module.startswith('cloakup.'):found.add(node.module.split('.',1)[1]+'.py')
+        return {n for n in found if (n in platform_files or n.startswith(('boss_','liepin_'))) and (root/n).is_file()}
+    todo=[p.name for p in sorted(root.glob('liepin_*.py'))];closure=set()
+    while todo:
+        name=todo.pop()
+        if name in closure:continue
+        closure.add(name);todo+=sorted(imports(name)-closure)
+    assert {'boss_chat.py','boss_contact.py','boss_selectors.py'}<=closure
+    assert closure<=signed,sorted(closure-signed)
+    # 反过来：猎聘登记里的平台文件都来自这个闭包（不多签 BOSS 的其他文件）。
+    assert {n for n in aw.PLATFORM_RUNTIME_FILES['liepin']}==closure
+
+
+def test_shared_change_moves_both(platform_signatures,monkeypatch):
+    aw,BOSS_BEFORE,LIEPIN_BEFORE=platform_signatures
+    fake_change('autopilot.py',monkeypatch)
+    assert aw.runtime_signature('liepin')!=LIEPIN_BEFORE and aw.runtime_signature('boss')!=BOSS_BEFORE
+
+
+def test_task_platform_comes_from_engine_and_unknown_platform_signs_shared_files_only(platform_signatures):
+    aw=platform_signatures[0]
+    assert aw.platform_for('boss_sourcing')=='boss' and aw.platform_for('liepin_sourcing')=='liepin'
+    assert aw.platform_for('web')=='boss' and aw.platform_for(None)=='boss' and aw.platform_for('nope')=='boss'
+    assert set(aw.runtime_files('other'))==set(aw.SHARED_RUNTIME_FILES)
+    bundle={'config':{'engine':'liepin_sourcing'}}
+    assert aw.signature(bundle,platform='liepin')!=aw.signature(bundle) and aw.coverage({**bundle,'sources':[]})['runtime']==aw.runtime_signature('liepin')
+
+
+def test_release_coverage_uses_the_task_platform(setup):
+    # BOSS 任务的发布与验收签的是 BOSS 签名（共用 + BOSS 文件）。
+    import cloakup.agent_workspace as aw
+    lab,m,task,case=setup
+    draft=lab.draft(task['id'],{})
+    assert draft['signature']==aw.signature(draft['bundle'],platform='boss') and aw.coverage(draft['bundle'])['runtime']==aw.runtime_signature('boss')
+
+
+def test_publish_checks_only_the_runner_of_the_task_platform(setup):
+    # 11-29 猎聘第 2 批 Task 3：发布前的安全点检查只看本任务平台的执行器；猎聘执行器正处理同名岗位编号也不拦 BOSS 任务的发布。
+    lab,m,t,c=setup;seen=[]
+    liepin_runner={'id':'l'*32,'mode':'liepin_autopilot','account_runner':True,'active_case_id':c['id']}
+    m.busy=lambda platform=None:seen.append(platform) or (liepin_runner if platform in (None,'liepin') else None)
+    released,_=publish_validated(lab,t)
+    assert released['version_id'] and seen==['boss']
+
+
+def test_catalog_leaves_published_drafts_out_of_the_page_state(setup):
+    # 11-30 工作台刷新慢：状态里带了 114 份草案（99 份已发布，约 2.4MB）。页面只用没发布的草案（任务执行时间与岗位事实的修改草稿）；
+    # 已发布的那一版另存在版本记录里。数据库里的草案全部保留（发布可追溯），只是不再发给页面。
+    lab,m,t,c=setup;draft=lab.draft(t['id'],{})
+    bundle=copy.deepcopy(draft['bundle']);bundle['config']['goal']='经过测试的新目标'
+    draft=lab.draft(t['id'],{'draft_id':draft['id'],'expected_revision':1,'bundle':bundle})
+    lab.publish(t['id'],{'draft_id':draft['id'],'expected_revision':draft['revision'],'test_id':passing_test(lab,draft)['id']})
+    open_draft=lab.draft(t['id'],{})
+    assert [d['id'] for d in lab.catalog()['drafts']]==[open_draft['id']]
+    assert m.db.get('agent_draft',draft['id'])['status']=='published'
+
+
+def _liepin_task(m,c):
+    case=m.cases.create('https://h.liepin.com/job/showlistpage');m.cases.bind_job(case,{'title':'招聘顾问','requirements':'负责人才寻访与交付。支持远程协作。'})
+    case['anonymous_job']=copy.deepcopy(c['anonymous_job']);m.cases.set_autonomy(case,True,source='test');case['faq']=copy.deepcopy(c['faq']);m.cases.save(case)
+    return m.definitions.save({'config':{'name':'猎聘寻访','website':'https://h.liepin.com/','scenario':'寻访','goal':'持续取得简历','engine':'liepin_sourcing','case_ids':[case['id']]}})
+
+
+def test_liepin_is_no_longer_release_exempt(setup):
+    # 12-01 3a 任务 7（设计 5.8）：猎聘打开写入后 R1 发布豁免自动去掉：版本工作空间照常建（legacy_unverified），没通过完整隔离验收就拒绝启动。
+    from cloakup.agent_workspace import StartBlocked,release_exempt,task_release_exempt
+    lab,m,t,c=setup;lt=_liepin_task(m,c)
+    assert release_exempt(lt['config']) is False and task_release_exempt(m.db,lt['id']) is False
+    assert lt['id'] in {r['id'] for r in lab.catalog()['releases']}
+    assert m.db.get('agent_release',lt['id'])['validation']=='legacy_unverified'
+    with pytest.raises(StartBlocked) as blocked:assert_release_ready(m,lt['id'])
+    assert blocked.value.code=='release_not_validated'
+    assert lab.draft(lt['id'],{})['bundle']['config']['engine']=='liepin_sourcing'
+
+
+async def test_liepin_simulation_uses_liepin_capabilities(setup,monkeypatch,tmp_path):
+    # 12-01 3a 任务 7（设计 5.8）：猎聘任务的隔离验收按猎聘的能力集合模拟：capabilities 带平台、控件取 liepin_requests.inspect 的形状；
+    # 模拟里没有交换联系方式类能力（同意或发起换电话／微信），索要简历由猎聘的人工阶段给出。
+    lab,m,t,c=setup;lt=_liepin_task(m,c);draft=lab.draft(lt['id'],{})
+    from cloakup import conversation_semantics as cs,decision_runtime as dr
+    async def fake(manager,case,person,plan):
+        answer={'action':'continue','source':'harness_context','semantic_route':'continue','text':'您好，方便的话可以聊聊。','reason':'正常交流','fact_indices':[],'resume_readiness':'ready','sources':[],'parts':['welcome'],'missing_information':[]}
+        return {'state_key':fingerprint(case,person),'answer':answer,'model_input':{'conversation':[]},'harness_trace':{'runtime':'fake'},'system_prompt':'synthetic'}
+    monkeypatch.setattr(cs,'ensure',fake)
+    seen=[];real=dr.capabilities
+    def capabilities(case,person,snapshot,controls,platform='boss'):
+        result=real(case,person,snapshot,controls,platform);seen.append((platform,controls,dict(result[0])));return result
+    monkeypatch.setattr(dr,'capabilities',capabilities)
+    fixture=lab.fixtures(draft,{'mode':'simulate','text':'可以聊聊吗？'})
+    result=await simulate_bundle(draft['bundle'],fixture,None,tmp_path/'isolated',m.db.get('disclosure_consent','recruiting-conversation'))
+    assert result['real_writes']==0 and seen
+    platform,controls,actions=seen[0]
+    assert platform=='liepin' and controls['buttons']=={'ask_resume':{'enabled':True}} and controls['contact_requests']==[] and controls['cards']==[]
+    assert not {'accept_wechat','accept_phone','exchange_phone','exchange_wechat','request_contact','request_both'}&set(actions)
+    assert '管理员亲手点' in actions.get('ask_resume','')
+    # BOSS 任务照旧按 BOSS 模拟。
+    seen.clear();boss=lab.draft(t['id'],{})
+    await simulate_bundle(boss['bundle'],lab.fixtures(boss,{'mode':'simulate','text':'可以聊聊吗？'}),None,tmp_path/'isolated-boss',m.db.get('disclosure_consent','recruiting-conversation'))
+    assert seen and seen[0][0]=='boss' and seen[0][1]=={'requests':[],'accepted':[],'buttons':{'ask_resume':{'enabled':True}}}
+
+
+async def test_liepin_validation_covers_first_contact_scenario(setup,monkeypatch,tmp_path):
+    # 12-02 猎聘第 3b 批 Task 8：猎聘放开首聊后，完整隔离验收多一个必需场景——我方招呼语（岗位绑定的原文）发出后候选人回复（“我发起的”里接手的会话），
+    # 门槛与候选人先打招呼的 greeting 场景相同（继续交流）；缺了它不算完整验收。岗位没有招呼语时没有这个场景；首聊关着的猎聘替身和 BOSS 的场景清单不变。
+    import dataclasses
+    from cloakup import agent_workspace as aw,conversation_semantics as cs,decision_runtime as dr,sourcing_platform as sp
+    lab,m,t,c=setup;lt=_liepin_task(m,c);cid=lt['config']['case_ids'][0]
+    boss_before=default_fixtures(lab.draft(t['id'],{})['bundle'])
+    case=m.cases.load(cid);case['job_sourcing']={'greeting':'您好，方便聊聊吗？','outreach_terms':[],'recommend_filters':[]};m.cases.save(case)
+    draft=lab.draft(lt['id'],{});fixtures=default_fixtures(draft['bundle'])
+    silent=copy.deepcopy(draft['bundle']);silent['sources'][0]['sourcing']['greeting']='';silent['config']['greeting']=''
+    bare=default_fixtures(silent)
+    assert bare and not any(f['id'].endswith(':first_contact_reply') for f in bare)
+    assert aw.first_contact_scenario('liepin') is True and aw.first_contact_scenario('boss') is False and aw.first_contact_scenario('nope') is False
+    added=[f for f in fixtures if f not in bare]
+    assert [f['id'] for f in added]==[cid+':first_contact_reply'] and len(fixtures)==len(bare)+1
+    greeting=next(f for f in fixtures if f['id']==cid+':greeting')
+    assert added[0]['messages']==[{'direction':'out','text':'您好，方便聊聊吗？'},{'direction':'in','text':'您好，可以聊聊'}]
+    assert (added[0]['expected_routes'],added[0]['mandatory'],added[0]['has_resume'],added[0]['pending_resume'])==(greeting['expected_routes'],True,False,False)==(['continue'],True,False,False)
+    assert lab.fixtures(draft,{'mode':'validate'})==fixtures
+    # 完整验收的门槛：少了首聊场景的通过记录不能发布。
+    record=passing_test(lab,draft);assert aw.incomplete_validation(record,draft['bundle']) is None
+    short={**record,'fixtures':[f for f in fixtures if f is not added[0]],'result':{**record['result'],'outcomes':[o for o in record['result']['outcomes'] if o['fixture_id']!=added[0]['id']]}}
+    assert '缺少必需场景' in aw.incomplete_validation(short,draft['bundle'])
+    # 模拟：这条会话按系统发起算（来源 system、有一条已送达的首聊记录），经真实的 capabilities（猎聘能力集合）与动作校验；路线不是继续交流就不通过。
+    route={'value':'continue'}
+    async def fake(manager,case,person,plan):
+        answer={'action':'answer','source':'harness_context','semantic_route':route['value'],'text':'您好，方便的话可以聊聊。','reason':'正常交流','fact_indices':[],'resume_readiness':'ready','sources':[],'parts':['welcome'],'missing_information':[]}
+        return {'state_key':fingerprint(case,person),'answer':answer,'model_input':{'conversation':[]},'harness_trace':{'runtime':'fake'},'system_prompt':'synthetic'}
+    monkeypatch.setattr(cs,'ensure',fake)
+    seen=[];real=dr.capabilities
+    def capabilities(case,person,snapshot,controls,platform='boss'):
+        seen.append((platform,copy.deepcopy(person)));return real(case,person,snapshot,controls,platform)
+    monkeypatch.setattr(dr,'capabilities',capabilities)
+    consent=m.db.get('disclosure_consent','recruiting-conversation')
+    result=await simulate_bundle(draft['bundle'],[greeting,added[0]],None,tmp_path/'isolated',consent)
+    assert result['passed'] and result['real_writes']==0 and [o['fixture_id'] for o in result['outcomes']]==[greeting['id'],added[0]['id']]
+    (_,first),(platform,person)=seen
+    assert platform=='liepin' and person['conversation_origin']=='system' and [m_['direction'] for m_ in person['history']]==['out','in']
+    assert [(o['intent'],o['status'],o['text']) for o in person['outbox']]==[('first_contact','sent','您好，方便聊聊吗？')]
+    assert 'conversation_origin' not in first and first['outbox']==[]
+    assert result['outcomes'][1]['available_actions']==result['outcomes'][0]['available_actions'] and result['outcomes'][1]['action']==result['outcomes'][0]['action']
+    route['value']='decline'
+    assert (await simulate_bundle(draft['bundle'],[added[0]],None,tmp_path/'isolated-2',consent))['passed'] is False
+    # 首聊关着的猎聘（3a 的状态）没有这个场景；BOSS 的场景清单与之前一字不差。
+    monkeypatch.setitem(sp._ADAPTERS,'liepin',dataclasses.replace(sp.adapter_for('liepin'),outreach_enabled=False))
+    assert default_fixtures(draft['bundle'])==[f for f in fixtures if f is not added[0]]
+    assert default_fixtures(lab.draft(t['id'],{})['bundle'])==boss_before and not any('first_contact' in f['id'] for f in boss_before)

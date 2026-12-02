@@ -4,13 +4,14 @@ import hashlib,json,re
 MESSAGE='简历已收到，谢谢您！我会认真查看，并及时与您联系，沟通后续安排。'
 VERSION=2
 
-def render(case,person,snapshot):
+def render(case,person,snapshot,platform:str='boss'):
  """Respond to the last real turn, not to the file event alone.
 
  Text and contact details stay local. Known conversational cues are rendered
  without another model call; unanswered questions remain with the fact router.
  """
- from .boss_resume import is_permission_text
+ from .sourcing_platform import adapter_for
+ is_permission_text=adapter_for(platform).resume.is_permission_text
  from .autonomy import intent_labels,validate_reply
  turns=[m for m in snapshot.get('messages',[]) if m.get('direction')=='in' and not m.get('platform_control') and not is_permission_text(m.get('text','')) and not m.get('resume') and not m.get('attachment')]
  latest=turns[-1] if turns else None;text=latest.get('text','') if latest else ''

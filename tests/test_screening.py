@@ -193,8 +193,51 @@ def test_experience_absence_in_listed_history_is_unmet():  # 11-27 只读演练�
     assert '没有任何与该项相关' in sc.EXPERIENCE_RULE and '仍判 unclear' in sc.EXPERIENCE_RULE
 
 
+def test_minimum_years_are_added_up_not_left_unclear():
+    # 12-01 猎聘演练现场（候选人 3）：必须项写“5 年以上”，资料列出相关经历 4 年 + 10 个月，合计明确不到 5 年，却判了“看不出”而放行。
+    from cloakup import resume_scoring
+    for prompt in (sc.SYSTEM, resume_scoring.MUST_HAVE_SYSTEM):
+        assert sc.EXPERIENCE_RULE in prompt
+    assert '加总' in sc.EXPERIENCE_RULE and '少于要求' in sc.EXPERIENCE_RULE and '起止时间' in sc.EXPERIENCE_RULE
+
+
 async def test_card_only_profile_is_set_aside():  # 11-27 只读演练：…i8FFE~ 只看卡片被判无 SQE，全文却写着做过；没取到推荐页详情就放下这一位，不调模型
     llm = FakeLLM({'items':[{'id':MH[0]['id'],'verdict':'unmet','evidence':'经历均为质检'}]})
     for overview in ('', '   ', None):
         with pytest.raises(sc.ScreeningUnavailable, match='推荐页详情'): await sc.screen(m, case_with(MH), person, overview, llm=llm)
     assert not llm.prompts
+
+
+# ---- 11-30 猎聘外联演练 Task 4：由 JD 生成必须项草稿（复用拆分的模型调用与校验；不保存为必须项，由管理员核对后保存）。
+def jd_case(requirements, must_haves=()):
+    return {'id':'case1','job':{'snapshot':{'title':'测试职位A','company':'示例企业甲','location':'','requirements':requirements}},'job_sourcing':{'must_haves':list(must_haves)}}
+
+
+async def test_draft_from_jd_returns_jd_sourced_drafts_without_note():
+    llm = FakeLLM({'items':[{'text':'5 年以上相关工作经验'},{'text':'本科及以上学历'}]})
+    out = await sc.draft_from_jd(m, jd_case('任职要求：5 年以上相关工作经验\n本科及以上学历'), llm=llm)
+    assert [i['text'] for i in out]==['5 年以上相关工作经验','本科及以上学历'] and {i['source'] for i in out}=={'jd'} and all(not i['note'] for i in out)
+    assert all(i['id'].startswith('mh_') for i in out)
+    # 已在必须项里的条件不再作为草稿；模型出错、没拆出条件、JD 没有可用句子都抛 ScreeningUnavailable。
+    have = js.checked_must_haves([{'text':'本科及以上学历','source':'jd'}])
+    out = await sc.draft_from_jd(m, jd_case('本科及以上学历\n5 年以上相关工作经验', have), llm=llm)
+    assert [i['text'] for i in out]==['5 年以上相关工作经验']
+    with pytest.raises(sc.ScreeningUnavailable): await sc.draft_from_jd(m, jd_case('本科及以上学历'), llm=FakeLLM(error=RuntimeError()))
+    with pytest.raises(sc.ScreeningUnavailable): await sc.draft_from_jd(m, jd_case('本科及以上学历'), llm=FakeLLM({'items':[]}))
+    with pytest.raises(sc.ScreeningUnavailable): await sc.draft_from_jd(m, jd_case(''), llm=llm)
+
+
+async def test_jd_text_goes_through_redact(monkeypatch):
+    # 约束 7：JD 文字先经 redact 再进模型；含手机号的整句本来就不可引用，这里同时确认确实调用了 redact。
+    seen = []
+    real = sc.redact
+    def spy(text, person, **kw):
+        seen.append(text);return real(text, person, **kw)
+    monkeypatch.setattr(sc, 'redact', spy)
+    llm = FakeLLM({'items':[{'text':'本科及以上学历'}]})
+    await sc.draft_from_jd(m, jd_case('本科及以上学历\n简历请发 13812345678\n联系人王先生 13812345678'), llm=llm)
+    assert seen and '13812345678' not in llm.prompts[0] and '本科及以上学历' in llm.prompts[0]
+
+
+def test_jd_split_prompt_has_no_job_words():  # 约束 8
+    assert not any(w in sc.JD_SPLIT_SYSTEM for w in ('SQE','QE','质量','供应商','销售','工程师'))

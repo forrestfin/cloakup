@@ -17,6 +17,7 @@ import jsonschema
 from .config import AgentConfig, BrowserConfig, PacingConfig
 from .browser import BrowserSession
 from .pacing import jitter
+from .account_execution import poll_seconds
 from .tools import Executor, ToolOutcome
 
 PLAN_SCHEMA = {'type':'object','required':['steps','success_criteria','risks'], 'properties':{
@@ -110,7 +111,9 @@ class TaskStore:
         if old and (type(expected) is not int or expected!=old['revision']): raise ValueError('配置版本已变化，请刷新后再保存')
         item={'id':key or uuid.uuid4().hex,'revision':revision,'created_at':old['created_at'] if old else time.time(),'updated_at':time.time(),'config':cfg}
         if validate_only:return item
-        if old and any(r['id']==key for r in self.db.list('agent_release')):
+        from .agent_workspace import release_exempt
+        # R1：只读接入平台的任务本批不受发布约束；终审 Minor 7：新旧配置都豁免才放行（已发布的 BOSS 任务改存成猎聘任务也要走发布）。
+        if old and not (release_exempt(old['config']) and release_exempt(cfg)) and any(r['id']==key for r in self.db.list('agent_release')):
             raise ValueError('该任务已启用验证后发布，请在规划端 Agent 的配置草案中修改、验证并发布')
         self.db.put('task',item['id'],item,expected=revision-1,history=True)
         if is_sourcing(engine):
@@ -120,9 +123,13 @@ class TaskStore:
 
     @staticmethod
     def _scope(task):
-        """任务的范围：网站主机名 + 场景。同一范围只允许一个任务。"""
+        """任务的范围：网站 + 场景。同一范围只允许一个任务。
+        11-29 猎聘第 2 批 Task 9：登记为寻访场景的网站按场景登记的平台算（hosts 根域名下的主机都是同一个网站，www.liepin.com 与 h.liepin.com 同范围）；
+        没登记的网站仍按主机名精确比较。"""
+        from .scenarios import scenario_for_host
         u=urlparse(task['config'].get('website') or '')
-        return ((u.hostname or '').lower(), task['config'].get('scenario'))
+        host=(u.hostname or '').lower();spec=scenario_for_host(host)
+        return (('platform:'+spec['platform']) if spec and spec.get('platform') else host, task['config'].get('scenario'))
 
     def import_cases(self,cases):
         """导入岗位：并入同一网站与场景的已有任务；没有则新建一个。返回未能并入的岗位编号。
@@ -136,7 +143,7 @@ class TaskStore:
             if c['id'] in existing or not c['job'].get('snapshot'): continue
             spec=scenario_for_platform(c.get('platform')) or scenario_for_host(urlparse(c['job'].get('url') or '').hostname)
             if spec is None: continue
-            scope=(urlparse(spec['default_website']).hostname, spec['default_scenario'])
+            scope=self._scope({'config':{'website':spec['default_website'],'scenario':spec['default_scenario']}})
             target=next((t for t in self.list() if self._scope(t)==scope),None)
             if target:
                 cfg=copy.deepcopy(target['config'])
@@ -200,13 +207,15 @@ def reusable_preflight(previous, signature, now):
 
 
 WARN_ONLY = {'boss_pages'}
+# 11-28：“模型网关响应”偶发不过（当天 3 次，管理员每次只重跑这一项就通过）。这些检查不过时自动只重跑一次，仍不过才判失败；只重跑合成连通请求，不涉及业务。
+RERUN_ONCE = {'model'}
 
 
 async def boss_pages(manager):
     """环境检查“BOSS 页面可用”（11-24 20:40 沟通页卡在启动页）：用执行浏览器实际打开沟通页、推荐牛人页，不正常就自愈。
     没有执行浏览器或不在任务执行时段时不打开网站，只说明原因。"""
     from . import page_health
-    from .task_policy import window_status
+    from .task_policy import boss_window_status as window_status  # 11-28 警告后降强度：受执行时段上限约束
     live=manager.boss_session if manager.browser_alive(manager.boss_session) else None
     if not live:return '执行浏览器未启动，未检查 BOSS 页面；任务运行时执行器每轮开始前会自动检查'
     schedules=[]
@@ -215,7 +224,19 @@ async def boss_pages(manager):
         try:schedule=manager.db.get('task',member['id'])['config'].get('schedule')
         except (FileNotFoundError,KeyError):schedule=None
         if schedule:schedules.append(schedule)
-    if schedules and not any(window_status(s)['allowed'] for s in schedules):
+    # 11-28 警告后降强度 Fix round 1：硬风控冷静期、执行器休息期间不打开；没有时段设置的任务也受执行时段上限约束。
+    from .access import cooldown_end,cooldown_text
+    cooling=cooldown_end(manager.account_execution.db)
+    if cooling:return cooldown_text(cooling)+'；未打开 BOSS 页面'
+    # 11-29 审阅修复 B1（BOSS 11-28 被警告后）：BOSS 任务在平台风险提示之后管理员还没恢复过（一般风控没有冷静期）时同样不打开；已停止、已完成的任务不算。
+    from .attention import risk_unacknowledged
+    from .account_execution import BOSS_ENV
+    if any(risk_unacknowledged(m) for m in manager.account_execution.members() if m.get('environment_id',BOSS_ENV)==BOSS_ENV and m.get('status') not in ('stopped','completed')):
+        return '平台出现风险提示后管理员还没有恢复过任务，未打开 BOSS 页面；请管理员先查看账号状态和平台通知，恢复任务后执行器每轮开始前会自动检查'
+    from .account_execution import _env_kw
+    from .sourcing_platform import adapter_of
+    if manager.account_execution.duty_rest(**_env_kw(adapter_of(live).environment_id)):return '执行器休息中，未打开 BOSS 页面；休息结束后执行器每轮开始前会自动检查'
+    if not any(window_status(s)['allowed'] for s in schedules or [{'enabled':False}]):
         return '当前不在任务执行时段，未打开 BOSS 页面；进入时段后执行器每轮开始前会自动检查'
     lock=getattr(manager,'_browser_diagnostic_lock',None)
     if lock is None:lock=manager._browser_diagnostic_lock=asyncio.Lock()
@@ -239,7 +260,11 @@ async def preflight(manager, report, *, reuse=None):
         item={'key':key,'title':title,'status':'running'}
         report['checks'].append(item); manager.db.put('readiness',report['id'],report)
         try:
-            detail=await asyncio.wait_for(fn(),timeout)
+            try:detail=await asyncio.wait_for(fn(),timeout)
+            except Exception:
+                if key not in RERUN_ONCE:raise
+                item['retried']=True;manager.db.put('readiness',report['id'],report)
+                detail=await asyncio.wait_for(fn(),timeout)
             item.update(status='passed',detail=detail)
         except Exception as e:
             # Errors can contain headers/URLs; only expose known configuration hints.
@@ -257,7 +282,7 @@ async def preflight(manager, report, *, reuse=None):
             for name in ('ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','CLOAKBROWSER_LICENSE_KEY','DATABASE_URL'):
                 if os.environ.get(name): hint=hint.replace(os.environ[name],'[已隐藏]')
             # BOSS 页面检查只提醒、不拦启动（复审决定）：不通过记为 warning，不影响整份报告是否通过。
-            item.update(status='warning' if key in WARN_ONLY else 'failed',detail=hint[:300])
+            item.update(status='warning' if key in WARN_ONLY else 'failed',detail=hint[:300]+('（已自动重跑一次仍未通过）' if item.get('retried') else ''))
         item.update(duration_ms=int((time.monotonic()-started)*1000),checked_at=time.time())
         manager.db.put('readiness',report['id'],report)
     async def db(): return await asyncio.to_thread(manager.db.probe)
@@ -378,7 +403,7 @@ async def run_task(manager,job,session,agent_class,confirm,ask):
                         result=await run_autopilot(manager,job,session)
                         if result['status']!='succeeded':return {'success':False,'summary':result['summary'],'result':{'candidates':qualified()}}
                     # 两轮之间的等待以配置轮询间隔为中位数随机抖动，避免固定周期。
-                    for _ in range(round(jitter(max(manager.cases.load(cid).get('autonomy',{}).get('poll_seconds',120) for cid in ids)))):
+                    for _ in range(round(jitter(max(poll_seconds(manager.cases.load(cid)) for cid in ids)))):
                         await asyncio.sleep(1);await manager.checkpoint(job)
             for cycle in range(cfg['max_cycles']):
                 await manager.checkpoint(job)
@@ -393,7 +418,7 @@ async def run_task(manager,job,session,agent_class,confirm,ask):
                 if result['status']!='succeeded': break
                 if cycle+1<cfg['max_cycles']:
                     manager.phase(job,'implementation',f"已完成第 {cycle+1} 轮，等待候选人回复")
-                    wait_seconds=round(jitter(max(manager.cases.load(i).get('autonomy',{}).get('poll_seconds',120) for i in ids)))
+                    wait_seconds=round(jitter(max(poll_seconds(manager.cases.load(i)) for i in ids)))
                     for waiting_second in range(wait_seconds):
                         await asyncio.sleep(1)
                         await manager.checkpoint(job)

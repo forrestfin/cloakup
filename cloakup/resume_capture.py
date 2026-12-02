@@ -1,7 +1,12 @@
+# BOSS 专用：直接使用 boss_* 页面模块，不经平台适配（猎聘第 2 批再按需拆分）。
 """Capture visible professional sections locally, never forward raw resumes."""
 import asyncio,re,time
 from urllib.parse import urlparse
 from . import boss_chat
+from .boss_selectors import inject
+
+# 简历弹层里最长的一段可见文字（只认简历弹层，背景会话文字不能当简历）。
+RESUME_TEXT_JS=inject(r'''(()=>{const roots=Array.from(document.querySelectorAll('@@resume.dialog@@')).filter(e=>{const r=e.getBoundingClientRect();return r.width&&r.height});const text=roots.map(e=>e.innerText).sort((a,b)=>b.length-a.length)[0]||'';return text})()''')
 
 HEADINGS=('个人优势','自我评价','求职期望','工作经历','项目经历','教育经历','专业技能','技能','资格证书','语言能力','培训经历','教育背景','工作经验','项目经验','技能特长')
 
@@ -20,7 +25,7 @@ async def capture_online_resume(manager,job,session,case_id,candidate_id):
     binding=candidate['conversation'];original=session.page;created=[]
     result={'sections':{},'coverage':'当前沟通页职业摘要；未读取到完整在线简历','source_url':boss_chat.CHAT_URL,'collected_at':time.time()}
     try:
-        snap=await boss_chat.open_conversation(session,**binding)
+        snap=await boss_chat.open_conversation(session,**binding,reload_gate=boss_chat.daily_reload_gate(store.db))
         from .autopilot import adopt_platform_identity
         case=store.load(case_id);candidate=adopt_platform_identity(store,case,store.candidate(case,candidate_id),snap)
         binding=candidate['conversation']
@@ -41,7 +46,7 @@ async def capture_online_resume(manager,job,session,case_id,candidate_id):
                 observed=await session.observe(False,text_limit=40000)
                 # The resume must identify the verified receiver. A modal is
                 # scoped; background conversation text must never become CV data.
-                script=r'''(()=>{const roots=Array.from(document.querySelectorAll('.resume-dialog,.geek-resume,.resume-content,.online-resume,.resume-container,.resume-detail,.resume-box')).filter(e=>{const r=e.getBoundingClientRect();return r.width&&r.height});const text=roots.map(e=>e.innerText).sort((a,b)=>b.length-a.length)[0]||'';return text})()'''
+                script=RESUME_TEXT_JS
                 text=await session.page._stealth_world.evaluate(script)
                 if created and not text:text=observed.raw.get('text','')
                 if binding['receiver'] not in text:result['reason']='简历页面姓名与已核验会话未能对应，未采集正文'

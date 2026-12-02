@@ -98,16 +98,8 @@ def test_global_legacy_record_does_not_infect_new_case(tmp_path):
 def test_break_at_cycle_boundary_and_schedule_gate(tmp_path):
  db,cases,store,ids,task=setup(tmp_path);t=task(ids[:2]);a=AccountExecution(db);a.set_task(t['id'],ids[:2],'running')
  start=timestamp('2026-11-16T09:00:00');assert a.availability(ids[0],start)['allowed']
- # 连续工作时长为配置 50 分钟的 0.75～1.25 倍随机值，63 分钟时必然进入休息。
- a.begin_work(t['id'],start)
- assert 0.75<=next(m for m in a.members() if m['id']==t['id'])['work_factor']<=1.25
- a.finish_cycle(t['id'],start+63*60)
- state=a.availability(ids[1],start+63*60)
- assert not state['allowed'] and state['state']=='resting'
- assert start+68*60<=state['next_at']<=start+73*60
+ # 11-28 警告后降强度 Fix round 1：按任务的休息计时已去掉，只剩账号级的定时休息（test_account_execution 里另有用例）；这里只看时段闸。
  assert not a.availability(ids[0],timestamp('2026-11-16T20:00:00'))['allowed']
- a.begin_work(t['id'],state['next_at']+1)
- assert a.availability(ids[1],state['next_at']+1)['allowed']
 
 
 async def test_offhours_account_executor_keeps_session_without_page_work(tmp_path,monkeypatch):
@@ -139,3 +131,108 @@ async def test_multiple_jobs_traversed_in_configured_order(tmp_path,monkeypatch)
  m=NS(account_execution=a,cases=cases,definitions=store,checkpoint=checkpoint,persist=lambda j:None,event=lambda *a:None)
  with pytest.raises(EndCycle):await ap.run_account_executor(m,{'params':{'new_contacts':False}},object())
  assert seen==ordered
+
+
+@pytest.mark.real_limits
+def test_boss_window_ceiling_limits_every_task_to_weekday_office_hours(tmp_path):
+ # 11-28 警告后降强度：BOSS 账号任务的执行时段上限为工作日 9:30–12:00、13:30–18:00（11-30 管理员把下午起点从 14:00 提前到 13:30）（上海时间），周末不运行。实际时段 = 任务自己的时段 ∩ 上限，
+ # 任务配置（现为 9:00–12:00、13:30–23:30、每天）不用改；时段外不操作网站，下一段开始时间按交集算。
+ from cloakup import task_policy as tp
+ assert tp.BOSS_WINDOW_CEILING['weekdays']==[0,1,2,3,4] and tp.BOSS_WINDOW_CEILING['windows']==[{'start':'09:30','end':'12:00'},{'start':'13:30','end':'18:00'}]
+ wide={'enabled':True,'timezone':'Asia/Shanghai','weekdays':[0,1,2,3,4,5,6],'windows':[{'start':'09:00','end':'12:00'},{'start':'13:30','end':'23:30'}],'work_minutes':50,'rest_min_minutes':5,'rest_max_minutes':10}
+ status=lambda text,schedule=wide:tp.boss_window_status(schedule,timestamp(text))
+ # 2026-11-30 周一
+ assert status('2026-11-30T09:10:00')=={'allowed':False,'state':'outside_window','reason':tp.BOSS_WINDOW_REASON,'next_at':timestamp('2026-11-30T09:30:00')}
+ assert status('2026-11-30T09:30:00')=={'allowed':True,'state':'open','next_at':None} and status('2026-11-30T11:59:00')['allowed']
+ assert status('2026-11-30T12:00:00')['next_at']==timestamp('2026-11-30T13:30:00') and status('2026-11-30T13:20:00')['next_at']==timestamp('2026-11-30T13:30:00') and status('2026-11-30T13:30:00')['allowed']  # 11-30 管理员：下午 13:30 起
+ assert status('2026-11-30T17:59:00')['allowed'] and status('2026-11-30T18:00:00')['next_at']==timestamp('2026-12-01T09:30:00') and not status('2026-11-30T21:00:00')['allowed']
+ # 周五晚上、周末：等到周一 9:30。
+ assert status('2026-11-27T20:00:00')['next_at']==timestamp('2026-11-30T09:30:00') and status('2026-11-28T10:00:00')['next_at']==timestamp('2026-11-30T09:30:00') and not status('2026-11-29T15:00:00')['allowed']
+ # 任务自己更严的时段照旧生效（交集）：只在下午 15–17 点的任务；自己的时段外沿用原来的说明。
+ narrow={**wide,'windows':[{'start':'15:00','end':'17:00'}]}
+ assert not status('2026-11-30T10:00:00',narrow)['allowed'] and status('2026-11-30T10:00:00',narrow)['next_at']==timestamp('2026-11-30T15:00:00') and status('2026-11-30T15:30:00',narrow)['allowed']
+ assert '任务执行时段' in status('2026-11-30T10:00:00',narrow)['reason'] and '9:30' in tp.BOSS_WINDOW_REASON and '周末' in tp.BOSS_WINDOW_REASON
+ # 没启用时段的任务也受上限约束；不相交的时段永远不放行。
+ assert not status('2026-11-30T20:00:00',{**wide,'enabled':False})['allowed'] and status('2026-11-30T10:00:00',{**wide,'enabled':False})['allowed']
+ assert status('2026-11-30T10:00:00',{**wide,'windows':[{'start':'19:00','end':'23:00'}]})=={'allowed':False,'state':'outside_window','reason':'当前不在任务执行时段，保留登录资料，不操作网站','next_at':None}
+ # 账号执行入口：配置时段内、上限外不放行；没有时段设置的旧任务同样受上限约束。
+ db=Database(tmp_path);a=AccountExecution(db)
+ db.put('task','t',{'id':'t','config':{'schedule':wide}});db.put('task','legacy',{'id':'legacy','config':{}})
+ a.set_task('t',['c1'],'running');a.set_task('legacy',['c2'],'running')
+ for cid in ('c1','c2'):
+  assert a.availability(cid,timestamp('2026-11-30T10:00:00'))['allowed']
+  late=a.availability(cid,timestamp('2026-11-30T20:00:00'))
+  assert (late['allowed'],late['state'],late['next_at'])==(False,'outside_window',timestamp('2026-12-01T09:30:00'))
+  assert not a.availability(cid,timestamp('2026-11-28T10:00:00'))['allowed']
+
+
+def test_schedule_drops_the_dead_work_rest_minutes():
+ # 11-29 管理员决定去掉任务设置里的“连续工作／休息分钟”：休息由系统统一安排（account_execution.duty_tick），这三项早已不起作用。
+ # 旧配置和旧页面带着它们提交时照常通过，只是不再保存；乱填也不报错。
+ assert not {'work_minutes','rest_min_minutes','rest_max_minutes'}&set(DEFAULT_SCHEDULE)
+ cfg=checked_schedule({'weekdays':[0,1],'work_minutes':50,'rest_min_minutes':5,'rest_max_minutes':10})
+ assert set(cfg)=={'enabled','timezone','weekdays','windows'} and cfg['weekdays']==[0,1]
+ assert set(checked_schedule({'work_minutes':'x','rest_min_minutes':99,'rest_max_minutes':None}))=={'enabled','timezone','weekdays','windows'}
+ with pytest.raises(ValueError):checked_schedule({'unknown':1})
+
+
+def test_task_form_no_longer_offers_work_rest_minutes():
+ # 11-29：界面不再显示这三个输入框，改为一句说明休息由系统安排。
+ from pathlib import Path
+ js=(Path(__file__).parents[1]/'cloakup/web/platform.js').read_text()
+ assert 'schedule_work_minutes' not in js and 'rest_min_minutes' not in js and '连续工作（分钟）' not in js
+ assert '休息由系统统一安排' in js
+
+
+@pytest.mark.real_limits
+def test_window_status_for_liepin_uses_its_own_ceiling():
+ # 第 2 批 Task 1：猎聘周末任何时刻都不操作；未知平台直接报错。
+ # 11-30 18:22 管理员为验证猎聘全流程临时放宽到 23:30；12-01 验证结束改回与 BOSS 相同（工作日 9:30–12:00、13:30–18:00），仍按平台各自取上限。
+ from cloakup import task_policy as tp
+ for hour in range(24):
+  for minute in (0,30):
+   assert not tp.window_status_for('liepin',{'enabled':False},timestamp(f'2026-11-28T{hour:02d}:{minute:02d}:00'))['allowed']
+ at=timestamp('2026-11-30T10:00:00')
+ assert tp.window_status_for('liepin',None,at)==tp.boss_window_status(None,at)==tp.window_status_for('boss',None,at)
+ evening=timestamp('2026-11-30T20:00:00')
+ assert not tp.window_status_for('liepin',{'enabled':False},evening)['allowed'] and not tp.window_status_for('boss',{'enabled':False},evening)['allowed']
+ assert tp.window_status_for('liepin',{'enabled':False},timestamp('2026-11-30T17:30:00'))['allowed']
+ assert not tp.window_status_for('liepin',{'enabled':False},timestamp('2026-11-30T12:30:00'))['allowed']
+ assert tp.LIEPIN_WINDOW_CEILING_DEFAULT['windows']==tp.BOSS_WINDOW_CEILING_DEFAULT['windows']
+ assert '18:00' in tp.window_status_for('liepin',{'enabled':False},evening)['reason']
+ with pytest.raises(KeyError):tp.window_status_for('nowhere',None,at)
+
+
+def test_liepin_task_daily_limit_ceiling_is_the_top_level_and_boss_keeps_its_own(tmp_path):
+ # 12-02 猎聘第 3b 批 Task 8（管理员 12-02 决定：猎聘每天最多 50）：任务配置里的每日首聊上限按任务所在平台校验——猎聘到级别表最高一级，
+ # 超过时用中文写明最大值；BOSS 的范围（0–20）和报错与之前一字不差。任务上限随岗位下发，岗位自己的配置校验同样按岗位平台。
+ from cloakup import outreach_level
+ from cloakup.job_config import EXECUTION_SCHEMA,execution_schema,save_config,view_config
+ from cloakup.sourcing import SourcingError
+ db,cases,store,ids,task=setup(tmp_path);top=outreach_level.LEVELS['liepin'][-1].daily
+ assert top==50 and execution_schema('boss') is EXECUTION_SCHEMA and execution_schema() is EXECUTION_SCHEMA and EXECUTION_SCHEMA['properties']['daily_new_limit']=={'type':'integer','minimum':0,'maximum':20}
+ assert execution_schema('liepin')['properties']['daily_new_limit']=={'type':'integer','minimum':0,'maximum':top}
+ assert {k:v for k,v in execution_schema('liepin')['properties'].items() if k!='daily_new_limit'}=={k:v for k,v in EXECUTION_SCHEMA['properties'].items() if k!='daily_new_limit'}
+ boss=task(ids[:1],execution={'daily_new_limit':20});assert store.get(boss['id'])['config']['execution']['daily_new_limit']==20
+ over=copy.deepcopy(store.get(boss['id'])['config']);over['execution']['daily_new_limit']=21
+ with pytest.raises(ValueError,match='^任务执行策略格式不合法：21 is greater than the maximum of 20$'):store.save({'expected_revision':boss['revision'],'config':over},boss['id'])
+ lp=cases.create('https://www.liepin.com/job/example');cases.bind_job(lp,{'title':'猎聘岗位','requirements':'猎聘岗位事实'});cases.set_autonomy(lp,True,source='test')
+ config={'name':'猎聘寻访','scenario':'寻访','website':'https://h.liepin.com/','goal':'收取简历','engine':'liepin_sourcing','case_ids':[lp['id']]}
+ with pytest.raises(ValueError,match='^每日首聊上限须为0至50的整数$'):store.save({'config':{**config,'execution':{'daily_new_limit':top+1}}})
+ with pytest.raises(ValueError,match='任务执行策略格式不合法'):store.save({'config':{**config,'execution':{'daily_new_limit':top,'poll_seconds':5}}})
+ saved=store.save({'config':{**config,'execution':{'daily_new_limit':top}}})
+ assert saved['config']['execution']['daily_new_limit']==top
+ from cloakup.task_policy import overlay
+ case=overlay(cases.load(lp['id']),saved);assert case['autonomy']['daily_new_limit']==top
+ # 岗位自己的配置保存（未纳入发布的岗位）：猎聘岗位 50 合法、51 用中文拒绝；BOSS 岗位 21 照旧拒绝。
+ free=CaseStore(tmp_path/'free')
+ def job(url):
+  c=free.create(url);free.bind_job(c,{'title':'岗位','requirements':'岗位事实'});c['anonymous_job']={'role':'岗位','requirements':['岗位事实']};c['greeting_draft']='您好，方便聊一下吗？';free.save(c);return c
+ def body(c,limit):
+  cfg=view_config(c);rev=cfg.pop('revision');cfg['execution']['daily_new_limit']=limit;return {'expected_revision':rev,'config':cfg}
+ lj,bj=job('https://www.liepin.com/job/example'),job('https://www.zhipin.com/web/chat/job-list')
+ assert lj['platform']=='liepin' and (bj.get('platform') or 'boss')=='boss'
+ with pytest.raises(SourcingError,match='^每日首聊上限须为0至50的整数$'):save_config(free,lj,body(lj,top+1))
+ save_config(free,lj,body(lj,top));assert lj['autonomy']['daily_new_limit']==top
+ with pytest.raises(SourcingError,match='^配置格式不合法：21 is greater than the maximum of 20$'):save_config(free,bj,body(bj,21))
+ save_config(free,bj,body(bj,20));assert bj['autonomy']['daily_new_limit']==20

@@ -283,7 +283,7 @@ def test_browser_health_todo_only_for_things_the_admin_can_fix(tmp_path,record,t
     db=Database(tmp_path);s=AttentionStore(db)
     db.put('page_health','boss',{'id':'boss','at':time.time(),**record})
     [todo]=[t for t in s.reconcile([],[]) if t['kind']=='browser_health']
-    assert title in todo['title'] and '127.0.0.1:6080' in todo['detail']
+    assert title in todo['title'] and '127.0.0.1:8766/browser/boss/vnc.html' in todo['detail']
     with pytest.raises(ValueError):s.update(todo['id'],{'status':'resolved','note':'x'})
     db.put('page_health','boss',{'id':'boss','at':time.time(),'healthy':True})
     assert [t['status'] for t in s.reconcile([],[]) if t['kind']=='browser_health']==['resolved']
@@ -493,7 +493,7 @@ def test_page_blocked_pause_todo_tells_the_truth_and_closes_on_auto_resume(tmp_p
     todos=[t for t in s.reconcile(RUNNER,[]) if t['kind']=='browser_health' and t['status']!='resolved']
     assert len(todos)==1 and '已暂停' in todos[0]['title']
     detail=todos[0]['detail']
-    assert '每 10 分钟' in detail and '下次约' in detail and '自动恢复任务' in detail and '127.0.0.1:6080' in detail and '已试 2 次' in detail
+    assert '每 10 分钟' in detail and '下次约' in detail and '自动恢复任务' in detail and '127.0.0.1:8766/browser/boss/vnc.html' in detail and '已试 2 次' in detail
     with pytest.raises(ValueError):s.update(todos[0]['id'],{'status':'resolved','note':'x'})
     a.set_task('task',['case'],'running',actor='system',reason='page_recovered')
     db.put('page_health','boss',{'id':'boss','at':time.time(),'healthy':True})
@@ -572,6 +572,12 @@ def test_page_todo_says_when_the_system_has_stopped_and_how_to_take_control(tmp_
     else:assert CONTROL in detail and 'View Only' in detail
 
 
+def test_page_todo_says_an_auto_release_is_running(tmp_path):
+    # 11-28 第二批 A 修正 1：前置检查是“版本变了”且系统正在自动验收发布时，说清系统在做什么、通过后自动恢复
+    detail=_paused(tmp_path,{'result':'precondition','reason':'模型、执行代码或策略依据已变化','auto_release':True})
+    assert '系统正在自动验收并发布新版本' in detail and '自动恢复任务' in detail and '代码更新后自动验收未通过' in detail
+
+
 @pytest.mark.parametrize('attempts,expected',[(2,'系统会在下次检查时再试'),(6,'已停止自动重试')])
 def test_resume_failed_todo_says_whether_retries_continue(tmp_path,attempts,expected):
     detail=_paused(tmp_path,{'result':'resume_failed','reason':'发布版本已变化','attempts':attempts})
@@ -645,3 +651,834 @@ def test_withdrawn_todo_only_for_chats_still_parked(tmp_path):
        'withdrawn_unreadable':{'1-0':{'at':1,'receiver':'甲'},'2-0':{'at':1,'receiver':'乙'}}}
  todos=[t for t in store.reconcile([],[case]) if t['kind']=='withdrawn_chat']
  assert len(todos)==1 and '甲' in todos[0]['detail']
+
+
+def test_isolated_chat_todo_names_the_row_when_no_candidate_matches(tmp_path):
+    # 11-28 旧 QE 岗：会话对不上任何已知候选人时，待办写列表行上的名字、沟通职位和起始时间，管理员才找得到。
+    import time
+    s=AttentionStore(Database(tmp_path))
+    case=_question_case([]);since=time.time()-30*3600
+    case['deferred_chat_ids']=['77-0','78-0'];case['deferred_chat_since']={'77-0':since,'78-0':since}
+    case['deferred_chat_seen']={'77-0':{'receiver':'王某某','job_title':'旧岗位名'}}
+    todos={t['id']:t for t in s.reconcile([],[case]) if t['kind']=='isolated_chat'}
+    named=next(t for t in todos.values() if t['title'].startswith('王某某'))
+    label=case['job']['label'];from datetime import datetime;from cloakup.daily_report import report_timezone
+    start=datetime.fromtimestamp(since,report_timezone()).strftime('%m-%d %H:%M')
+    assert f'在 BOSS 沟通列表里名字是「王某某」、沟通职位显示「旧岗位名」，本系统岗位「{label}」，从 {start} 起打不开' in named['detail']
+    other=next(t for t in todos.values() if t is not named)
+    assert other['title'].startswith('一位候选人') and f'从 {start} 起打不开' in other['detail'] and '名字是' not in other['detail']
+
+
+def test_manual_close_flag_matches_what_update_allows(tmp_path):
+    # 11-28 管理员：后台允许手动关闭的待办，页面上却只有 4 类有关闭按钮；状态里给出 manual_close，页面统一按它显示。
+    import time
+    s=AttentionStore(Database(tmp_path))
+    case=_question_case([]);case['deferred_chat_ids']=['77-0'];case['deferred_chat_since']={'77-0':time.time()-30*3600}
+    todos=s.reconcile([],[case])
+    [iso]=[t for t in todos if t['kind']=='isolated_chat']
+    assert iso['manual_close'] is True and 'manual_close' not in s.db.get('attention',iso['id'])
+    assert s.update(iso['id'],{'status':'resolved','note':'旧岗位遗留会话，已人工查看'})['status']=='resolved'
+    from cloakup.attention import AUTO_CLOSE_ONLY
+    s.db.put('attention','x',{'id':'x','kind':'login','title':'t','detail':'d','status':'pending','created_at':1,'updated_at':1,'history':[]})
+    assert next(t for t in s.reconcile([],[case]) if t['id']=='x')['manual_close'] is False and 'login' in AUTO_CLOSE_ONLY
+    with pytest.raises(ValueError):s.update('x',{'status':'resolved','note':'x'})
+    from pathlib import Path
+    js=(Path(__file__).parents[1]/'cloakup'/'web'/'platform.js').read_text()
+    assert "${t.manual_close?'<button class=\"btn primary\" name=\"status\" value=\"resolved\">记录处理完成</button>'" in js
+
+
+# 11-28 第一批 A：执行器出错后由系统自动重启。之前这里假设“执行器下轮自己重做”，实际任务一直暂停、也没有待办
+#（11-27 17:08 TargetClosedError 停了 7.8 个工作小时）。
+def test_auto_restart_in_progress_raises_no_todo_and_exhaustion_raises_one_until_the_task_runs(tmp_path):
+    from cloakup.account_execution import AccountExecution
+    db=Database(tmp_path);s=AttentionStore(db);a=AccountExecution(db)
+    failed=[{'id':'r'*32,'mode':'boss_autopilot','account_runner':True,'status':'failed','created':1,'params':{'case_id':'case'},'error':'TimeoutError: Timeout 30000ms exceeded'}]
+    cases=[{'id':'case','job':{'label':'岗位A'},'candidates':{}}]
+    member=a.set_task('task',['case'],'paused',reason='executor_error:TimeoutError')
+    member['auto_restart']={'day':'2026-11-28','day_count':1,'streak':1,'next_at':member['updated_at']+120,'error':'TimeoutError'};db.put('account_task','task',member)
+    assert not [t for t in s.reconcile(failed,cases) if t['kind'] in ('execution','auto_restart_exhausted')]
+    member['auto_restart'].update(next_at=None,streak=4,day_count=4,exhausted='streak');db.put('account_task','task',member)
+    a.set_task('task',['case'],'paused',reason='auto_restart_exhausted')
+    [todo]=[t for t in s.reconcile(failed,cases) if t['kind']=='auto_restart_exhausted']
+    assert todo['status']=='pending' and todo['title']=='任务多次自动重启仍失败' and todo['task_id']=='task' and todo['job_label']=='岗位A'
+    assert '连续' in todo['detail'] and 'TimeoutError' in todo['detail'] and '手动恢复' in todo['detail'] and '没有重发' in todo['detail']
+    assert not [t for t in s.reconcile(failed,cases) if t['title']=='任务异常待处理']
+    with pytest.raises(ValueError):s.update(todo['id'],{'status':'resolved','note':'x'})
+    a.set_task('task',['case'],'running',actor='admin',reason='start_or_resume')
+    [todo]=[t for t in s.reconcile(failed,cases) if t['kind']=='auto_restart_exhausted']
+    assert todo['status']=='resolved' and todo['auto_resolved']
+
+
+def test_run_marked_not_restartable_raises_the_generic_todo_even_without_a_known_phrase(tmp_path):
+    # 11-28：“平台出现校验”不含原有关键词，任务却停着等人；由执行器异常分支按类型标记 restart_blocked，待办据此生成。
+    s=AttentionStore(Database(tmp_path))
+    run={'id':'r'*32,'mode':'boss_autopilot','account_runner':True,'status':'failed','created':1,'params':{'case_id':'case'},'error':'SourcingError: 平台出现校验，自动沟通已停止'}
+    assert not [t for t in s.reconcile([run],[]) if t['title']=='任务异常待处理']
+    run['restart_blocked']=True
+    assert [t for t in s.reconcile([run],[]) if t['title']=='任务异常待处理' and t['status']=='pending']
+
+
+def test_isolated_chat_todo_says_rechecks_stopped_after_the_limit(tmp_path):
+    # 11-26/27 会话 62852874-0 连续失败 14 次：满 8 次后停止自动重查，待办写明并保留可手动关闭。
+    import time
+    from cloakup.autopilot import DEFERRED_RECHECK_LIMIT
+    s=AttentionStore(Database(tmp_path))
+    case=_question_case([]);case['deferred_chat_ids']=['77-0'];case['deferred_chat_since']={'77-0':time.time()-30*3600}
+    [iso]=[t for t in s.reconcile([],[case]) if t['kind']=='isolated_chat']
+    assert '已停止自动重查' not in iso['detail']
+    case['deferred_chat_failures']={'77-0':DEFERRED_RECHECK_LIMIT}
+    [iso]=[t for t in s.reconcile([],[case]) if t['kind']=='isolated_chat']
+    assert '已停止自动重查' in iso['detail'] and '新消息' in iso['detail'] and iso['manual_close'] is True
+
+
+def test_unknown_receipt_older_than_a_day_raises_a_closable_todo_until_the_receipt_settles(tmp_path):
+    # 11-28 终审：回执不明的消息满 24 小时后系统不再重开会话核对，却没有任何待办，这位候选人的回复一直卡着、没人知道。
+    import time
+    from cloakup.attention import AUTO_CLOSE_ONLY
+    s=AttentionStore(Database(tmp_path));now=time.time()
+    person={'id':'p','status':'contacted','profile':{'display_name':'李某'},'inbox':[],'outbox':[
+        {'id':'m-old','status':'delivery_unknown','intent':'reply','claimed_at':now-25*3600},
+        {'id':'m-new','status':'delivery_unknown','intent':'reply','claimed_at':now-3600},
+        {'id':'m-sent','status':'sent','intent':'reply','claimed_at':now-30*3600}]}
+    case={'id':'c'*32,'job':{'label':'岗位A'},'candidates':{'p':person}}
+    [todo]=[t for t in s.reconcile([],[case]) if t['kind']=='delivery_unconfirmed']
+    assert todo['status']=='pending' and todo['manual_close'] is True and 'delivery_unconfirmed' not in AUTO_CLOSE_ONLY
+    assert todo['case_id']==case['id'] and todo['candidate_id']=='p' and todo['message_id']=='m-old' and '李某' in todo['title']
+    for word in ('24 小时','停止','不会重发','BOSS'):assert word in todo['detail']
+    # 管理员在 BOSS 看过后可以关闭；回执仍不明也不会重开。
+    assert s.update(todo['id'],{'status':'resolved','note':'已在 BOSS 确认消息已发出'})['status']=='resolved'
+    assert next(t for t in s.reconcile([],[case]) if t['id']==todo['id'])['status']=='resolved'
+    # 没关闭的：消息离开“回执不明”后自动关闭。
+    person['outbox'][1]['claimed_at']=now-26*3600
+    [other]=[t for t in s.reconcile([],[case]) if t['kind']=='delivery_unconfirmed' and t['status']=='pending']
+    person['outbox'][1]['status']='sent'
+    closed=next(t for t in s.reconcile([],[case]) if t['id']==other['id'])
+    assert closed['status']=='resolved' and closed['auto_resolved'] and 'retired_reason' not in closed
+
+
+def test_job_read_held_todo_only_for_jobs_active_in_a_live_task(tmp_path):
+    # 11-28 终审复核：read_hold 只在读取成功后清掉；岗位撤下首聊、任务停止或完成后不会再读，只能自动关闭的待办会一直挂着。只给仍在运行中任务里、未撤下的岗位出待办。
+    from cloakup.account_execution import AccountExecution
+    db=Database(tmp_path);s=AttentionStore(db);a=AccountExecution(db)
+    case={'id':'a','job':{'label':'岗位a'},'candidates':{},'read_hold':{'holds':3,'held_until':1,'attempts':3}}
+    def todo():return next((t for t in s.reconcile([],[case]) if t['kind']=='job_read_held'),None)
+    assert todo() is None  # 不属于任何任务
+    a.set_task('task',['a'],'paused',actor='admin',reason='manual')
+    assert todo()['status']=='pending'
+    db.put('task','task',{'id':'task','config':{'case_ids':['a'],'members':[{'case_id':'a','weight':1,'outreach':'withdrawn'}]}})
+    assert todo()['status']=='resolved'
+    db.put('task','task',{'id':'task','config':{'case_ids':['a'],'members':[{'case_id':'a','weight':1,'outreach':'active'}]}})
+    assert todo()['status']=='pending'
+    for status in ('stopped','completed'):
+        a.set_task('task',['a'],status,actor='admin',reason='manual')
+        assert todo()['status']=='resolved'
+
+
+def test_idle_risk_todo_skips_completed_and_already_risk_paused_members_and_says_it_was_recorded(tmp_path):
+    # 11-28 终审复核：已完成的任务不会再有 running 记录，待办会一直挂着；已因风险提示暂停的任务另有 platform_risk 待办，不重复；标题不能说“任务已停止”（状态没改）。
+    from cloakup.account_execution import AccountExecution
+    db=Database(tmp_path);s=AttentionStore(db);a=AccountExecution(db)
+    risk={'text':'操作过于频繁','at':9e9,'idle':True}
+    for tid,status,reason in (('p','paused','manual'),('c','completed','resume_target_reached'),('r','paused','platform_risk_notice')):
+        m=a.set_task(tid,['case-'+tid],status,actor='system' if tid=='r' else 'admin',reason=reason);m['platform_risk']=risk;db.put('account_task',tid,m)
+    todos=[t for t in s.reconcile([],[]) if t['kind']=='platform_risk_notice']
+    idle=[t for t in todos if t['title']=='平台出现风险提示，已记录']
+    assert [t['task_id'] for t in idle]==['p'] and '任务保持原状态' in idle[0]['detail']
+    assert [t['task_id'] for t in todos if t not in idle]==['r']
+
+
+def test_risk_phrase_outside_a_notice_raises_one_closable_suspect_todo_per_day(tmp_path):
+    # 11-28 终审复核：收窄识别后的兜底。整页文字有风险词、提示位置上没有：不暂停，只出一条可手动关闭的“疑似风险提示”待办，每个账号每天最多一条。
+    import time
+    from cloakup.autonomy import day_key
+    db=Database(tmp_path);s=AttentionStore(db)
+    db.put('platform_risk_suspect','boss',{'id':'boss','day':day_key(),'phrase':'环境存在异常','at':time.time()})
+    [todo]=[t for t in s.reconcile([],[]) if t['kind']=='platform_risk_suspect']
+    assert todo['status']=='pending' and todo['manual_close'] is True
+    for word in ('环境存在异常','任务照常运行','执行浏览器','候选人自己','关闭'):assert word in todo['detail']
+    assert s.update(todo['id'],{'status':'resolved','note':'候选人消息里的话'})['status']=='resolved'
+    assert [t for t in s.reconcile([],[]) if t['kind']=='platform_risk_suspect'][0]['status']=='resolved'
+
+
+# 11-28 第二批 B（11-27 草稿暂停 311 分钟）：登录、验证、草稿类暂停的原待办保留到任务恢复，补一句系统会自动只读检查；
+# 到上限写明“已停止自动检查，处理后请点继续”；页面仍有问题时不新增待办。
+def _draft_pause(tmp_path):
+    from cloakup.account_execution import AccountExecution
+    db=Database(tmp_path);s=AttentionStore(db);a=AccountExecution(db)
+    a.set_task('task',['case'],'paused',actor='system',reason='selection_blocked:draft_present')
+    run={'id':'r'*32,'account_runner':True,'status':'running','created':1,'selection_recovery':{'case':{'status':'blocked','task_id':'task','incident_id':'i1','updated_at':1,
+         'attempts':1,'max_attempts':3,'diagnostics':{'stage':'recover_guard','reason':'draft_present'}}}}
+    return db,s,a,run
+
+
+def test_11_27_draft_pause_todo_says_the_system_checks_and_closes_after_the_automatic_resume(tmp_path):
+    db,s,a,run=_draft_pause(tmp_path)
+    [todo]=[t for t in s.reconcile([run],[]) if t['kind']=='execution_recovery']
+    assert todo['status']=='pending' and '约每 10 分钟只读查看一次' in todo['detail'] and '不会替你登录' in todo['detail']
+    # 页面仍有问题、系统查了几次：还是同一条待办，不新增
+    db.put('page_recovery','page_problem',{'id':'page_problem','task_ids':['task'],'checks':3,'result':'waiting','reason':'draft_present'})
+    assert [t['id'] for t in s.reconcile([run],[]) if t['status']!='resolved']==[todo['id']]
+    # 系统恢复后（第一轮只读核验）旧异常转为重新核验，核验通过后自动关闭
+    a.set_task('task',['case'],'running',actor='system',reason='page_recovered')
+    run['selection_recovery']['case'].update(status='recovered')
+    assert all(t['status']=='resolved' for t in s.reconcile([run],[]) if t['kind']=='execution_recovery')
+
+
+def test_11_27_draft_pause_todo_says_automatic_checks_stopped_at_the_cap(tmp_path):
+    db,s,a,run=_draft_pause(tmp_path)
+    db.put('page_recovery','page_problem',{'id':'page_problem','task_ids':['task'],'checks':36,'result':'capped','cap':'incident','reason':'本次暂停已自动检查 36 次（约 6 小时）仍未处理好'})
+    [todo]=[t for t in s.reconcile([run],[]) if t['kind']=='execution_recovery']
+    assert '已停止自动检查' in todo['detail'] and '点继续' in todo['detail'] and '36 次' in todo['detail'] and '约每 10 分钟' not in todo['detail']
+
+
+def test_page_problem_todo_does_not_promise_checks_without_an_executor_or_browser(tmp_path):
+    db,s,a,run=_draft_pause(tmp_path)
+    run.update(status='failed',browser_kept_open=False)
+    [todo]=[t for t in s.reconcile([run],[]) if t['kind']=='execution_recovery']
+    assert '系统不会自动检查' in todo['detail'] and '约每 10 分钟' not in todo['detail']
+
+
+def test_11_26_login_executor_error_todo_says_the_system_checks_then_stops_at_the_cap(tmp_path):
+    # 11-26 10:37 “BOSS 已显示登录表单”：执行器出错停下，浏览器保留；任务异常待办补一句自动检查，到上限写明停止
+    from cloakup.account_execution import AccountExecution
+    db=Database(tmp_path);s=AttentionStore(db);a=AccountExecution(db)
+    run={'id':'r'*32,'mode':'boss_autopilot','account_runner':True,'status':'failed','created':1,'params':{},'restart_blocked':True,'browser_kept_open':True,
+         'error':'SourcingError: BOSS 已显示登录表单，请在专用窗口重新登录后继续；未读取岗位'}
+    member=a.set_task('task',['case'],'paused',reason='executor_error:SourcingError')
+    member['page_pause']={'reason':'login_required','at':member['history'][-1]['at'],'run_id':run['id']};db.put('account_task','task',member)
+    [todo]=[t for t in s.reconcile([run],[]) if t['title']=='任务异常待处理']
+    assert '约每 10 分钟只读查看一次' in todo['detail'] and '登录表单' in todo['detail']
+    db.put('page_recovery','page_problem',{'id':'page_problem','task_ids':['task'],'result':'capped','cap':'daily','reason':'今天已自动检查 72 次'})
+    [todo]=[t for t in s.reconcile([run],[]) if t['title']=='任务异常待处理']
+    assert '已停止自动检查（今天已自动检查 72 次）' in todo['detail'] and '点继续' in todo['detail']
+    # 系统恢复后（新的执行器运行）待办自动关闭
+    a.set_task('task',['case'],'running',actor='system',reason='page_recovered')
+    newer={'id':'n'*32,'mode':'boss_autopilot','account_runner':True,'status':'running','created':2,'params':{}}
+    assert all(t['status']=='resolved' for t in s.reconcile([run,newer],[]) if t['title']=='任务异常待处理')
+
+
+def test_fix1_after_a_service_restart_the_todo_does_not_promise_checks(tmp_path,monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY','test-only')
+    # 修正轮 1：服务重启后执行浏览器已关，失败运行上留着 browser_kept_open=True；启动时清掉，待办照实说不会自动检查、处理后点继续
+    from cloakup.workbench import Workbench
+    from cloakup.account_execution import AccountExecution
+    m=Workbench(tmp_path);m.close()
+    db=m.db;a=AccountExecution(db)
+    run={'id':'r'*32,'mode':'boss_autopilot','account_runner':True,'status':'failed','created':1,'params':{},'restart_blocked':True,'browser_kept_open':True,
+         'error':'SourcingError: BOSS 已显示登录表单，请在专用窗口重新登录后继续；未读取岗位'}
+    db.put('run',run['id'],run)
+    member=a.set_task('task',['case'],'paused',reason='executor_error:SourcingError')
+    member['page_pause']={'reason':'login_required','at':member['history'][-1]['at'],'run_id':run['id']};db.put('account_task','task',member)
+    m=Workbench(tmp_path)
+    try:
+        assert m.jobs[run['id']]['browser_kept_open'] is False
+        [todo]=[t for t in m.attention.reconcile(list(m.jobs.values()),[]) if t['title']=='任务异常待处理']
+        assert '系统不会自动检查' in todo['detail'] and '点继续' in todo['detail'] and '约每 10 分钟' not in todo['detail']
+    finally:m.close()
+
+
+def test_fix1_todo_says_stopped_when_this_task_used_its_own_checks_and_hints_the_chat_page(tmp_path):
+    db,s,a,run=_draft_pause(tmp_path)
+    db.put('page_recovery','page_problem',{'id':'page_problem','task_ids':['task'],'result':'waiting','reason':'page_changed','member_checks':{'task':{'at':0,'checks':36}}})
+    [todo]=[t for t in s.reconcile([run],[]) if t['kind']=='execution_recovery']
+    assert '已停止自动检查' in todo['detail'] and '点继续' in todo['detail']
+    db.put('page_recovery','page_problem',{'id':'page_problem','task_ids':['task'],'result':'waiting','reason':'page_changed','member_checks':{'task':{'at':0,'checks':2}}})
+    [todo]=[t for t in s.reconcile([run],[]) if t['kind']=='execution_recovery']
+    assert '不在沟通页' in todo['detail'] and '“消息”' in todo['detail'] and '约每 10 分钟' in todo['detail']
+
+
+def test_todo_says_draft_checks_wait_while_another_task_drives_the_page(tmp_path):
+    # 11-28 二批终审：另一个任务在运行时系统不查输入框草稿暂停；执行器自己在别的页面时也不让管理员去切回沟通页。
+    db,s,a,run=_draft_pause(tmp_path)
+    db.put('page_recovery','page_problem',{'id':'page_problem','task_ids':['task'],'result':'executor_active','reason':'page_changed','member_checks':{'task':{'at':0,'checks':2}}})
+    [todo]=[t for t in s.reconcile([run],[]) if t['kind']=='execution_recovery']
+    assert '不在沟通页' not in todo['detail'] and '其他任务在运行' in todo['detail']
+
+
+def test_daily_action_budget_todo_only_for_the_day_and_closes_itself(tmp_path,monkeypatch):
+    # 11-28 第二批 D：账号当天页面操作用满上限（11-28 外挂警告加固：1500→1000）次，生成“今天的页面操作已达上限”（只能自动关闭）；本小时用满不生成待办；次日自动关闭。
+    import cloakup.account_execution as ae
+    from types import SimpleNamespace as NS
+    from cloakup.attention import AUTO_CLOSE_ONLY
+    db=Database(tmp_path);s=AttentionStore(db);a=ae.AccountExecution(db)
+    clock=[1_800_000_000.0]
+    monkeypatch.setattr(ae,'time',NS(time=lambda:clock[0]))
+    def todo():return next((t for t in s.reconcile([],[]) if t['kind']=='action_budget'),None)
+    start=clock[0]-clock[0]%3600
+    for i in range(40):a.spend_action('click',now=start+i)
+    clock[0]=start+600
+    assert a.action_budget()['exhausted']=='hour' and todo() is None
+    db.put('action_budget',ae.BOSS_ENV,{**db.get('action_budget',ae.BOSS_ENV),'day_used':250})
+    item=todo()
+    assert item['status']=='pending' and item['title']=='今天的页面操作已达上限' and item['manual_close'] is False and 'action_budget' in AUTO_CLOSE_ONLY
+    assert '250' in item['detail'] and '下一个执行时段' in item['detail'] and '明天' not in item['detail'] and '自动关闭' in item['detail']
+    clock[0]+=86400
+    assert todo()['status']=='resolved'
+
+
+@pytest.mark.real_limits
+def test_schedule_that_never_meets_the_window_ceiling_raises_a_todo(tmp_path):
+    # 11-28 警告后降强度 Fix round 1：任务自己的时段和系统上限（工作日 9:30–12:00、13:30–18:00）没有交集（例如只在晚上或只在周末）时，
+    # 任务一直“等待执行时段”、永远不运行，却没有任何提示。生成待办（只能随真实状态关闭），时段改到有交集或任务停止后自动关闭。
+    import cloakup.account_execution as ae
+    from cloakup.attention import AUTO_CLOSE_ONLY
+    db=Database(tmp_path);s=AttentionStore(db);a=ae.AccountExecution(db)
+    base={'enabled':True,'timezone':'Asia/Shanghai','weekdays':[0,1,2,3,4,5,6],'work_minutes':50,'rest_min_minutes':5,'rest_max_minutes':10}
+    def put(windows,weekdays=None):db.put('task','task',{'id':'task','config':{'name':'寻访任务','schedule':{**base,'windows':windows,**({'weekdays':weekdays} if weekdays else {})}}})
+    def todo():return next((t for t in s.reconcile([],[]) if t['kind']=='schedule_never_runs' and t['status']!='resolved'),None)
+    put([{'start':'09:00','end':'12:00'},{'start':'13:30','end':'23:30'}]);a.set_task('task',['case'],'running')
+    assert todo() is None
+    put([{'start':'19:00','end':'23:00'}])
+    item=todo()
+    assert item and item['task_id']=='task' and item['manual_close'] is False and 'schedule_never_runs' in AUTO_CLOSE_ONLY
+    assert '9:30' in item['detail'] and '19:00–23:00' in item['detail'] and '需要' in item['detail']
+    put([{'start':'09:00','end':'18:00'}],weekdays=[5,6]);assert todo()
+    put([{'start':'09:00','end':'18:00'}]);assert todo() is None
+    put([{'start':'19:00','end':'23:00'}]);a.set_task('task',['case'],'stopped');assert todo() is None
+
+
+def test_risk_todos_show_the_account_level_cooldown_end_after_a_second_hard_notice(tmp_path):
+    # 11-29 Fix round 2（I3）：待办里的冷静期结束日只按这个任务自己的风险记录算。任务已因风险提示暂停（或只记了 idle）后又来一次硬风控，
+    # 账号级冷静期顺延了，成员记录没变，待办仍写旧日期，管理员按旧日期去恢复会被拒绝。改按账号级记录和各成员记录里最晚的一个写。
+    import time
+    from cloakup.account_execution import AccountExecution
+    from cloakup.access import note_hard_risk,cooldown_text,risk_cooldown_until
+    db=Database(tmp_path);s=AttentionStore(db);a=AccountExecution(db)
+    now=time.time();old=now-2*86400
+    for tid,reason in (('r','platform_risk_notice'),('p','manual')):
+        m=a.set_task(tid,['case-'+tid],'paused',actor='system' if tid=='r' else 'admin',reason=reason)
+        m['platform_risk']={'text':'外挂','at':old,'level':'hard',**({'idle':True} if tid=='p' else {})};db.put('account_task',tid,m)
+    def details():
+        todos=[t for t in s.reconcile([],[]) if t['kind']=='platform_risk_notice' and t['status']!='resolved']
+        assert sorted(t['task_id'] for t in todos)==['p','r'];return [t['detail'] for t in todos]
+    stale=cooldown_text(risk_cooldown_until({'at':old,'level':'hard'}))
+    assert all(stale in d for d in details())
+    end=note_hard_risk(db,'封禁',now=now);fresh=cooldown_text(end)
+    assert fresh!=stale and all(fresh in d and stale not in d for d in details())
+
+
+def test_hard_notice_with_no_restartable_task_raises_an_account_level_cooldown_todo(tmp_path):
+    # 11-29 Fix round 2（I3）：硬风控出现时任务都已停止／完成（或还没有任务）：冷静期照记、启动照拒，但没有任何待办，管理员不知道账号在冷静期。
+    # 账号在冷静期内而没有任务级风险待办时，出一条账号级待办（写明结束日）；冷静期结束后自动关闭；有任务级风险待办时不重复。
+    import time
+    from cloakup.account_execution import AccountExecution
+    from cloakup.access import note_hard_risk,cooldown_text
+    db=Database(tmp_path);s=AttentionStore(db);a=AccountExecution(db)
+    a.set_task('s',['case-s'],'stopped',actor='admin',reason='manual')
+    def risk():return [t for t in s.reconcile([],[]) if t['kind']=='platform_risk_notice' and t['status']!='resolved']
+    assert not risk()
+    now=time.time();end=note_hard_risk(db,'外挂',now=now)
+    todo,=risk()
+    assert todo['title']=='平台出现反自动化类警告，账号在冷静期' and '外挂' in todo['detail'] and cooldown_text(end) in todo['detail'] and '自动关闭' in todo['detail']
+    with pytest.raises(ValueError,match='自动解除'):s.update(todo['id'],{'status':'resolved','note':'手动关闭'})
+    m=a.set_task('p',['case-p'],'paused',actor='admin',reason='manual');m['platform_risk']={'text':'外挂','at':now,'level':'hard','idle':True};db.put('account_task','p',m)
+    assert [t.get('task_id') for t in risk()]==['p']
+    a.set_task('p',['case-p'],'stopped',actor='admin',reason='manual');assert [t['id'] for t in risk()]==[todo['id']]
+    db.put('platform_risk_cooldown','boss',{'id':'boss','text':'外挂','at':now-5*86400,'level':'hard'})
+    m=next(x for x in a.members() if x['id']=='p');m['platform_risk']={**m['platform_risk'],'at':now-5*86400};db.put('account_task','p',m)
+    assert not risk()
+
+
+def test_selector_drift_todo_text_unchanged_for_boss(tmp_path):
+    # 11-29 批 1 Task 5：待办里的文件名改由适配的定位模块推导，BOSS 的发送类定位失效待办与改造前逐字相同（改造前快照）。
+    import time
+    from cloakup import boss_selectors as bs
+    db=Database(tmp_path);bs.record(db,'chat.editor',False,0,time.time())
+    todo=[t for t in AttentionStore(db).reconcile([],[]) if t['kind']=='selector_drift']
+    assert len(todo)==1 and todo[0]['title']=='BOSS 页面结构可能变了：会话输入框'
+    assert todo[0]['detail']==('在沟通页上（地址和页面标志都确认无误、没有掉登录或验证），系统用来找「会话输入框」的页面定位（登记名 chat.editor）今天已连续 1 次一个都没找到或不符合预期，很可能是 BOSS 改了页面结构。'
+        '已做：这是发送用的定位，为免发错人，任务已按页面问题暂停，没有输入或发送任何消息；系统不会自动替换发送用的定位。'
+        '需要：请维护者打开执行浏览器（http://127.0.0.1:8766/browser/boss/vnc.html?autoconnect=1&resize=scale&path=browser/boss/websockify）对照页面，在 cloakup/boss_selectors.py 更新这一项的定位并按发布流程上线，然后在任务页恢复任务；系统再次看到它正常、或第二天不再出现时，此待办自动关闭。')
+
+
+def test_selector_override_todo_text_unchanged_for_boss(tmp_path):
+    # 11-29 批 1 终审：“页面定位已自动更新”待办与 selector_drift 共用推导出的文件名，BOSS 的待办与改造前（7ccab50）逐字相同（改造前快照）。
+    from cloakup import boss_selectors as bs
+    saved=dict(bs.OVERRIDES)
+    try:
+        db=Database(tmp_path);old=bs.REGISTRY['jobs.row']['selector']
+        db.put(bs.OVERRIDE_KIND,'jobs.row',{'id':'jobs.row','name':'jobs.row','page':'jobs','label':'职位管理列表行','original':old,'old':old,'new':'ul.job-list-v3 > li.job-card','at':1764300000.5,'rounds':3})
+        bs.load_overrides(db)
+        todo=[t for t in AttentionStore(db).reconcile([],[]) if t['kind']=='selector_override']
+        assert len(todo)==1
+        assert todo[0]['title']=='BOSS 页面定位已自动更新：职位管理列表行'
+        assert todo[0]['detail']==('在职位管理页上，系统用来找「职位管理列表行」的页面定位（登记名 jobs.row）原写法连续失效，模型只看页面结构（不含候选人内容）提议了新写法，'
+            '系统在页面上只读核对连续 3 轮都符合预期，已自动换用：原写法 ul.job-list-content > li.job-item-container → 新写法 ul.job-list-v3 > li.job-card。'
+            '已做：只换了这一项读取用的定位，发送用的定位和发送前核验都没变，任务照常运行，没有因此向候选人发送任何消息。'
+            '需要：请维护者在执行浏览器（http://127.0.0.1:8766/browser/boss/vnc.html?autoconnect=1&resize=scale&path=browser/boss/websockify）对照页面确认新写法，再改进 cloakup/boss_selectors.py；'
+            '如果新写法不对，在工作台以管理员身份请求 POST /api/selector-overrides/jobs.row/revert（带 X-Cloakup-Token，请求体 {}）即恢复原写法，立即生效（此待办随之关闭）。确认后可手动关闭此待办。')
+    finally:
+        bs.OVERRIDES.clear();bs.OVERRIDES.update(saved);bs.rebind()
+
+
+def test_liepin_page_problem_note_reads_the_liepin_check_record(tmp_path,liepin_adapter):
+    # 11-29 猎聘第 2 批 Task 2：页面问题检查记录按平台分键，待办说明读本平台的记录（BOSS 仍读 page_recovery/page_problem）。
+    from cloakup.account_execution import AccountExecution
+    from cloakup.attention import _page_check_note
+    db=Database(tmp_path);a=AccountExecution(db)
+    a.set_task('lp',['case-l'],'paused',actor='system',reason='selection_blocked:draft_present',env='liepin:default')
+    member=a.members()[0]
+    db.put('page_recovery','page_problem',{'id':'page_problem','task_ids':['lp'],'result':'capped','reason':'今天已自动检查 72 次'})
+    assert '已停止自动检查' not in _page_check_note(db,member,RUNNER)
+    db.put('page_recovery','page_problem:liepin',{'id':'page_problem:liepin','task_ids':['lp'],'result':'capped','reason':'今天已自动检查 72 次'})
+    assert '已停止自动检查' in _page_check_note(db,member,RUNNER)
+
+
+# ---- 11-29 猎聘第 2 批 Task 9：猎聘的待办标【猎聘】、正文写猎聘；BOSS 待办一字不动。 ----
+def _risk_world(tmp_path,env=None):
+    import time
+    from cloakup.account_execution import AccountExecution
+    db=Database(tmp_path);s=AttentionStore(db);a=AccountExecution(db)
+    a.set_task('t'*32,['c'*32],'paused',actor='system',reason='platform_risk_notice',**({'env':env} if env else {}))
+    m=db.get('account_task','t'*32);m['platform_risk']={'text':'外挂','at':time.time(),'level':'hard'};db.put('account_task',m['id'],m)
+    return db,s
+
+
+BOSS_RISK_DETAIL_HEAD='BOSS 页面出现“外挂”提示（这是反自动化类警告，平台可能认为账号在用外挂或第三方工具）。系统已立即暂停任务并停止本次执行，没有等提示消失后继续，也不会自动重启。需要：平台反自动化类警告后的冷静期（3 个自然日）到 '
+
+
+def test_boss_todo_text_snapshot_unchanged(tmp_path):
+    # BOSS 成员的风险待办：标题、正文开头与结尾逐字不变，没有平台前缀、没有新增引用字段。
+    db,s=_risk_world(tmp_path)
+    [todo]=[t for t in s.reconcile([],[]) if t['kind']=='platform_risk_notice']
+    assert todo['title']=='平台出现风险提示，任务已停止' and todo['detail'].startswith(BOSS_RISK_DETAIL_HEAD)
+    assert '冷静期内系统不做任何自动操作，请人工登录 BOSS 处理消息。冷静期满后恢复前，建议先人工登录 BOSS，查看账号状态和平台通知（是否有违规、限制或封禁记录），确认可以继续后手动恢复任务；' in todo['detail']
+    assert 'platform' not in todo and '猎聘' not in todo['title']+todo['detail']
+
+
+def test_liepin_todo_labelled(tmp_path):
+    db,s=_risk_world(tmp_path,env='liepin:default')
+    todos=[t for t in s.reconcile([],[]) if t['kind']=='platform_risk_notice']
+    assert len(todos)==1 and todos[0]['title']=='【猎聘】平台出现风险提示，任务已停止'
+    detail=todos[0]['detail']
+    assert detail.startswith('猎聘 页面出现“外挂”提示') and 'BOSS' not in detail and '请人工登录 猎聘 处理消息' in detail and '建议先人工登录 猎聘' in detail
+    # 再对一次账：不叠加前缀、待办编号不变。
+    again=[t for t in s.reconcile([],[]) if t['kind']=='platform_risk_notice']
+    assert [(t['id'],t['title']) for t in again]==[(todos[0]['id'],todos[0]['title'])]
+
+
+def test_account_level_cooldown_and_suspect_todos_per_platform(tmp_path):
+    # A5：账号级冷静期和疑似风险字样待办按每个已登记平台各读各的键；猎聘的标【猎聘】，BOSS 的 key 与文字不变。
+    import time
+    from cloakup.autonomy import day_key
+    db=Database(tmp_path);s=AttentionStore(db);now=time.time()
+    db.put('platform_risk_cooldown','liepin',{'id':'liepin','text':'外挂','at':now,'level':'hard'})
+    db.put('platform_risk_suspect','liepin',{'id':'liepin','day':day_key(),'phrase':'违规','at':now})
+    todos=s.reconcile([],[])
+    cool=[t for t in todos if t['kind']=='platform_risk_notice'];sus=[t for t in todos if t['kind']=='platform_risk_suspect']
+    assert [t['title'] for t in cool]==['【猎聘】平台出现反自动化类警告，账号在冷静期'] and cool[0]['platform']=='liepin'
+    assert cool[0]['detail'].startswith('猎聘 页面出现“外挂”提示') and '请人工登录 猎聘 处理消息' in cool[0]['detail'] and 'BOSS' not in cool[0]['detail']
+    assert [t['title'] for t in sus]==['【猎聘】页面出现疑似风险提示的字样'] and 'BOSS' not in sus[0]['detail'] and '“违规”' in sus[0]['detail']
+    # BOSS 同时也有：两条各自存在，BOSS 的不带前缀、编号与原来相同。
+    import hashlib
+    db.put('platform_risk_cooldown','boss',{'id':'boss','text':'外挂','at':now,'level':'hard'})
+    db.put('platform_risk_suspect','boss',{'id':'boss','day':day_key(),'phrase':'违规','at':now})
+    todos=[t for t in s.reconcile([],[]) if t['status']=='pending']
+    boss=[t for t in todos if t['kind'] in ('platform_risk_notice','platform_risk_suspect') and not t['title'].startswith('【')]
+    assert {t['title'] for t in boss}=={'平台出现反自动化类警告，账号在冷静期','页面出现疑似风险提示的字样'} and all('platform' not in t for t in boss)
+    assert any(t['id']==hashlib.sha256(('platform_risk_suspect:'+day_key()).encode()).hexdigest()[:32] for t in boss)
+    assert len([t for t in todos if t['title'].startswith('【猎聘】')])==2
+    # 猎聘任务的成员级风险待办在时，猎聘的账号级冷静期待办不出；BOSS 的照旧出。
+    from cloakup.account_execution import AccountExecution
+    AccountExecution(db).set_task('t'*32,['c'*32],'paused',actor='system',reason='platform_risk_notice',env='liepin:default')
+    m=db.get('account_task','t'*32);m['platform_risk']={'text':'外挂','at':now,'level':'hard'};db.put('account_task',m['id'],m)
+    titles=[t['title'] for t in s.reconcile([],[]) if t['status']=='pending' and t['kind']=='platform_risk_notice']
+    assert sorted(titles)==sorted(['【猎聘】平台出现风险提示，任务已停止','平台出现反自动化类警告，账号在冷静期'])
+
+
+def test_liepin_errand_stuck_todo_says_a_refresh_starts_a_readonly_run(tmp_path,monkeypatch):
+    # A4：猎聘排队超时的待办不用 BOSS 原文；R3 起没有猎聘执行器时再点刷新会直接起只读操作。BOSS 的原文不变。
+    import time
+    from cloakup import browser_errands
+    monkeypatch.setattr(browser_errands,'window_open_db',lambda db,now=None,platform='boss':True)
+    db=Database(tmp_path);s=AttentionStore(db)
+    db.put(browser_errands.KIND,'e'*32,{'id':'e'*32,'kind':'job_list','status':'pending','at':time.time()-3600,'actor':'admin','platform':'liepin'})
+    db.put(browser_errands.KIND,'f'*32,{'id':'f'*32,'kind':'job_list','status':'pending','at':time.time()-3600,'actor':'admin'})
+    todos={t['errand_id']:t for t in s.reconcile([],[]) if t['kind']=='browser_errand_stuck'}
+    lp,boss=todos['e'*32],todos['f'*32]
+    assert lp['title']=='【猎聘】岗位读取或绑定等待超时' and '再点一次刷新或绑定会带起执行' not in lp['detail'] and '猎聘账号任务' in lp['detail'] and 'BOSS' not in lp['detail']
+    # 11-29 Task 9b 裁定 R3：没有猎聘执行器时再点刷新会直接起一次只读操作；最近一次没能开始的原因写进待办
+    assert '直接起一次只读操作' in lp['detail']
+    db.put(browser_errands.KIND,'e'*32,{**db.get(browser_errands.KIND,'e'*32),'waiting':{'reason':'没有在 猎聘 上执行：当前不在系统允许的执行时段','at':time.time()}})
+    lp={t['errand_id']:t for t in s.reconcile([],[]) if t['kind']=='browser_errand_stuck'}['e'*32]
+    assert '最近一次没能开始：没有在 猎聘 上执行' in lp['detail']
+    assert boss['title']=='BOSS 岗位读取或绑定等待超时' and '没有执行器时，再点一次刷新或绑定会带起执行。' in boss['detail']
+
+
+def test_rehearsal_errand_todos_name_the_rehearsal(tmp_path,monkeypatch):
+    # 11-30 猎聘外联演练 Task 6：演练代办的待办不说“岗位读取或绑定”，也不说再点刷新会起只读运行（演练只由执行器做）。
+    import time
+    from cloakup import browser_errands
+    monkeypatch.setattr(browser_errands,'window_open_db',lambda db,now=None,platform='boss':True)
+    db=Database(tmp_path);s=AttentionStore(db)
+    base={'kind':'outreach_rehearsal','actor':'admin','platform':'liepin','case_id':'c'*32,'title':'测试职位A','at':time.time()-3600}
+    db.put(browser_errands.KIND,'e'*32,{**base,'id':'e'*32,'status':'pending','waiting':{'reason':'猎聘执行器没有在运行，演练请求保持排队','at':time.time()}})
+    stuck={t['errand_id']:t for t in s.reconcile([],[]) if t['kind']=='browser_errand_stuck'}['e'*32]
+    assert '首聊演练等待超时' in stuck['title'] and '刷新' not in stuck['detail'] and '最近一次没能开始：猎聘执行器没有在运行' in stuck['detail']
+    db.put(browser_errands.KIND,'e'*32,{**base,'id':'e'*32,'status':'failed','error':'岗位还没有生效的必须项，演练不开批'})
+    failed={t['errand_id']:t for t in s.reconcile([],[]) if t['kind']=='browser_errand' and t['status']=='pending'}['e'*32]
+    assert '首聊演练未完成' in failed['title'] and '必须项' in failed['detail'] and '没有开聊' in failed['detail']
+
+
+def test_unknown_receipt_older_than_a_week_is_let_go(tmp_path):
+    # 11-30 管理员：回执不明超过 7 天不再核对、直接放下：待办自动关闭（消息仍记回执不明，系统不会重发）。7 天内的照旧提醒。
+    import time
+    s=AttentionStore(Database(tmp_path));now=time.time()
+    person={'id':'p','status':'delivery_unknown','profile':{'display_name':'李某'},'inbox':[],'outbox':[{'id':'m','status':'delivery_unknown','intent':'reply','claimed_at':now-6*86400}]}
+    case={'id':'c'*32,'job':{'label':'岗位A'},'candidates':{'p':person}}
+    [todo]=[t for t in s.reconcile([],[case]) if t['kind']=='delivery_unconfirmed']
+    assert todo['status']=='pending'
+    person['outbox'][0]['claimed_at']=now-8*86400
+    closed=next(t for t in s.reconcile([],[case]) if t['id']==todo['id'])
+    assert closed['status']=='resolved' and closed['auto_resolved'] and person['outbox'][0]['status']=='delivery_unknown'
+
+
+def test_must_have_drafts_raise_a_todo_until_cleared(tmp_path,liepin_adapter):
+    # 11-30 Task 4 fix round 1：读到 JD 生成必须项草稿后要管理员核对保存、再发起规划：生成待办，草稿清空（保存生效）后自动关闭。
+    s=AttentionStore(Database(tmp_path))
+    case={'id':'c'*32,'platform':'liepin','job':{'label':'测试职位A'},'candidates':{},
+          'job_sourcing':{'greeting':'','outreach_terms':[],'recommend_filters':[],'must_haves':[],'must_have_drafts':[{'id':'mh_d1','text':'本科及以上学历','source':'jd','note':''},{'id':'mh_d2','text':'五年以上经验','source':'jd','note':''}]}}
+    [todo]=[t for t in s.reconcile([],[case]) if t['kind']=='must_have_drafts']
+    assert todo['status']=='pending' and todo['title']=='【猎聘】岗位必须项草稿待确认' and todo['case_id']==case['id']
+    assert '2 条' in todo['detail'] and '核对' in todo['detail'] and '规划' in todo['detail'] and 'BOSS' not in todo['detail']
+    case['job_sourcing'].pop('must_have_drafts')
+    assert next(t for t in s.reconcile([],[case]) if t['id']==todo['id'])['status']=='resolved'
+
+
+def test_same_fact_only_raises_one_todo(tmp_path):
+    # 12-01 3a 设计 5.5：同一条事实带联系方式，两位候选人都被拦下 → 只出一条待办（按来源去重），列出两位编号与类别，不含号码原文；都发出过新消息后自动关闭。
+    s=AttentionStore(Database(tmp_path))
+    blocked=lambda cid:{'id':cid,'inbox':[],'outbox':[{'id':'d'+cid,'status':'stale','text':'电话 13800138000','created_at':100}],'contact_blocked':{'at':100,'categories':['phone'],'source_id':'fact:2'}}
+    case={'id':'c'*32,'job':{'label':'测试岗位'},'candidates':{'a':blocked('a'),'b':blocked('b'),'z':{'id':'z','inbox':[],'outbox':[]}},'faq':[]}
+    todos=[t for t in s.reconcile([],[case]) if t['kind']=='contact_blocked']
+    assert len(todos)==1 and todos[0]['candidate_ids']==['a','b'] and '编号 1、2' in todos[0]['detail'] and '电话号码' in todos[0]['detail']
+    assert '13800138000' not in str(todos) and todos[0]['manual_close']
+    case['candidates']['a']['outbox'].append({'id':'s1','status':'sent','created_at':200})
+    assert next(t for t in s.reconcile([],[case]) if t['kind']=='contact_blocked')['status']=='pending'
+    case['candidates']['b']['outbox'].append({'id':'s2','status':'sent','created_at':200})
+    assert all(t['status']=='resolved' for t in s.reconcile([],[case]) if t['kind']=='contact_blocked')
+
+
+def test_origin_unknown_deferral_says_why_in_the_isolated_chat_todo(tmp_path):
+    # 12-01 3a Task 3 复核遗留：因读不出会话由谁发起而放下的会话，待办不能说成“页面上的人或岗位对不上”。
+    import time
+    s=AttentionStore(Database(tmp_path))
+    case=_question_case([])
+    case['candidates']['one'].update(conversation={'chat_id':'u1'},profile={'display_name':'候选人 9'})
+    case['deferred_chat_ids']=['u1'];case['deferred_chat_since']={'u1':time.time()-25*3600}
+    case['audit']=[{'kind':'conversation_origin_unknown','at':time.time()-25*3600+1,'details':{'chat_id':'u1'}}]
+    [todo]=[t for t in s.reconcile([],[case]) if t['kind']=='isolated_chat']
+    assert '读不出这条会话由谁发起' in todo['detail'] and '对不上' not in todo['detail'] and 'BOSS' not in todo['detail']
+
+
+def test_question_todo_uses_the_case_platform_reply_target(tmp_path,monkeypatch):
+    # 12-01 3a 终审 M1：问题待办里的 reply_target(c) 没传平台，猎聘候选人按 BOSS 的平台文字挑“要回应的那条”。现在按岗位所属平台；BOSS 不变。
+    from cloakup import decision_runtime
+    seen=[];real=decision_runtime.reply_target
+    monkeypatch.setattr(decision_runtime,'reply_target',lambda person,platform='boss':seen.append(platform) or real(person,platform))
+    person=lambda:{'id':'p','status':'waiting_reply','inbox':[{'external_id':'q1','text':'请问底薪多少？'}],'outbox':[],'history':[],'platform_actions':[]}
+    cases=[{'id':'l'*32,'platform':'liepin','job':{'label':'测试岗位'},'faq':[],'candidates':{'p':person()}},{'id':'b'*32,'job':{'label':'测试岗位'},'faq':[],'candidates':{'p':person()}}]
+    AttentionStore(Database(tmp_path)).reconcile([],cases)
+    assert seen==['liepin','boss']
+
+
+def test_sourcing_overview_counts_first_contacts_per_platform():
+    # 12-02 猎聘第 3b 批 Task 2：每日上限按岗位所在平台（BOSS 8；猎聘跟级别，没有库按第 1 级 5），当天首聊数按平台分开给出。
+    import time
+    def case(cid,n,**extra):
+        return {'id':cid,'job':{'label':cid},'autonomy':{'enabled':True,'daily_new_limit':20},'candidates':{'p%d'%i:{'outbox':[{'intent':'first_contact','status':'sent','claimed_at':time.time()}]} for i in range(n)},**extra}
+    class Db:
+        def get(self,kind,key):
+            if (kind,key)==('outreach_level','liepin'):return {'id':'liepin','level':3}
+            raise FileNotFoundError(kind)
+    view=sourcing_overview([case('b',3),case('l',2,platform='liepin')],[])
+    assert [(r['platform'],r['daily_limit'],r['today_claimed']) for r in view['jobs']]==[('boss',8,3),('liepin',5,2)]
+    assert view['account_claimed']==5 and view['claimed_by_platform']=={'boss':3,'liepin':2}
+    assert [r['daily_limit'] for r in sourcing_overview([case('b',0),case('l',0,platform='liepin')],[],Db())['jobs']]==[8,20]
+
+
+def test_todo_for_admin_first_contact_and_auto_close(tmp_path):
+    # 12-02 猎聘第 3b 批 Task 5（设计 4.3）：猎聘首聊人工阶段的代点记录 → 待办写清候选人编号、岗位、开聊职位、招呼语原文、简历标识、详情页地址、操作顺序和“一键免费开聊请点 × 关闭”；
+    # 记录转 sent → 关闭；超过 7 天 → 关闭，执行器安全点把记录作废（expired）。
+    import time
+    from cloakup import liepin_contact
+    from cloakup.sourcing import CaseStore
+    db=Database(tmp_path);store=CaseStore(tmp_path,db);s=AttentionStore(db)
+    case=store.create('https://h.liepin.com/job/showlistpage','测试职位A');store.bind_job(case,{'title':'测试职位A','requirements':'职业要求'});case=store.load(case['id'])
+    assert case['platform']=='liepin'
+    person=store.add_candidate(case,'liepin-res:res0001','https://h.liepin.com/search/getConditionItem',{'geek_id':'res0001','display_name':'候选人 3','summary':'张某某 职业经历'})
+    msg=store.draft(case,person['id'],'first_contact','您好，看到您的经历想聊聊')
+    task={'job_title':'测试职位A（平台）','greeting':'您好，看到您的经历想聊聊','resume_no':'res0001','detail_url':'https://h.liepin.com/resume/showresumedetail?res_id_encode=res0001'}
+    record=lambda c:store._message(store.candidate(c,person['id']),msg['id'])
+    record(case).update(status='admin_pending',admin_pending_at=time.time(),admin_task=task);store.save(case)
+    [todo]=[t for t in s.reconcile([],[store.load(case['id'])]) if t['kind']=='liepin_first_contact']
+    assert todo['status']=='pending' and todo['title']=='【猎聘】请在猎聘上亲手打一次招呼' and todo['candidate_id']==person['id'] and todo['message_id']==msg['id'] and todo['manual_close']
+    for word in ('候选人 3','测试职位A','测试职位A（平台）','您好，看到您的经历想聊聊','res0001',task['detail_url'],'告知维护方','暂停猎聘任务','可操作模式','弹窗出现后停一下','发出后停一下','再告诉维护方恢复任务',
+                 '发出后弹出的“一键免费开聊”请点 × 关闭','没有点击任何按钮','7 天',
+                 # 12-02 3b 上线前摸底：按实际走过的路径写具体（noVNC 可操作地址、经 noVNC 剪贴板粘贴详情页地址、新标签页、不要动沟通页标签）。
+                 'view_only=0','剪贴板','Ctrl+V','新开一个标签页','不要在沟通页标签里操作'):assert word in todo['detail'],word
+    # 12-02 画面和工作台一个端口：猎聘待办指向猎聘自己的执行浏览器链接（/browser/liepin/），不是 BOSS 的。
+    assert 'http://127.0.0.1:8766/browser/liepin/vnc.html?autoconnect=1&resize=scale&path=browser/liepin/websockify&view_only=0' in todo['detail'] and '/browser/boss/' not in todo['detail']
+    assert '张某某' not in str(todo) and todo['id']==__import__('hashlib').sha256(liepin_contact.todo_key(case['id'],person['id'],msg['id']).encode()).hexdigest()[:32]
+    # 系统对上后记录转 sent：待办关闭。
+    case=store.load(case['id']);record(case).update(status='sent',approval_actor='admin_on_behalf');store.save(case)
+    assert [t['status'] for t in s.reconcile([],[store.load(case['id'])]) if t['kind']=='liepin_first_contact']==['resolved']
+    # 重新等管理员、已超过 7 天：待办关闭；执行器安全点作废这条记录，这位不再联系。
+    case=store.load(case['id']);record(case).update(status='admin_pending',admin_pending_at=time.time()-7*86400-60);record(case).pop('approval_actor');store.save(case)
+    assert [t['status'] for t in s.reconcile([],[store.load(case['id'])]) if t['kind']=='liepin_first_contact']==['resolved']
+    assert liepin_contact.expire_admin_pending(store)==1 and record(store.load(case['id']))['status']=='expired'
+    assert [t['status'] for t in s.reconcile([],[store.load(case['id'])]) if t['kind']=='liepin_first_contact']==['resolved']
+    # 还在 7 天内的照常提醒。
+    case=store.load(case['id']);record(case).update(status='admin_pending',admin_pending_at=time.time()-6*86400);store.save(case)
+    assert liepin_contact.expire_admin_pending(store)==0 and [t['status'] for t in s.reconcile([],[store.load(case['id'])]) if t['kind']=='liepin_first_contact']==['pending']
+    # fix round 1：管理员决定不联系这一位，写说明关闭待办 → 安全点把记录作废（这位不再联系），不必等满 7 天；待办保持关闭。
+    with pytest.raises(ValueError):s.update(todo['id'],{'status':'resolved','note':''})
+    s.update(todo['id'],{'status':'resolved','note':'这位不合适，不联系'})
+    assert record(store.load(case['id']))['status']=='admin_pending' and liepin_contact.manual_hold(store)=='pending'
+    assert liepin_contact.expire_admin_pending(store)==1 and liepin_contact.expire_admin_pending(store)==0
+    done=record(store.load(case['id']));audit=[a for a in store.load(case['id'])['audit'] if a['kind']=='first_contact_admin_expired'][-1]
+    assert done['status']=='expired' and '这位不合适，不联系' in audit['details']['reason'] and liepin_contact.manual_hold(store) is None  # 交出是 6 天前：今天可以再交下一位
+    assert [t['status'] for t in s.reconcile([],[store.load(case['id'])]) if t['kind']=='liepin_first_contact']==['resolved']
+
+
+def test_handoff_todo_cautions_and_a_sent_close_note_keeps_the_record_12_02_终审(tmp_path):
+    # 12-02 终审 I1 与附带项：交出待办另写①交出后到亲手打招呼前别用同一条招呼语在同一职位上联系其他同姓的人；②发出后关闭简历详情页再告诉维护方恢复任务；
+    # ③关闭时备注写“已发”＝已经发出（记录保持等核对，之后在“我发起的”里对上），备注写别的＝决定不联系（记录作废）。
+    import time
+    from cloakup import liepin_contact
+    from cloakup.sourcing import CaseStore
+    db=Database(tmp_path);store=CaseStore(tmp_path,db);s=AttentionStore(db)
+    case=store.create('https://h.liepin.com/job/showlistpage','测试职位A');store.bind_job(case,{'title':'测试职位A','requirements':'职业要求'});case=store.load(case['id'])
+    person=store.add_candidate(case,'liepin-res:res0001','https://h.liepin.com/search/getConditionItem',{'geek_id':'res0001','display_name':'候选人 3','summary':'资料'})
+    msg=store.draft(case,person['id'],'first_contact','您好，看到您的经历想聊聊')
+    record=lambda c:store._message(store.candidate(c,person['id']),msg['id'])
+    record(case).update(status='admin_pending',admin_pending_at=time.time(),admin_task={'job_title':'测试职位A','greeting':'您好，看到您的经历想聊聊'});store.save(case)
+    [todo]=[t for t in s.reconcile([],[store.load(case['id'])]) if t['kind']=='liepin_first_contact']
+    for part in ('交出后到您亲手打招呼前，请不要用同一条招呼语在同一职位上联系其他同姓的人，否则系统可能认不清是哪一位。',
+                 '发出后请关闭您打开的简历详情页，再告诉维护方恢复任务。','如已发出，关闭时备注写“已发”；如决定不联系，备注写别的内容'):assert part in todo['detail'],part
+    s.update(todo['id'],{'status':'resolved','note':'已发，下午两点点的'})
+    assert liepin_contact.expire_admin_pending(store)==0 and record(store.load(case['id']))['status']=='admin_pending' and liepin_contact.manual_hold(store)=='pending'
+    assert [t['status'] for t in s.reconcile([],[store.load(case['id'])]) if t['kind']=='liepin_first_contact']==['resolved']
+    # 说“已发”的记录照常 7 天没对上才作废。
+    case=store.load(case['id']);record(case)['admin_pending_at']=time.time()-7*86400-60;store.save(case)
+    assert liepin_contact.expire_admin_pending(store)==1 and record(store.load(case['id']))['status']=='expired'
+
+
+def test_unmatched_system_first_contact_gets_a_todo_after_a_day_12_02_终审(tmp_path):
+    # 12-02 终审 I2：系统发出的首聊（sent，回执只有第一步、没有会话）在“我发起的”里一直没对上：候选人在那条会话里回复也不会被处理，以前没有待办。
+    # 现在超过 24 小时还没对上就出待办（编号、岗位、详情页地址，不写姓名）；记录拿到会话回执时自动关闭，也可以写说明关闭。还欠核对结果的行一直没有结果时同样提醒。
+    import time
+    from cloakup.sourcing import CaseStore
+    db=Database(tmp_path);store=CaseStore(tmp_path,db);s=AttentionStore(db)
+    case=store.create('https://h.liepin.com/job/showlistpage','测试职位A');store.bind_job(case,{'title':'测试职位A','requirements':'职业要求'});case=store.load(case['id'])
+    person=store.add_candidate(case,'liepin-res:res0002','https://h.liepin.com/search/getConditionItem',{'geek_id':'res0002','display_name':'王某某','summary':'资料'})
+    msg=store.draft(case,person['id'],'first_contact','您好，看到您的经历想聊聊')
+    record=lambda c:store._message(store.candidate(c,person['id']),msg['id'])
+    url='https://h.liepin.com/resume/showresumedetail?res_id_encode=res0002'
+    def put(**change):
+        c=store.load(case['id']);record(c).update(change);store.save(c)
+    def todos():return [t for t in s.reconcile([],[store.load(case['id'])]) if t['kind']=='liepin_first_contact_unmatched']
+    put(status='sent',approval_actor='automation',claimed_at=time.time()-3600,sent_at=time.time()-3600,receipt={'evidence':'按钮变了','delivery_status':'submitted','url':url})
+    assert todos()==[]
+    put(claimed_at=time.time()-25*3600)
+    [todo]=todos()
+    assert todo['status']=='pending' and todo['title']=='【猎聘】已发出的招呼没能在沟通页对上' and todo['manual_close'] and todo['candidate_id']==person['id'] and todo['message_id']==msg['id']
+    for part in ('发生了什么','已做','需要','编号 1','测试职位A',url,'简历标识 res0002','在猎聘“我发起的”里找到这位，如对方已回复请人工接续'):assert part in todo['detail'],part
+    assert '王某某' not in str(todo)
+    put(receipt={'evidence':'x','conversation':{'chat_id':'c1'}})
+    assert [t['status'] for t in todos()]==['resolved']
+    # 管理员代点的、BOSS 的、管理员发的都不算；回执不明另有待办。
+    put(receipt={'evidence':'x','delivery_status':'submitted'},approval_actor='admin_on_behalf')
+    assert [t['status'] for t in todos()]==['resolved']
+    # 欠核对结果的行一直没结果（delivery_unknown 也在内）：同一条待办。
+    put(approval_actor='automation',status='delivery_unknown')
+    c=store.load(case['id']);c['first_contact_owed']={msg['id']:{'c9':0}};store.save(c)
+    assert [t['status'] for t in todos()]==['pending']
+    s.update(todos()[0]['id'],{'status':'resolved','note':'看过了，没回复'})
+    assert [t['status'] for t in todos()]==['resolved']
+
+
+def test_unmatched_first_contact_todo_is_liepin_only_12_02_终审复审(tmp_path):
+    # 12-02 终审复审：“已发出的招呼没能在沟通页对上”只属于猎聘（“我发起的”核对）。BOSS 的首聊同样是 automation 发出、对方回复前没有会话，
+    # 24 小时后不能因此出这条待办（BOSS 行为不变）。
+    import time
+    from cloakup.sourcing import CaseStore
+    db=Database(tmp_path);store=CaseStore(tmp_path,db);s=AttentionStore(db)
+    case=store.create('https://www.zhipin.com/','测试职位B');store.bind_job(case,{'title':'测试职位B','requirements':'职业要求'});case=store.load(case['id'])
+    assert case['platform']=='boss'
+    person=store.add_candidate(case,'geek-b1','https://www.zhipin.com/web/chat/recommend',{'geek_id':'b1','display_name':'候选人 1','summary':'资料'})
+    msg=store.draft(case,person['id'],'first_contact','您好，想聊聊这个机会')
+    c=store.load(case['id']);store._message(store.candidate(c,person['id']),msg['id']).update(status='sent',approval_actor='automation',claimed_at=time.time()-25*3600,sent_at=time.time()-25*3600,receipt={'evidence':'打招呼点击正常返回','delivery_status':'submitted'});store.save(c)
+    assert [t for t in s.reconcile([],[store.load(case['id'])]) if t['kind']=='liepin_first_contact_unmatched']==[]
+
+
+def test_greeting_contact_todo_checks_the_rendered_greeting_12_02_终审(tmp_path):
+    # 12-02 终审附带项：开聊前查的是代入岗位名之后的招呼语（greeting_policy.render），待办也按同一段文字看：岗位名里带联系方式时待办同样在。
+    from cloakup.sourcing import CaseStore
+    db=Database(tmp_path);store=CaseStore(tmp_path,db);s=AttentionStore(db)
+    case={'id':'d'*32,'platform':'liepin','job':{'label':'岗位 13800138000'},'desired_greeting':'您好，{{岗位名称}} 想聊聊','candidates':{},
+          'first_contact_hold':{'kind':'greeting_contact','categories':['phone'],'at':1}}
+    [todo]=[t for t in s.reconcile([],[case]) if t['kind']=='liepin_greeting_contact']
+    assert todo['status']=='pending' and '电话号码' in todo['detail']  # 岗位名本身照常写在待办里
+    case['job']['label']='测试岗位'
+    assert [t['status'] for t in s.reconcile([],[case]) if t['kind']=='liepin_greeting_contact']==['resolved']
+
+
+def test_liepin_first_contact_hold_todos_follow_the_case_record(tmp_path):
+    # 12-02 猎聘第 3b 批 Task 5：开聊弹窗与岗位记录对不上（按 kind 写职位／打招呼语／复核）、招呼语含联系方式（只写类别）；记录清掉或话术改好后自动关闭，都不能手动关闭。
+    from cloakup import liepin_contact
+    from cloakup.account_execution import AccountExecution
+    db=Database(tmp_path);s=AttentionStore(db);account=AccountExecution(db);account.set_task('lp-task',['c'*32],'running',env='liepin:default')
+    case={'id':'c'*32,'platform':'liepin','job':{'label':'测试岗位'},'platform_job':{'platform':'liepin','encrypt_id':'12345678','title':'平台职位名'},'desired_greeting':'您好，方便聊聊吗','candidates':{}}
+    setup=lambda:[t['status'] for t in s.reconcile([],[case]) if t['kind']=='liepin_contact_setup']
+    for kind,words in (('job',('平台职位名','重新绑定')),('greeting',('打招呼语','完全一致','不自动跟随')),('verify',('复核','维护方'))):
+        case['first_contact_hold']={'kind':'contact_setup','mismatch':kind,'at':1,**liepin_contact.hold_basis(case)}
+        [todo]=[t for t in s.reconcile([],[case]) if t['kind']=='liepin_contact_setup' and t['status']=='pending']
+        for word in words+('测试岗位','没有发出消息','释放发送占位','自动关闭'):assert word in todo['detail'],word
+        assert todo['manual_close'] and todo['mismatch']==kind
+    # fix round 1：岗位的首聊话术改了、绑定的职位换了、岗位不在运行中的任务里了 → 不等下一次开聊，待办就关闭；改回原样（问题还在）又出现。
+    case['desired_greeting']='您好，想和您聊聊';assert setup()==['resolved']
+    case['desired_greeting']='您好，方便聊聊吗';assert setup()==['pending']
+    case['platform_job']['encrypt_id']='87654321';assert setup()==['resolved']
+    case['platform_job']['encrypt_id']='12345678';assert setup()==['pending']
+    account.set_task('lp-task',['c'*32],'paused',actor='admin',reason='manual');assert setup()==['resolved']
+    account.set_task('lp-task',['c'*32],'running');assert setup()==['pending']
+    account.set_task('lp-task',[],'running');assert setup()==['resolved']
+    account.set_task('lp-task',['c'*32],'running');assert setup()==['pending']
+    case.pop('first_contact_hold')
+    assert setup()==['resolved']
+    case['first_contact_hold']={'kind':'greeting_contact','categories':['phone'],'at':1};case['desired_greeting']='您好，电话 13800138000'
+    [todo]=[t for t in s.reconcile([],[case]) if t['kind']=='liepin_greeting_contact']
+    assert todo['status']=='pending' and '电话号码' in todo['detail'] and '13800138000' not in str(todo) and not todo['manual_close']
+    case['desired_greeting']='您好，方便聊聊吗'
+    assert [t['status'] for t in s.reconcile([],[case]) if t['kind']=='liepin_greeting_contact']==['resolved']
+
+
+def test_setup_hold_is_dropped_when_resolved_or_dismissed(tmp_path):
+    # 12-02 Task 5 fix round 1（复核 Important 1）：“开聊弹窗对不上”的记录不能只等下一次开聊成功才清。执行器安全点在这些情况下把它去掉：
+    # 岗位话术改了、绑定职位换了、岗位不在运行中的任务里了、管理员写说明关闭了待办（下一批在页面上重新核对）。问题还在、没人处理时保留。
+    import time
+    from cloakup import liepin_contact
+    from cloakup.sourcing import CaseStore
+    db=Database(tmp_path);store=CaseStore(tmp_path,db);s=AttentionStore(db)
+    case=store.create('https://h.liepin.com/job/showlistpage','测试职位A');store.bind_job(case,{'title':'测试职位A','requirements':'职业要求'});cid=case['id']
+    def held(**change):
+        case=store.load(cid);case['platform_job']={'platform':'liepin','encrypt_id':'12345678','title':'测试职位A'};case['desired_greeting']='您好，方便聊聊吗'
+        case['first_contact_hold']={'kind':'contact_setup','mismatch':'greeting','at':time.time(),**liepin_contact.hold_basis(case)}
+        for key,value in change.items():
+            if key=='job_id':case['platform_job']['encrypt_id']=value
+            else:case[key]=value
+        store.save(case)
+    has=lambda:'first_contact_hold' in store.load(cid)
+    held();assert liepin_contact.settle_setup_holds(store,{cid})==0 and has()
+    held(desired_greeting='您好，想和您聊聊');assert liepin_contact.settle_setup_holds(store,{cid})==1 and not has()
+    held(job_id='87654321');assert liepin_contact.settle_setup_holds(store,{cid})==1 and not has()
+    held();assert liepin_contact.settle_setup_holds(store,set())==1 and not has()
+    assert [a['details']['reason'] for a in store.load(cid)['audit'] if a['kind']=='first_contact_hold_cleared']==['岗位的首聊话术或绑定职位已改动']*2+['岗位已不在运行中的任务里']
+    # 管理员写说明关闭待办：记录去掉；同一岗位之后再次对不上是新的一条待办，不会被上次的关闭盖住。
+    from cloakup.account_execution import AccountExecution
+    AccountExecution(db).set_task('lp-task',[cid],'running',env='liepin:default')
+    held();[todo]=[t for t in s.reconcile([],[store.load(cid)]) if t['kind']=='liepin_contact_setup'];assert todo['status']=='pending'
+    s.update(todo['id'],{'status':'resolved','note':'已在猎聘改回原来的打招呼语'})
+    assert has() and liepin_contact.settle_setup_holds(store,{cid})==1 and not has() and liepin_contact.settle_setup_holds(store,{cid})==0
+    assert '已在猎聘改回原来的打招呼语' in store.load(cid)['audit'][-1]['details']['reason']
+    assert [t['status'] for t in s.reconcile([],[store.load(cid)]) if t['kind']=='liepin_contact_setup']==['resolved']
+    time.sleep(1.1);held()
+    assert sorted(t['status'] for t in s.reconcile([],[store.load(cid)]) if t['kind']=='liepin_contact_setup')==['pending','resolved']
+
+
+def test_daily_action_budget_todo_is_per_platform(tmp_path,monkeypatch,liepin_adapter):
+    # 12-02 第 3b 批 Task 3 评审：执行器在猎聘当天页面操作用满时说“已生成待办”，但待办只看 BOSS 的预算、猎聘的出不来。
+    # 改为每个登记的平台各看各的预算：猎聘的标【猎聘】、正文写猎聘、上限按它的级别；BOSS 的 key、标题、正文与原来一字不差。
+    import hashlib
+    import cloakup.account_execution as ae
+    from types import SimpleNamespace as NS
+    def ident(key):return hashlib.sha256(key.encode()).hexdigest()[:32]
+    db=Database(tmp_path);s=AttentionStore(db);a=ae.AccountExecution(db)
+    clock=[1_800_000_000.0]
+    monkeypatch.setattr(ae,'time',NS(time=lambda:clock[0]))
+    def todos():return [t for t in s.reconcile([],[]) if t['kind']=='action_budget' and t['status']=='pending']
+    env=liepin_adapter.environment_id
+    a.spend_action('click',now=clock[0],env=env)
+    db.put('action_budget',env,{**db.get('action_budget',env),'day_used':250})   # 第 1 级：每天 250
+    items=todos();day=a.action_budget(env=env)['day']
+    assert [(t['title'],t['id'],t.get('platform')) for t in items]==[('【猎聘】今天的页面操作已达上限',ident('action_budget:day:liepin:'+day),'liepin')]
+    assert '这个 猎聘 账号今天的页面操作' in items[0]['detail'] and 'BOSS' not in items[0]['detail'] and '每天 250 次' in items[0]['detail'] and items[0]['manual_close'] is False
+    # 级别升到 2（每天 300）：250 次还没用满，待办自动关闭；BOSS 的预算不受猎聘级别影响。
+    db.put('outreach_level','liepin',{'id':'liepin','level':2})
+    assert todos()==[]
+    a.spend_action('click',now=clock[0])
+    db.put('action_budget',ae.BOSS_ENV,{**db.get('action_budget',ae.BOSS_ENV),'day_used':250});db.put('action_budget',env,{**db.get('action_budget',env),'day_used':300})
+    items=sorted(todos(),key=lambda t:bool(t.get('platform')))
+    assert [(t['title'],t['id'],t.get('platform')) for t in items]==[('今天的页面操作已达上限',ident('action_budget:day:'+day),None),('【猎聘】今天的页面操作已达上限',ident('action_budget:day:liepin:'+day),'liepin')]
+    assert items[0]['detail'].startswith('这个 BOSS 账号今天的页面操作（点击、输入、打开或刷新页面、打开会话、滚动列表一段各算 1 次）已用满每天 250 次的上限。') and '每天 300 次' in items[1]['detail']
+    clock[0]+=86400
+    assert todos()==[]
+
+
+def test_level_demotion_generates_a_todo_until_closed_or_promoted(tmp_path,liepin_adapter):
+    # 12-02 第 3b 批 Task 7 修正轮 1（设计 6.3）：连续两天回执不明退一级要生成待办：说清发生了什么、系统做了什么、要人做什么；
+    # 管理员写说明可关闭（关了不再弹出），级别下一次升级时自动关闭。BOSS 没有级别，不会有这类待办。
+    from cloakup import outreach_level
+    from cloakup.attention import AUTO_CLOSE_ONLY
+    db=Database(tmp_path);s=AttentionStore(db)
+    def todos():return [t for t in s.reconcile([],[]) if t['kind']=='outreach_level_demoted']
+    assert todos()==[]
+    db.put('outreach_level','liepin',{'id':'liepin','level':3});assert todos()==[]
+    assert outreach_level.evaluate(db,'liepin','2026-12-03',{'sent':2,'unknown':2,'prev_unknown':3})['to']==2
+    items=todos();assert len(items)==1
+    t=items[0]
+    assert t['status']=='pending' and t['title']=='【猎聘】首聊额度已下调' and t['platform']=='liepin' and t['manual_close'] is True and 'outreach_level_demoted' not in AUTO_CLOSE_ONLY
+    for part in ('连续两天有多条招呼拿不到回执','每天首聊上限从 20 个调到 10 个','不重发这些招呼','在猎聘“我发起的”里核对这些会话是否真的发出','确认无碍后','关闭本待办','自动关闭'):assert part in t['detail'],part
+    assert 'BOSS' not in t['detail']
+    # 保持原级的日子：待办还在；管理员关闭后不再弹出。
+    outreach_level.evaluate(db,'liepin','2026-12-04',{'sent':2,'unknown':2,'prev_unknown':0})
+    assert [x['status'] for x in todos()]==['pending']
+    s.update(t['id'],{'status':'resolved','note':'已在“我发起的”里核对，都发出了'})
+    assert [x['status'] for x in todos()]==['resolved']
+    # 再降一次是新的一条；升级后自动关闭。
+    outreach_level.evaluate(db,'liepin','2026-12-05',{'sent':2,'unknown':2,'prev_unknown':2})
+    items=[x for x in todos() if x['status']=='pending'];assert len(items)==1 and items[0]['id']!=t['id'] and '从 10 个调到 5 个' in items[0]['detail']
+    assert outreach_level.evaluate(db,'liepin','2026-12-08',{'sent':2,'unknown':0,'prev_unknown':2})['reason']=='clean_day'
+    assert [x['status'] for x in todos()]==['resolved','resolved']
+    # 文档里的记录不合法时不出待办、不报错。
+    for bad in ('x',{'day':'2026-12-09','from':9,'to':1},{'day':'','from':2,'to':1},{'day':'2026-12-09','from':'2','to':1},{'day':'2026-12-09','from':1,'to':2}):
+        db.put('outreach_level','liepin',{'id':'liepin','level':1,'demoted':bad});assert [x for x in todos() if x['status']=='pending']==[],bad
+
+
+def test_lowest_level_streak_keeps_one_todo_across_days_12_02_终审(tmp_path,liepin_adapter):
+    # 12-02 终审 L1：第 1 级连续几天回执不明，每天的评定都记一次 demoted；以前待办按当天的日期开新的一条（旧的自动关、管理员的说明丢了）。
+    # 现在同一段连续不明只保留一条待办（按平台和这一段的起始日），升级后才结束这一段；正文说清只有额度调高时自动关闭、锁定时只能写说明关闭。
+    from cloakup import outreach_level
+    db=Database(tmp_path);s=AttentionStore(db)
+    def todos():return [t for t in s.reconcile([],[]) if t['kind']=='outreach_level_demoted']
+    bad={'sent':2,'unknown':2,'prev_unknown':2}
+    outreach_level.evaluate(db,'liepin','2026-12-03',bad);[first]=todos()
+    outreach_level.evaluate(db,'liepin','2026-12-04',bad);outreach_level.evaluate(db,'liepin','2026-12-07',bad)
+    assert [(t['id'],t['status']) for t in todos()]==[(first['id'],'pending')]
+    assert db.get('outreach_level','liepin')['demoted']=={'day':'2026-12-07','from':1,'to':1,'since':'2026-12-03'}
+    assert '锁定期间不会调高' in first['detail'] and '额度调高时，本待办也会自动关闭' not in first['detail']
+    outreach_level.set_level(db,'liepin',None,True)
+    [locked]=todos();assert '已锁定' in locked['detail'] and '写一句说明关闭' in locked['detail']
+    # 中间隔了一个不是“连续两天不明”的评定：新的一段，新的一条。
+    outreach_level.evaluate(db,'liepin','2026-12-08',{'sent':2,'unknown':0,'prev_unknown':2})  # 锁定：不升，demoted 留着
+    outreach_level.evaluate(db,'liepin','2026-12-09',bad)
+    assert db.get('outreach_level','liepin')['demoted']=={'day':'2026-12-09','from':1,'to':1} and sorted((t['since'],t['status']) for t in todos())==[('2026-12-03','resolved'),('2026-12-09','pending')]
+
+
+def test_two_day_unknown_streak_at_the_lowest_level_generates_its_own_todo(tmp_path,liepin_adapter):
+    # 12-02 第 3b 批 Task 7 修正轮 2（设计 6.3）：第 1 级连续两天回执不明，额度没法再降，但同样要人核对：待办标题和正文按“已是最低档”写。
+    # 之后升级自动关闭；级别被别的途径改掉（这里文档里记录作废）也关闭。
+    from cloakup import outreach_level
+    db=Database(tmp_path);s=AttentionStore(db)
+    def todos():return [t for t in s.reconcile([],[]) if t['kind']=='outreach_level_demoted']
+    assert outreach_level.evaluate(db,'liepin','2026-12-03',{'sent':2,'unknown':2,'prev_unknown':2})=={'from':1,'to':1,'reason':'delivery_unknown_two_days'}
+    items=todos();assert len(items)==1
+    t=items[0]
+    assert t['status']=='pending' and t['title']=='【猎聘】首聊回执连续两天不明' and t['platform']=='liepin' and t['manual_close'] is True
+    for part in ('连续两天有多条招呼拿不到回执','额度已是最低档','每天上限保持 5 个','未再下调','不重发这些招呼','在猎聘“我发起的”里核对这些会话是否真的发出','确认无碍后','关闭本待办'):assert part in t['detail'],part
+    assert '调到' not in t['detail'] and 'BOSS' not in t['detail']
+    assert outreach_level.evaluate(db,'liepin','2026-12-04',{'sent':2,'unknown':0,'prev_unknown':2})['to']==2
+    assert [x['status'] for x in todos()]==['resolved']
+    # from == to 只在第 1 级成立；别的同级记录不合法，不出待办。
+    db.put('outreach_level','liepin',{'id':'liepin','level':2,'demoted':{'day':'2026-12-09','from':2,'to':2}});assert [x for x in todos() if x['status']=='pending']==[]

@@ -62,7 +62,7 @@ async def test_unseen_resume_offer_skips_outreach_until_inbox_returns(tmp_path,m
  class EndPass(Exception):pass
  async def sleep(seconds):raise EndPass
  monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap,'first_contact',contact);monkeypatch.setattr(ap.asyncio,'sleep',sleep)
- manager=NS(account_execution=a,cases=NS(load=lambda cid:case),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:events.append(args[-1]))
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:case,list=lambda:[case]),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:events.append(args[-1]))
  job={'params':{'new_contacts':True}}
  with pytest.raises(EndPass):await ap.run_account_executor(manager,job,object())
  assert contacts==[] and any('同意接收' in text for text in events)
@@ -112,7 +112,7 @@ def test_completed_goal_cannot_start_until_target_increased(tmp_path,monkeypatch
    await m.start_account_task(d['id'])
   assert m.account_execution.members()[0]['status']=='completed' and m.account_execution.members()[0]['history']==history
   d['config']['target_resumes']=2;m.definitions.save({'expected_revision':d['revision'],'config':d['config']},d['id'])
-  async def create(*a):return {'id':'new-owner'}
+  async def create(*a,**k):return {'id':'new-owner'}
   m.jobs['new-owner']={'id':'new-owner','status':'succeeded'};monkeypatch.setattr(m,'create',create)
   await m.start_account_task(d['id']);assert m.account_execution.members()[0]['status']=='running'
  try:m.call(scenario())
@@ -128,7 +128,7 @@ async def test_continuous_task_remains_running_after_any_resume_count(tmp_path,m
  class EndPass(Exception):pass
  async def sleep(*a):raise EndPass
  monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap.asyncio,'sleep',sleep)
- manager=NS(account_execution=a,cases=NS(load=lambda cid:case),definitions=NS(get=lambda tid:{'config':{'sourcing_mode':'continuous','target_resumes':1}}),checkpoint=checkpoint,persist=lambda job:None)
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:case,list=lambda:[case]),definitions=NS(get=lambda tid:{'config':{'sourcing_mode':'continuous','target_resumes':1}}),checkpoint=checkpoint,persist=lambda job:None)
  with pytest.raises(EndPass):await ap.run_account_executor(manager,{'params':{'new_contacts':False}},object())
  assert a.members()[0]['status']=='running'
 
@@ -149,7 +149,7 @@ async def test_outreach_entry_failure_does_not_stop_the_inbox(tmp_path,monkeypat
  monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap,'first_contact',contact);monkeypatch.setattr(ap.asyncio,'sleep',sleep)
  import cloakup.greeting_policy as gp
  monkeypatch.setattr(gp,'key',lambda *a:'k')
- manager=NS(account_execution=a,db=NS(get=lambda *a:{}),cases=NS(load=lambda cid:case),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:events.append(args[-1]))
+ manager=NS(account_execution=a,db=NS(get=lambda *a:{}),cases=NS(load=lambda cid:case,list=lambda:[case]),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:events.append(args[-1]))
  job={'params':{'new_contacts':True},'outreach_deferrals':{'2000-01-01':{'case':5}}}
  if stops:
   with pytest.raises(SourcingError):await ap.run_account_executor(manager,job,object())
@@ -199,7 +199,7 @@ async def test_lapsed_job_validation_is_reported_as_its_own_stage(tmp_path,monke
  assert job['autopilot_stage']=='job_not_validated' and events==['部分岗位验收已失效，这些岗位暂停发送，其他岗位继续']
 
 
-def _outreach_env(tmp_path,monkeypatch,tasks,rounds,outcome=lambda cid:'contacted'):
+def _outreach_env(tmp_path,monkeypatch,tasks,rounds,outcome=lambda cid:'contacted',start=1_000_000.0,step=1000,schedule=None):
  # 首聊调度：tasks 为 [(任务编号,成员表,每日总额)]；first_contact 用替身，入口照常按任务额度复核，成功时在岗位上记一次当天占位。
  # 时钟由 sleep 推进，跑满 rounds 轮后结束；任务当天目标固定为总额，便于按份额断言。
  from cloakup import autopilot as ap, job_quota
@@ -207,34 +207,44 @@ def _outreach_env(tmp_path,monkeypatch,tasks,rounds,outcome=lambda cid:'contacte
  a=AccountExecution(Database(tmp_path));defs={};cases={}
  for tid,members,limit in tasks:
   ids=[m['case_id'] for m in members];a.set_task(tid,ids,'running')
-  defs[tid]={'id':tid,'config':{'members':members,'case_ids':ids,'execution':{'daily_new_limit':limit},'target_resumes':99}}
+  defs[tid]={'id':tid,'config':{'members':members,'case_ids':ids,'execution':{'daily_new_limit':limit},'target_resumes':99,**({'schedule':schedule} if schedule else {})}}
   for cid in ids:cases[cid]={'id':cid,'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
  store=NS(load=lambda cid:cases[cid],list=lambda:list(cases.values()))
- clock=[1_000_000.0];synced=[];contacts=[];events=[];attempts=[]
+ clock=[start];synced=[];contacts=[];events=[];attempts=[];attempt_at=[]
  monkeypatch.setattr(ap,'time',NS(time=lambda:clock[0]))
+ # 占位时间跟替身时钟走（每小时上限、批次间隔以占位时间为准）。给定 start 时“今天”也跟替身时钟走；
+ # 默认时钟每轮前进很多天，“今天”固定为真实当天，占位都算当天，便于按份额断言。
+ timed=start!=1_000_000.0
+ if timed:monkeypatch.setattr(ap,'day_key',lambda now=None,_d=ap.day_key:_d(now or clock[0]))
+ else:
+  today=ap.day_key();monkeypatch.setattr(ap,'day_key',lambda now=None:today);monkeypatch.setattr(job_quota,'day_key',lambda now=None:today)
  monkeypatch.setattr(job_quota,'task_target',lambda tid,limit,day:limit)
  monkeypatch.setattr(ap,'random',NS(randint=lambda lo,hi:1))
  monkeypatch.setattr(gp,'key',lambda *a:'k')
  async def checkpoint(job):pass
  async def sync(manager,job,session,case):synced.append(case['id']);return 1
  async def contact(manager,job,session,case):
-  attempts.append(case['id']);task=next(t for t in defs.values() if case['id'] in t['config']['case_ids'])
+  attempts.append(case['id']);attempt_at.append(clock[0]);task=next(t for t in defs.values() if case['id'] in t['config']['case_ids'])
   if not job_quota.allowed(store,task,case['id'],ap.day_key()):return 'blocked'
   result=outcome(case['id'])
+  if result=='claimed_blocked':
+   # 已占位、点了发送但拿不到回执（delivery_unknown）：first_contact 返回 'blocked'。
+   case['candidates']['u%d'%len(attempts)]={'outbox':[{'intent':'first_contact','status':'delivery_unknown','claimed_at':clock[0]}]};return 'blocked'
   if result=='contacted':
    contacts.append(case['id'])
-   case['candidates']['p%d'%len(contacts)]={'outbox':[{'intent':'first_contact','status':'sent','claimed_at':time.time()}]}
+   case['candidates']['p%d'%len(contacts)]={'outbox':[{'intent':'first_contact','status':'sent','claimed_at':clock[0]}]}
   return result
  class EndPass(Exception):pass
  job={'params':{'new_contacts':True}}
  async def sleep(seconds):
-  clock[0]+=1000
+  clock[0]+=step
   if job.get('autopilot_cycle',0)>=rounds[0]:raise EndPass
  monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap,'first_contact',contact);monkeypatch.setattr(ap.asyncio,'sleep',sleep)
  manager=NS(account_execution=a,db=NS(get=lambda *a:{}),cases=store,definitions=NS(get=lambda tid:defs[tid]),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:events.append(args[-1]))
  async def run():
   with pytest.raises(EndPass):await ap.run_account_executor(manager,job,object())
- return NS(job=job,run=run,synced=synced,contacts=contacts,attempts=attempts,events=events,cases=cases,rounds=rounds)
+ def restart():job.clear();job['params']={'new_contacts':True}
+ return NS(job=job,run=run,restart=restart,synced=synced,contacts=contacts,attempts=attempts,attempt_at=attempt_at,events=events,cases=cases,rounds=rounds,clock=clock,account=a)
 
 
 def _job(cid,weight=1,outreach='active'):
@@ -295,10 +305,97 @@ async def test_withdrawn_job_still_syncs_inbox_but_no_outreach(tmp_path,monkeypa
 
 
 async def test_no_round_ends_after_first_success(tmp_path,monkeypatch):
- # a 首聊成功后，同一轮里另一任务的 b 仍会被调度，不再“成功一次就结束本轮”。
- env=_outreach_env(tmp_path,monkeypatch,[('t1',[_job('a')],5),('t2',[_job('b')],5)],[1])
+ # a 首聊成功后，另一任务的 b 仍会被调度，不再“成功一次就结束”。
+ # 11-28 第二批 C：两批首聊之间按账号隔约 15 分钟，b 在间隔过后的下一轮开聊；下一批先轮到上一批之后的任务，a 不会一直抢先。
+ # 成员表按最近更新在前排列：后登记的 t1 排在前面（Fix round 1 去掉按任务的休息计时后，不再每轮改写成员记录的顺序）。
+ env=_outreach_env(tmp_path,monkeypatch,[('t2',[_job('b')],5),('t1',[_job('a')],5)],[2])
  await env.run()
- assert sorted(env.contacts)==['a','b']
+ assert env.contacts==['a','b']
+
+
+def _aligned(text):
+ from datetime import datetime
+ from zoneinfo import ZoneInfo
+ return datetime.strptime(text,'%Y-%m-%d %H:%M').replace(tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
+
+
+def _hour_of(t):
+ return int((t-_aligned('2026-11-27 00:00'))//3600)
+
+
+async def test_hourly_first_contact_cap_holds_even_late_in_the_day(tmp_path,monkeypatch):
+ # 11-27 9–10 点 20 次首聊开了 17 次：每小时最多 ceil(20 ÷ 13 × 2)=4 次（每批照常 1–3 次，到上限截断），到上限等下一个整点；
+ # 22 点额度还剩 20 次也不加速（宁缺毋滥）。批次间隔设为 0，只看每小时上限。11-28 外挂警告加固：倍数 2→1.5，ceil(20 ÷ 13 × 1.5)=3。
+ from cloakup import autopilot as ap
+ monkeypatch.setattr(ap,'jitter',lambda s,*a:s);monkeypatch.setattr(ap,'OUTREACH_BATCH_GAP',0)
+ # 11-28 警告后降强度：账号每天 8 次、每小时再封顶 2 次（8 ÷ 13 × 1.5 取整为 1，这里用 5.5 小时的时段：ceil(8 ÷ 5.5 × 1.5)=3，封顶为 2）。
+ schedule={'enabled':True,'timezone':'Asia/Shanghai','weekdays':[0,1,2,3,4,5,6],'windows':[{'start':'18:00','end':'23:30'}]}
+ env=_outreach_env(tmp_path,monkeypatch,[('t1',[_job('a')],20)],[24],start=_aligned('2026-11-27 22:00'),step=10,schedule=schedule)
+ monkeypatch.setattr(ap,'random',NS(randint=lambda lo,hi:3))  # 每批抽到 3 次：到上限截成 2 次
+ await env.run()
+ claims=[m['claimed_at'] for c in env.cases['a']['candidates'].values() for m in c['outbox']]
+ per_hour={}
+ for t in claims:per_hour[_hour_of(t)]=per_hour.get(_hour_of(t),0)+1
+ assert sorted(per_hour.values())==[2,2] and len(claims)==4
+ assert env.events.count('本小时首聊已达上限（2/2），等到下一个整点再继续首聊，收件和回复照常；每天额度是上限不是目标，系统自行控制节奏，不需要处理')==2
+ assert '开始主动开聊批次，最多提交 2 次' in env.events and '开始主动开聊批次，最多提交 3 次' not in env.events
+
+
+async def test_first_contact_batches_are_spaced_about_fifteen_minutes(tmp_path,monkeypatch):
+ # 11-27 9–10 点首聊批次约 30 秒一批连着开：两批之间至少 jitter(900)；按账号算，跨任务也一样。
+ from cloakup import autopilot as ap
+ waits=[];monkeypatch.setattr(ap,'jitter',lambda s,*a:waits.append(s) or s)
+ env=_outreach_env(tmp_path,monkeypatch,[('t1',[_job('a')],20),('t2',[_job('b')],20)],[30],start=_aligned('2026-11-27 09:00'),step=10)
+ await env.run()
+ assert 900 in waits and len(env.attempt_at)>=3
+ assert all(b-a>=900 for a,b in zip(env.attempt_at,env.attempt_at[1:]))
+
+
+async def test_liepin_claims_do_not_delay_or_use_up_boss_first_contacts(tmp_path,monkeypatch):
+ # 12-02 猎聘第 3b 批 Task 2（Review Focus 3）：猎聘岗位本小时刚占位 8 次首聊。BOSS 执行器的当天计数、本小时计数、批次间隔都只看 BOSS 岗位，照常开第一批。
+ from cloakup import autopilot as ap
+ monkeypatch.setattr(ap,'jitter',lambda s,*a:s);start=_aligned('2026-11-27 09:00')
+ env=_outreach_env(tmp_path,monkeypatch,[('t1',[_job('a')],20)],[3],start=start,step=10)
+ env.cases['l']={'id':'l','platform':'liepin','autonomy':{'enabled':True},'execution':{},'candidates':{'p%d'%i:{'outbox':[{'intent':'first_contact','status':'sent','claimed_at':start}]} for i in range(8)}}
+ await env.run()
+ assert env.contacts==['a'] and env.attempt_at[0]-start<900 and not any('本小时首聊已达上限' in e for e in env.events)
+
+
+async def test_batch_gap_counts_a_delivery_unknown_submission(tmp_path,monkeypatch):
+ # 复审 Fix 1：a 的提交回执不明（delivery_unknown，first_contact 返回 'blocked'），也算一次首聊批次；另一任务的 b 要等约 15 分钟，不是约 30 秒后就开。
+ from cloakup import autopilot as ap
+ monkeypatch.setattr(ap,'jitter',lambda s,*a:s)
+ env=_outreach_env(tmp_path,monkeypatch,[('t2',[_job('b')],20),('t1',[_job('a')],20)],[6],lambda cid:'claimed_blocked' if cid=='a' else 'contacted',start=_aligned('2026-11-27 09:00'),step=10)
+ await env.run()
+ assert env.attempts[:2]==['a','b'] and env.attempt_at[1]-env.attempt_at[0]>=900
+
+
+async def test_batch_gap_survives_a_new_run_record(tmp_path,monkeypatch):
+ # 复审 Fix 1：看护重启、自动发布恢复、页面恢复、管理员启动都会建新的运行记录；间隔按岗位上已存的占位时间算，刚开完一批就重启也照样等约 15 分钟。
+ from cloakup import autopilot as ap
+ monkeypatch.setattr(ap,'jitter',lambda s,*a:s)
+ env=_outreach_env(tmp_path,monkeypatch,[('t1',[_job('a')],20)],[1],start=_aligned('2026-11-27 09:00'),step=10)
+ await env.run()
+ assert len(env.attempt_at)==1
+ env.restart();env.rounds[0]=6;await env.run()
+ assert len(env.attempt_at)>=2 and env.attempt_at[1]-env.attempt_at[0]>=900
+
+
+async def test_zero_quota_does_not_report_the_hourly_cap(tmp_path,monkeypatch):
+ # 复审 Minor 2：账号当天额度为 0 时不发“本小时首聊已达上限（0/0）”。
+ env=_outreach_env(tmp_path,monkeypatch,[('t1',[_job('a')],0)],[3],start=_aligned('2026-11-27 09:00'),step=10)
+ await env.run()
+ assert not env.attempts and not any('本小时首聊已达上限' in e for e in env.events)
+
+
+async def test_blocked_batch_backs_off_about_ten_to_fifteen_minutes(tmp_path,monkeypatch):
+ # 11-27 审阅上限／模型选择暂不联系后约 30 秒就重来：被拦后退避 jitter(720)，不再约 30 秒重试。
+ from cloakup import autopilot as ap
+ waits=[];monkeypatch.setattr(ap,'jitter',lambda s,*a:waits.append(s) or s)
+ env=_outreach_env(tmp_path,monkeypatch,[('t1',[_job('a')],20)],[12],lambda cid:'blocked',start=_aligned('2026-11-27 09:00'),step=10)
+ await env.run()
+ assert 720 in waits and len(env.attempt_at)>=2
+ assert all(b-a>=720 for a,b in zip(env.attempt_at,env.attempt_at[1:]))
 
 
 async def test_temporarily_unavailable_job_keeps_its_share(tmp_path,monkeypatch):
@@ -325,7 +422,880 @@ async def test_outreach_deferral_counter_tolerates_malformed_record(tmp_path,mon
  monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap,'first_contact',contact);monkeypatch.setattr(ap.asyncio,'sleep',sleep)
  import cloakup.greeting_policy as gp
  monkeypatch.setattr(gp,'key',lambda *a:'k')
- manager=NS(account_execution=a,db=NS(get=lambda *a:{}),cases=NS(load=lambda cid:case),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:None)
+ manager=NS(account_execution=a,db=NS(get=lambda *a:{}),cases=NS(load=lambda cid:case,list=lambda:[case]),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:None)
  job={'params':{'new_contacts':True},'outreach_deferrals':seed}
  with pytest.raises(EndPass):await ap.run_account_executor(manager,job,object())
  assert job['outreach_deferrals']=={day_key():{'case':1}}
+
+
+def _risk_member(a,notice_at,resume_at):
+ """11-28 第一批 D：平台风险提示暂停（notice_at），管理员恢复（resume_at）后的成员记录。"""
+ m=a.set_task('task',['case'],'running');m['platform_risk']={'text':'操作过于频繁','at':notice_at}
+ m['history']=[{'at':notice_at,'status':'paused','actor':'system','reason':'platform_risk_notice'},{'at':resume_at,'status':'running','actor':'admin','reason':'start_or_resume'}]
+ a.db.put('account_task','task',m);return m
+
+
+def _shanghai(text):
+ from datetime import datetime
+ from zoneinfo import ZoneInfo
+ return datetime.strptime(text,'%Y-%m-%d %H:%M').replace(tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
+
+
+def test_outreach_is_held_for_the_rest_of_the_resume_day_after_a_risk_notice(tmp_path):
+ from cloakup.autopilot import risk_notice_holds_outreach
+ a=AccountExecution(Database(tmp_path))
+ m=_risk_member(a,_shanghai('2026-11-28 10:00'),_shanghai('2026-11-28 15:00'))
+ assert risk_notice_holds_outreach(m,_shanghai('2026-11-28 23:20')) and not risk_notice_holds_outreach(m,_shanghai('2026-11-29 09:00'))
+ # 晚上出提示、第二天上午才恢复：按恢复那天算，当天不首聊，再下一天正常。
+ m=_risk_member(a,_shanghai('2026-11-28 23:00'),_shanghai('2026-11-29 09:10'))
+ assert risk_notice_holds_outreach(m,_shanghai('2026-11-29 20:00')) and not risk_notice_holds_outreach(m,_shanghai('2026-11-30 09:00'))
+ assert not risk_notice_holds_outreach({'history':m['history']},_shanghai('2026-11-29 20:00'))
+
+
+@pytest.mark.parametrize('days_ago',[0,2])
+async def test_risk_notice_resume_day_keeps_inbox_and_replies_but_no_first_contact(tmp_path,monkeypatch,days_ago):
+ # 11-28 第一批 D：管理员恢复后当天收件、回复照常，不进推荐页首聊；次日恢复正常首聊。
+ from cloakup import autopilot as ap
+ a=AccountExecution(Database(tmp_path))
+ now=time.time()-days_ago*86400;_risk_member(a,now-120,now-60)
+ case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ contacts=[];events=[];synced=[]
+ async def checkpoint(job):pass
+ async def sync(manager,job,session,loaded):synced.append(loaded['id']);return 1
+ async def contact(*args):contacts.append(args[-1]['id'])
+ class EndPass(Exception):pass
+ async def sleep(seconds):raise EndPass
+ monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap,'first_contact',contact);monkeypatch.setattr(ap.asyncio,'sleep',sleep)
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:case,list=lambda:[case]),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:events.append(args[-1]))
+ job={'params':{'new_contacts':True}}
+ with pytest.raises(EndPass):await ap.run_account_executor(manager,job,object())
+ assert synced==['case']
+ if days_ago:assert contacts==['case'] and not any('今天不再首聊' in text for text in events)
+ else:assert contacts==[] and any('今天不再首聊' in text for text in events)
+
+
+def test_auto_restart_run_marks_its_jobs_for_a_read_only_first_pass(tmp_path,monkeypatch):
+ # 11-28 终审：看护在 TimeoutError／TargetClosedError 后重启执行器，事件说“先只读核对原会话”，但新运行的第一轮照常回复和首聊。
+ # 系统自动重启（auto_restart_after_error）启动或加入执行器时，在运行记录上标出这个任务的岗位，第一轮按只读恢复轮次处理；管理员启动不标。
+ m=Workbench(tmp_path)
+ async def execute(job,recipe):
+  job['status']='running'
+  try:await asyncio.Event().wait()
+  finally:job['status']='cancelled'
+ monkeypatch.setattr(m,'execute',execute)
+ async def generate(key):return {}
+ monkeypatch.setattr(m,'generate_definition_plan',generate)
+ async def scenario():
+  ids=[]
+  for name in ['岗位一','岗位二','岗位三']:
+   c=m.cases.create('https://www.zhipin.com/web/chat/job-list');m.cases.bind_job(c,{'title':name,'requirements':'招聘'})
+   m.cases.set_autonomy(c,True,source='test')
+   d=m.definitions.save({'config':{'name':name,'schedule':{'enabled':False},'website':'https://www.zhipin.com/','scenario':'寻访-'+name,'goal':'取得简历','engine':'boss_sourcing','sourcing_mode':'quota','case_ids':[c['id']]}})
+   ids.append((d['id'],c['id']))
+  r=await m.start_account_task(ids[0][0],actor='system',reason='auto_restart_after_error');await asyncio.sleep(0)
+  assert m.jobs[r['id']]['restart_readonly']==[ids[0][1]]
+  await m.start_account_task(ids[1][0])
+  assert m.jobs[r['id']]['restart_readonly']==[ids[0][1]]
+  await m.start_account_task(ids[2][0],actor='system',reason='auto_restart_after_error')
+  assert m.jobs[r['id']]['restart_readonly']==[ids[0][1],ids[2][1]]
+  # 11-28 第二批 B（11-27 草稿暂停 311 分钟）：页面问题处理好后系统恢复（page_recovered），第一轮同样只读
+  m.account_execution.set_task(ids[1][0],[ids[1][1]],'paused',actor='system',reason='selection_blocked:draft_present')
+  await m.start_account_task(ids[1][0],actor='system',reason='page_recovered')
+  assert m.jobs[r['id']]['restart_readonly']==[ids[0][1],ids[2][1],ids[1][1]]
+  assert m.jobs[r['id']]['restart_readonly_reasons']=={ids[0][1]:'auto_restart_after_error',ids[2][1]:'auto_restart_after_error',ids[1][1]:'page_recovered'}
+  await m.action(r['id'],{'action':'takeover'})
+ try:m.call(scenario())
+ finally:m.close()
+
+
+async def test_first_cycle_after_an_auto_restart_is_read_only_and_the_next_is_normal(tmp_path,monkeypatch):
+ # 11-28 终审：自动重启后的第一轮只读：不回复、不做模型驱动的发送、不首聊，只允许同意接收候选人主动发起的简历；下一轮恢复正常。
+ from cloakup import autopilot as ap
+ a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running',actor='system',reason='auto_restart_after_error')
+ case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ contacts=[];synced=[];logs=[]
+ class EndPass(Exception):pass
+ async def checkpoint(job):pass
+ async def sync(manager,job,session,loaded):synced.append((job['params'].get('read_only'),job['params'].get('inbound_resume_accept')));return 1
+ async def contact(*args):contacts.append(len(synced));raise EndPass
+ async def sleep(seconds):pass
+ monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap,'first_contact',contact);monkeypatch.setattr(ap.asyncio,'sleep',sleep)
+ monkeypatch.setattr(ap,'jitter',lambda value,*a,**k:0)
+ monkeypatch.setattr('cloakup.logbook.log',lambda category,**fields:logs.append((category,fields)))
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:case,list=lambda:[case]),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:None)
+ job={'params':{'new_contacts':True},'restart_readonly':['case'],'restart_readonly_reasons':{'case':'page_recovered'}}
+ with pytest.raises(EndPass):await ap.run_account_executor(manager,job,object())
+ assert synced==[(True,True),(False,None)] and contacts==[2]
+ assert job['restart_readonly']==[] and 'read_only' in job['params']
+ # 修正轮 1：日志写实际的恢复原因（页面问题处理好后系统恢复 page_recovered）
+ assert any(c=='state' and f.get('type')=='restart_read_only_pass' and f.get('case_id')=='case' and f.get('actor')=='executor' and f.get('reason')=='page_recovered' for c,f in logs)
+
+
+# ---- 11-28 第二批 D：全局页面操作预算。11-24..27 实测每天 556–1430 次浏览器操作，11-27 9 点一小时 404 次；
+# 除 _act 每分钟 18 次外没有任何每小时、每天上限，程序滚动列表和直接刷新连这一条都绕过。按账号每小时 150 次、每天 1500 次（11-28 外挂警告加固下调为 120／1000）。 ----
+def _at(text):
+ from datetime import datetime
+ from zoneinfo import ZoneInfo
+ return datetime.strptime(text,'%Y-%m-%d %H:%M').replace(tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
+
+
+def test_action_budget_caps_an_hour_at_40_and_survives_restart(tmp_path,monkeypatch):
+ # 11-27 9 点一小时 404 次操作：第 41 次（11-28 外挂警告加固：150→120；警告后降强度：120→40）在本小时内被拒绝，下一个整点恢复；计数存在库里，重启不清零。
+ from cloakup.account_execution import ActionBudgetExhausted
+ logs=[];monkeypatch.setattr('cloakup.logbook.log',lambda category,**fields:logs.append((category,fields)))
+ a=AccountExecution(Database(tmp_path));a.set_task('task',['c1'],'running')
+ t=_at('2026-11-27 09:05')
+ for i in range(40):a.spend_action('click',now=t+i)
+ state=a.action_budget(now=t+200)
+ assert state['hour_used']==40 and state['day_used']==40 and state['exhausted']=='hour' and state['next_at']==_at('2026-11-27 10:00')
+ with pytest.raises(ActionBudgetExhausted):a.spend_action('click',now=t+201)
+ restored=AccountExecution(Database(tmp_path))
+ assert restored.action_budget(now=t+300)['exhausted']=='hour'
+ assert restored.availability('c1',now=t+300)=={'allowed':False,'state':'action_budget_hour','reason':'本小时页面操作已达上限，等到下一个整点','next_at':_at('2026-11-27 10:00')}
+ # 下一个整点：小时计数从零开始，当天累计保留。
+ after=restored.spend_action('navigate',now=_at('2026-11-27 10:00'))
+ assert after['hour_used']==1 and after['day_used']==41 and after['exhausted'] is None
+ hits=[f for c,f in logs if c=='state' and f.get('type')=='action_budget_exhausted']
+ assert len(hits)==1 and hits[0]['scope']=='hour' and hits[0]['actor']=='system' and hits[0]['reason']=='hourly_action_budget' and hits[0]['used']==40 and hits[0]['limit']==40
+
+
+def test_action_budget_stops_the_day_at_250_and_resets_next_day(tmp_path,monkeypatch):
+ # 11-28 外挂警告加固：每天 1500→1000、每小时 150→120；警告后降强度：250／40（6 个整小时 240 次，第 7 小时再 10 次到 250）。
+ from cloakup.account_execution import ActionBudgetExhausted
+ logs=[];monkeypatch.setattr('cloakup.logbook.log',lambda category,**fields:logs.append((category,fields)))
+ a=AccountExecution(Database(tmp_path))
+ for hour in range(9):
+  for i in range(min(40,250-hour*40)):a.spend_action('click',now=_at('2026-11-27 %02d:00'%(9+hour))+i)
+ state=a.action_budget(now=_at('2026-11-27 19:30'))
+ assert state['day_used']==250 and state['exhausted']=='day' and state['next_at']==_at('2026-11-28 00:00')
+ with pytest.raises(ActionBudgetExhausted) as err:a.spend_action('click',now=_at('2026-11-27 19:31'))
+ assert err.value.scope=='day' and '今天的页面操作已达上限' in str(err.value)
+ nxt=a.action_budget(now=_at('2026-11-28 09:00'))
+ assert (nxt['day_used'],nxt['hour_used'],nxt['exhausted'])==(0,0,None)
+ assert any(f.get('scope')=='day' and f.get('reason')=='daily_action_budget' and f.get('actor')=='system' for c,f in logs if f.get('type')=='action_budget_exhausted')
+
+
+def test_budget_exempt_actions_count_but_are_never_blocked(tmp_path):
+ # 删自己刚打的字、登录后回到原页面这类收尾动作照常计数，但预算用完也不拦（否则字留在框里，恢复后又会暂停任务）。
+ a=AccountExecution(Database(tmp_path));t=_at('2026-11-27 09:00')
+ for i in range(40):a.spend_action('click',now=t+i)
+ assert a.spend_action('type',exempt=True,now=t+200)['hour_used']==41
+
+
+def test_action_budget_values_may_only_be_made_stricter(monkeypatch):
+ # 11-28 外挂警告加固：上限常量 150/1500 → 120/1000；警告后降强度：40/250，整页跳转每小时 6 次。配置仍只能更严。
+ from cloakup.config import PacingConfig
+ assert (PacingConfig().max_actions_per_hour,PacingConfig().max_actions_per_day)==(40,250)
+ assert (PacingConfig(max_actions_per_hour=500,max_actions_per_day=10**6).max_actions_per_hour,PacingConfig(max_actions_per_day=10**6).max_actions_per_day)==(40,250)
+ assert PacingConfig(max_actions_per_hour=20,max_actions_per_day=100).max_actions_per_hour==20
+ monkeypatch.setenv('CLOAKUP_MAX_ACTIONS_PER_HOUR','30');monkeypatch.setenv('CLOAKUP_MAX_ACTIONS_PER_DAY','99999')
+ assert (PacingConfig().max_actions_per_hour,PacingConfig().max_actions_per_day)==(30,250)
+
+
+def test_full_page_navigations_have_an_hourly_sub_budget_of_six(tmp_path,monkeypatch):
+ # 11-28 警告后降强度：整页跳转（打开网址、刷新、后退）每小时最多 6 次（11-28 当天 124 次）。第 7 次不执行；这一页上已开始的点击照常做完，
+ # 执行器下一轮起等下一个整点（round_availability 不放行，can_send 中途核对不受影响）；收尾类（exempt）照常计数、不拦；配置只能更严；重启不清零。
+ from cloakup.account_execution import ActionBudgetExhausted
+ from cloakup.config import PacingConfig
+ logs=[];monkeypatch.setattr('cloakup.logbook.log',lambda category,**fields:logs.append((category,fields)))
+ a=AccountExecution(Database(tmp_path));a.set_task('task',['c1'],'running')
+ t=_at('2026-11-27 09:05')
+ for i in range(5):a.spend_action('navigate',now=t+i)
+ assert a.navigation_room(1,now=t+9) and not a.navigation_room(2,now=t+9) and a.availability('c1',now=t+9)['allowed']
+ state=a.spend_action('navigate',now=t+10)
+ assert (state['navigate_used'],state['navigate_limit'],state['navigate_exhausted'],state['exhausted'],state['hour_used'])==(6,6,True,None,6)
+ with pytest.raises(ActionBudgetExhausted) as err:a.spend_action('navigate',now=t+20)
+ assert err.value.scope=='navigate' and err.value.next_at==_at('2026-11-27 10:00') and '整页跳转' in str(err.value)
+ assert a.spend_action('click',now=t+21)['hour_used']==7  # 手头这一页上的操作不拦
+ assert a.spend_action('navigate',exempt=True,now=t+22)['navigate_used']==7
+ restored=AccountExecution(Database(tmp_path))
+ assert restored.round_availability('c1',now=t+30)=={'allowed':False,'state':'action_budget_navigate','reason':'本小时整页跳转已达上限，等到下一个整点','next_at':_at('2026-11-27 10:00')}
+ assert restored.availability('c1',now=t+30)['allowed'] and restored.can_send('c1') is not None
+ after=restored.action_budget(now=_at('2026-11-27 10:00'))
+ assert (after['navigate_used'],after['navigate_exhausted'])==(0,False)
+ hits=[f for c,f in logs if c=='state' and f.get('type')=='action_budget_exhausted' and f.get('scope')=='navigate']
+ assert len(hits)==1 and hits[0]['reason']=='hourly_navigation_budget' and hits[0]['actor']=='system' and (hits[0]['used'],hits[0]['limit'])==(6,6)
+ assert PacingConfig().max_navigations_per_hour==6 and PacingConfig(max_navigations_per_hour=50).max_navigations_per_hour==6 and PacingConfig(max_navigations_per_hour=3).max_navigations_per_hour==3
+
+
+async def test_executor_waits_for_the_next_hour_once_navigations_are_used_up(tmp_path,monkeypatch):
+ # 11-28 警告后降强度：本小时整页跳转用完，执行器不收件、不首聊、不碰页面，只等下一个整点；事件只发一次并归入页面操作上限。
+ from cloakup import autopilot as ap,daily_report as dr
+ a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
+ for _ in range(6):a.spend_action('navigate')
+ case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ synced=[];events=[];loops=[0]
+ class EndPass(Exception):pass
+ async def checkpoint(job):
+  loops[0]+=1
+  if loops[0]>5:raise EndPass
+ async def sync(*args):synced.append(1);return 1
+ async def sleep(seconds):pass
+ monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap,'first_contact',sync);monkeypatch.setattr(ap.asyncio,'sleep',sleep)
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:case,list=lambda:[case]),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:events.append(args[-1]))
+ job={'params':{'new_contacts':True}}
+ with pytest.raises(EndPass):await ap.run_account_executor(manager,job,NS())
+ assert not synced and job['autopilot_stage']=='action_budget_navigate' and job['next_check_at']
+ hits=[e for e in events if '本小时整页跳转已达上限（6/6）' in e]
+ assert len(hits)==1 and '不需要处理' in hits[0] and dr._classify({'kind':'step','message':hits[0]})==('action_budget','waiting')
+
+
+@pytest.mark.parametrize('scope,text',[('hour','本小时页面操作已达上限（40/40），等到下一个整点再操作页面'),('day','今天的页面操作已达上限（250/250），今天不再操作页面')])
+async def test_executor_does_no_page_work_while_the_budget_is_used_up(tmp_path,monkeypatch,scope,text):
+ # 本小时预算用完：执行器不收件、不首聊、不碰页面，只等下一个整点；事件只发一次。当天用完同理，事件写明已生成待办。
+ from cloakup import autopilot as ap
+ a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
+ monkeypatch.setattr(a,'action_budget',lambda now=None:{'hour_used':40 if scope=='hour' else 10,'day_used':250 if scope=='day' else 10,'hour_limit':40,'day_limit':250,'exhausted':scope,'next_at':9e9})
+ case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ synced=[];events=[];loops=[0]
+ class EndPass(Exception):pass
+ async def checkpoint(job):
+  loops[0]+=1
+  if loops[0]>5:raise EndPass
+ async def sync(*args):synced.append(1);return 1
+ async def contact(*args):synced.append(2);return 'contacted'
+ async def sleep(seconds):pass
+ monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap,'first_contact',contact);monkeypatch.setattr(ap.asyncio,'sleep',sleep)
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:case,list=lambda:[case]),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:events.append(args[-1]))
+ job={'params':{'new_contacts':True}}
+ with pytest.raises(EndPass):await ap.run_account_executor(manager,job,object())
+ assert not synced and job['autopilot_stage']=='action_budget_'+scope and job['next_check_at']==9e9
+ assert len(events)==1 and events[0].startswith(text)
+ assert ('已生成待办' in events[0])==(scope=='day')
+
+
+async def test_first_contact_batch_waits_for_page_budget_headroom(tmp_path,monkeypatch):
+ # 11-28 二批终审：一批首聊要连着做完（打开推荐页、看资料、写招呼语、打招呼）。本小时或今天剩下的页面操作不到 ACTION_HEADROOM 次就不开批，收件照常。
+ from cloakup.account_execution import ACTION_HEADROOM
+ asked=[]
+ monkeypatch.setattr(AccountExecution,'budget_headroom',lambda self,need,now=None:asked.append(need) or False)
+ env=_outreach_env(tmp_path,monkeypatch,[('t1',[_job('a')],4)],[3])
+ await env.run()
+ assert env.attempts==[] and env.synced and ACTION_HEADROOM in asked and ACTION_HEADROOM>=10
+
+
+async def test_one_list_round_per_cycle_merges_every_jobs_reveal_targets(tmp_path,monkeypatch):
+ # 11-28 诊断：4 个岗位各扫一遍同一份列表。执行器每轮开始合并各岗位要滚出来的会话，开一轮共用的列表读取；本轮结束即作废。
+ from cloakup import autopilot as ap, boss_chat
+ a=AccountExecution(Database(tmp_path));a.set_task('task',['one','two','three'],'running')
+ cases={'one':{'id':'one','autonomy':{'enabled':True},'candidates':{},'deferred_chat_ids':['31-0'],'deferred_chat_check_at':0},
+        'two':{'id':'two','autonomy':{'enabled':True},'candidates':{},'deferred_chat_ids':['32-0','31-0'],'deferred_chat_check_at':0},
+        'three':{'id':'three','autonomy':{'enabled':True},'candidates':{}}}
+ seen=[]
+ async def checkpoint(job):pass
+ async def sync(manager,job,session,case):seen.append((case['id'],dict(boss_chat._chat_round(session))));return 1
+ class EndPass(Exception):pass
+ async def sleep(seconds):raise EndPass
+ monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap.asyncio,'sleep',sleep);monkeypatch.setattr(ap,'withdrawn_case',lambda *a:False)
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:cases[cid]),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None)
+ session=NS()
+ with pytest.raises(EndPass):await ap.run_account_executor(manager,{'params':{'new_contacts':False}},session)
+ assert [cid for cid,_ in seen]==['one','two','three']
+ assert all(r['round']==seen[0][1]['round'] and r['targets']==['31-0','32-0'] for _,r in seen)
+ assert boss_chat._chat_round(session) is None
+
+
+def test_hard_risk_notice_holds_outreach_on_the_resume_day_and_the_next_day(tmp_path):
+ # 11-28 外挂警告加固 B：硬风控（反自动化类警告）后管理员恢复，当天和次日都不首聊，第三天恢复；一般风控仍只停恢复当天。
+ from cloakup.autopilot import risk_notice_holds_outreach
+ a=AccountExecution(Database(tmp_path))
+ m=_risk_member(a,_shanghai('2026-11-28 10:00'),_shanghai('2026-11-28 15:00'));m['platform_risk']={**m['platform_risk'],'text':'外挂','level':'hard'}
+ assert risk_notice_holds_outreach(m,_shanghai('2026-11-28 23:20')) and risk_notice_holds_outreach(m,_shanghai('2026-11-29 22:00'))
+ assert not risk_notice_holds_outreach(m,_shanghai('2026-11-30 09:00'))
+ m['platform_risk']['level']='general'
+ assert not risk_notice_holds_outreach(m,_shanghai('2026-11-29 09:00'))
+
+
+def test_inbox_poll_interval_has_a_floor_of_twenty_minutes():
+ # 11-28 警告后降强度：沟通列表约每 20 分钟读一次（原约 2 分钟）。岗位／任务配置的 poll_seconds 低于 1200 按 1200 算，更大的照配置；现有配置不用改。
+ from cloakup.account_execution import POLL_FLOOR_SECONDS,poll_seconds
+ from cloakup.job_config import DEFAULT_EXECUTION
+ assert POLL_FLOOR_SECONDS==1200 and DEFAULT_EXECUTION['poll_seconds']==1200 and DEFAULT_EXECUTION['daily_new_limit']==8
+ assert poll_seconds({'autonomy':{'poll_seconds':120}})==1200 and poll_seconds({})==1200 and poll_seconds({'autonomy':{'poll_seconds':'x'}})==1200
+ assert poll_seconds({'autonomy':{'poll_seconds':3600}})==3600
+
+
+@pytest.mark.real_limits
+def test_first_contact_batch_reviews_at_most_three_profiles():
+ # 11-28 警告后降强度：每批最多打开 3 份推荐资料（原 3–8 份；警告前 45 秒开关了 11 份资料）。
+ from cloakup import autopilot as ap
+ assert ap.FIRST_CONTACT_REVIEWS_PER_BATCH==(1,3)
+
+
+async def test_executor_reads_the_inbox_list_about_every_twenty_minutes(tmp_path,monkeypatch,no_jitter):
+ # 11-28 警告后降强度：配置仍是 120 秒的岗位，执行器两次读列表之间至少隔 1200 秒；中间各轮不读列表。
+ from cloakup import autopilot as ap
+ a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
+ case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':False},'candidates':{}}
+ clock=[1_800_000_000.0];synced=[]
+ class EndPass(Exception):pass
+ async def checkpoint(job):
+  if clock[0]>1_800_000_000.0+1500:raise EndPass
+ async def sync(*args):synced.append(clock[0]);return 1
+ async def sleep(seconds):clock[0]+=seconds
+ async def nothing(*args,**kwargs):return []
+ monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap.asyncio,'sleep',sleep);monkeypatch.setattr(ap.time,'time',lambda:clock[0])
+ monkeypatch.setattr(ap,'check_page_health',nothing);monkeypatch.setattr(ap,'heal_paused_tasks_safely',nothing)
+ monkeypatch.setattr(a,'availability',lambda cid,now=None,budget=True:{'allowed':True,'state':'open','next_at':None})
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:case,list=lambda:[case],save=lambda c:None),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:None)
+ job={'params':{'new_contacts':False}}
+ with pytest.raises(EndPass):await ap.run_account_executor(manager,job,NS())
+ assert len(synced)==2 and synced[1]-synced[0]>=1200
+
+
+@pytest.mark.real_limits
+def test_executor_duty_cycle_rests_after_about_fifty_minutes_and_survives_restart(tmp_path,monkeypatch):
+ # 11-28 警告后降强度：执行器连续运行约 50 分钟后休息 jitter(900)（限制在 10–20 分钟），休息期间 availability 不放行（不读、不点、不跳转）。
+ # 计时按账号存库：重启、换运行记录后到点的休息不会被跳过；中间已经停了 10 分钟以上（时段外、预算等待、暂停）就重新计时。
+ import cloakup.account_execution as ae
+ logs=[];monkeypatch.setattr('cloakup.logbook.log',lambda category,**fields:logs.append((category,fields)))
+ assert (ae.DUTY_WORK_SECONDS,ae.DUTY_REST_SECONDS,ae.DUTY_REST_BOUNDS)==(3000,900,(600,1200))
+ a=AccountExecution(Database(tmp_path));a.set_task('task',['c1'],'running');t=_at('2026-11-27 10:00')
+ for i in range(0,3000,30):assert a.duty_tick(now=t+i) is None
+ assert a.duty_rest(now=t+2990) is None and a.availability('c1',now=t+2990)['allowed']
+ monkeypatch.setattr('cloakup.pacing.jitter',lambda seconds,sigma=0.3:seconds*1.8)  # 抽到 27 分钟：封顶 20 分钟
+ until=a.duty_tick(now=t+3000)
+ assert until==t+3000+1200
+ hits=[f for c,f in logs if c=='state' and f.get('type')=='executor_rest']
+ assert len(hits)==1 and hits[0]['actor']=='system' and hits[0]['reason']=='duty_cycle' and hits[0]['until']==until and hits[0]['worked_seconds']==3000
+ restarted=AccountExecution(Database(tmp_path))  # 重启：休息照旧
+ assert restarted.duty_rest(now=t+3100)==until and restarted.duty_tick(now=t+3100)==until and len(hits)==1
+ assert restarted.availability('c1',now=t+3100)=={'allowed':False,'state':'resting','reason':'执行器休息中，保留登录资料，不操作网站','next_at':until}
+ # 休息结束：重新计时，再满 50 分钟才休息；抽到 9 分钟按下限 10 分钟。
+ assert restarted.duty_rest(now=until) is None and restarted.duty_tick(now=until) is None
+ monkeypatch.setattr('cloakup.pacing.jitter',lambda seconds,sigma=0.3:seconds*0.6)
+ for i in range(30,3000,30):assert restarted.duty_tick(now=until+i) is None
+ assert restarted.duty_tick(now=until+3000)==until+3000+600
+ # 中间停了 10 分钟以上：算已经歇过，从头计时。
+ b=AccountExecution(Database(tmp_path/'b'))
+ for i in range(0,2400,30):b.duty_tick(now=t+i)
+ assert b.duty_tick(now=t+2400+700) is None and b.duty_tick(now=t+3300) is None and b.duty_tick(now=t+2400+700+2990) is None
+
+
+@pytest.mark.real_limits
+async def test_executor_does_nothing_on_the_page_while_resting(tmp_path,monkeypatch):
+ # 11-28 警告后降强度：休息期间执行器不收件、不首聊、不做代办、不做页面检查和自愈；事件只发一次，写明休息到几点、不需要处理。
+ from cloakup import autopilot as ap,daily_report as dr
+ import cloakup.account_execution as ae
+ a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
+ clock=[_at('2026-11-27 10:00')];touched=[];events=[];logs=[]
+ monkeypatch.setattr(ap.time,'time',lambda:clock[0]);monkeypatch.setattr('cloakup.logbook.log',lambda category,**fields:logs.append((category,fields)))
+ monkeypatch.setattr('cloakup.pacing.jitter',lambda seconds,sigma=0.3:seconds)
+ a.db.put(ae.DUTY,ae.BOSS_ENV,{'id':ae.BOSS_ENV,'work_started_at':clock[0]-2990,'last_active_at':clock[0]-20,'rest_until':0})
+ case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ class EndPass(Exception):pass
+ async def checkpoint(job):
+  if clock[0]>_at('2026-11-27 10:00')+1000:raise EndPass
+ def touch(name):
+  async def run(*args,**kwargs):touched.append((name,clock[0]));return 1
+  return run
+ async def sleep(seconds):clock[0]+=seconds
+ for name in ('sync_and_follow','first_contact','check_page_health','heal_paused_tasks_safely'):monkeypatch.setattr(ap,name,touch(name))
+ monkeypatch.setattr('cloakup.browser_errands.at_safe_point',touch('errand'));monkeypatch.setattr(ap.asyncio,'sleep',sleep)
+ monkeypatch.setattr(a,'availability',lambda cid,now=None,budget=True:{'allowed':True,'state':'open','next_at':None})
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:case,list=lambda:[case],save=lambda c:None),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:events.append(args[-1]))
+ job={'params':{'new_contacts':False}}
+ with pytest.raises(EndPass):await ap.run_account_executor(manager,job,NS())
+ rest=[f for c,f in logs if f.get('type')=='executor_rest']
+ assert len(rest)==1 and rest[0]['rest_seconds']==900
+ started=rest[0]['until']-900
+ assert touched and not [name for name,at in touched if started<=at<rest[0]['until']]
+ assert any(at>=rest[0]['until'] for name,at in touched)  # 休息结束后照常继续
+ hits=[e for e in events if '执行器已连续运行约 50 分钟' in e]
+ assert len(hits)==1 and '休息' in hits[0] and '不需要处理' in hits[0] and dr._classify({'kind':'step','message':hits[0]})==('executor_rest','waiting')
+ assert dr.CATEGORIES['executor_rest'][1]=='auto'
+
+
+# ---- 11-29 猎聘第一批 Task 2：页面操作预算、休息计时与任务成员按平台环境计；BOSS 的文档键（'boss:default'）与行为不变。 ----
+def test_budgets_are_counted_per_environment(tmp_path):
+ a=AccountExecution(Database(tmp_path));t=_at('2026-11-27 09:05')
+ a.spend_action('click',env='liepin:default',now=t)
+ assert a.action_budget(env='liepin:default',now=t)['hour_used']==1
+ assert a.action_budget(now=t)['hour_used']==0  # BOSS 不受影响
+ for i in range(39):a.spend_action('click',env='liepin:default',now=t+i+1)
+ assert a.budget_shortfall(1,now=t+60,env='liepin:default')[0]=='hour' and not a.budget_headroom(1,now=t+60,env='liepin:default')
+ assert a.budget_shortfall(1,now=t+60) is None and a.budget_headroom(1,now=t+60)
+ for i in range(6):a.spend_action('navigate',env='boss:default',now=t+100+i)
+ assert not a.navigation_room(1,now=t+200) and a.navigation_room(1,now=t+200,env='liepin:default')
+
+
+def test_legacy_budget_doc_still_read_as_boss(tmp_path):
+ # 改造前写入的 ACTION_BUDGET/'boss:default' 文档：BOSS 余量与改造前一致。
+ from cloakup.account_execution import ACTION_BUDGET
+ d=Database(tmp_path);t=_at('2026-11-27 09:30')
+ d.put(ACTION_BUDGET,'boss:default',{'id':'boss:default','day':'2026-11-27','day_used':30,'hour':'2026-11-27 09','hour_used':7,'navigate_used':2,'last_kind':'click','updated_at':t-60})
+ a=AccountExecution(d);state=a.action_budget(now=t)
+ assert (state['hour_used'],state['day_used'],state['navigate_used'])==(7,30,2)
+ assert a.action_budget(env='liepin:default',now=t)['hour_used']==0
+ assert a.spend_action('click',now=t)['hour_used']==8 and d.get(ACTION_BUDGET,'boss:default')['hour_used']==8
+
+
+@pytest.mark.real_limits
+def test_duty_cycle_is_kept_per_environment(tmp_path,monkeypatch):
+ import cloakup.account_execution as ae
+ monkeypatch.setattr('cloakup.logbook.log',lambda category,**fields:None)
+ monkeypatch.setattr('cloakup.pacing.jitter',lambda seconds,sigma=0.3:seconds)
+ a=AccountExecution(Database(tmp_path));t=_at('2026-11-27 10:00')
+ for i in range(0,3000,30):a.duty_tick(now=t+i,env='liepin:default')
+ until=a.duty_tick(now=t+3000,env='liepin:default')
+ assert until==t+3900 and a.duty_rest(now=t+3100,env='liepin:default')==until
+ assert a.duty_rest(now=t+3100) is None
+ with pytest.raises(FileNotFoundError):a.db.get(ae.DUTY,ae.BOSS_ENV)
+ b=AccountExecution(Database(tmp_path/'b'));b.duty_tick(now=t,env='liepin:default');b.duty_touch(now=t+600,env='liepin:default')
+ assert b.db.get(ae.DUTY,'liepin:default')['last_active_at']==t+600
+ with pytest.raises(FileNotFoundError):b.db.get(ae.DUTY,ae.BOSS_ENV)
+
+
+def test_members_filter_by_environment(tmp_path):
+ a=AccountExecution(Database(tmp_path))
+ a.set_task('t1',['c1'],'running');a.set_task('t2',['c2'],'running',env='liepin:default')
+ assert [m['id'] for m in a.members('liepin:default')]==['t2']
+ assert {m['id'] for m in a.members()}=={'t1','t2'}
+ assert [m['id'] for m in a.members('boss:default')]==['t1']
+ # 不带 env 改状态（工作台暂停）不会把猎聘任务改成 BOSS。
+ a.set_task('t2',['c2'],'paused')
+ assert [m['id'] for m in a.members('liepin:default')]==['t2']
+ # 改造前写入、没有 environment_id 的成员记录按 BOSS 算。
+ a.db.put('account_task','old',{'id':'old','case_ids':['c3'],'status':'paused','history':[]})
+ assert {m['id'] for m in a.members('boss:default')}=={'t1','old'}
+
+
+def test_view_is_per_environment_and_boss_view_is_unchanged(tmp_path):
+ a=AccountExecution(Database(tmp_path))
+ a.set_task('t1',['c1'],'running');a.set_task('t2',['c2'],'running',env='liepin:default')
+ boss=a.view(None,False)
+ assert boss['id']=='boss:default' and boss['label']=='BOSS · 当前招聘账号' and [m['id'] for m in boss['members']]==['t1']
+ other=a.view(None,False,env='liepin:default')
+ assert other['id']=='liepin:default' and [m['id'] for m in other['members']]==['t2']
+
+
+@pytest.mark.real_limits
+def test_a_long_round_does_not_reset_the_duty_timer(tmp_path,monkeypatch):
+ # 11-28 警告后降强度 Fix round 1：duty_tick 只在每轮开始记活动，又把“距上次活动 ≥10 分钟”当成歇过：40 分钟的短轮之后来一轮 11 分钟的长轮，
+ # 计时被清零、不休息。每轮结束（duty_touch）也记一次活动：这个序列在长轮之后的下一轮就该休息。
+ monkeypatch.setattr('cloakup.logbook.log',lambda category,**fields:None);monkeypatch.setattr('cloakup.pacing.jitter',lambda seconds,sigma=0.3:seconds)
+ a=AccountExecution(Database(tmp_path));t=_at('2026-11-27 10:00')
+ for i in range(0,2400,30):
+  assert a.duty_tick(now=t+i) is None
+  a.duty_touch(now=t+i+5)
+ assert a.duty_tick(now=t+2400) is None  # 长轮开始
+ a.duty_touch(now=t+2400+660)             # 11 分钟后才结束
+ assert a.duty_tick(now=t+2400+690)==t+2400+690+900
+ # 两轮之间真的停了 10 分钟以上（从上一轮结束算）才算歇过。
+ b=AccountExecution(Database(tmp_path/'b'))
+ b.duty_tick(now=t);b.duty_touch(now=t+2500)
+ assert b.duty_tick(now=t+2500+601) is None and b.duty_tick(now=t+2500+601+2999) is None
+
+
+def test_only_the_account_level_rest_timer_remains(tmp_path):
+ # Fix round 1：原来按任务的休息计时（begin_work／finish_cycle，成员记录 rest_until）与账号级的定时休息并存，界面上有两套；只保留账号级的。
+ a=AccountExecution(Database(tmp_path));a.set_task('task',['c1'],'running')
+ assert not hasattr(a,'begin_work') and not hasattr(a,'finish_cycle')
+ member=a.members()[0];member['rest_until']=_at('2026-11-27 10:00')+600;a.db.put('account_task','task',member)
+ assert a.availability('c1',now=_at('2026-11-27 10:00'))['allowed']
+
+
+async def test_executor_sets_one_review_budget_per_outreach_batch(tmp_path,monkeypatch):
+ # Fix round 1：一批首聊（最多提交 1–3 次）共用一个审阅额度，批次结束后清掉；额度不超过每批上限 3。
+ from cloakup import autopilot as ap
+ env=_outreach_env(tmp_path,monkeypatch,[('t1',[_job('a')],5)],[2])
+ monkeypatch.setattr(ap,'random',NS(randint=lambda lo,hi:hi))
+ seen=[];real=ap.first_contact
+ async def contact(manager,job,session,case):
+  seen.append(job.get('outreach_review_budget'));job['outreach_review_budget']-=2  # 这次调用打开了 2 份
+  return await real(manager,job,session,case)
+ monkeypatch.setattr(ap,'first_contact',contact)
+ await env.run()
+ assert seen[:2]==[3,1] and 'outreach_review_budget' not in env.job
+
+
+def test_budget_refusal_is_a_typed_item_level_error():
+ # Fix round 1：预算（含整页跳转子预算）拒绝有明确类型（item/action_budget），不走关键词兜底、不记 untyped_error_fallback，也不是页面级问题。
+ from cloakup.account_execution import ActionBudgetExhausted
+ from cloakup.sourcing import classify,page_level
+ exc=ActionBudgetExhausted('navigate',123.0)
+ assert classify(exc)==('item','action_budget') and not page_level(exc,('登录','校验','过于频繁','账号存在异常'),'test')
+
+
+async def test_navigation_refusal_during_sync_is_a_wait_not_a_failed_recovery(tmp_path,monkeypatch):
+ # Fix round 1：收件或会话恢复中途被整页跳转子预算拒绝，原来落进通用的 SourcingError 分支：恢复中的岗位被记成又一次失败的恢复（会走到暂停），
+ # 普通岗位被记成“待下轮核验”。现在只是等：不计恢复次数、不放下、不暂停、不记 untyped_error_fallback，等到下一个整点再读。
+ from cloakup import autopilot as ap,boss_chat
+ from cloakup.account_execution import ActionBudgetExhausted
+ logs=[];monkeypatch.setattr('cloakup.logbook.log',lambda category,**fields:logs.append((category,fields)))
+ a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
+ clock=[_at('2026-11-27 10:05')];events=[];synced=[]
+ monkeypatch.setattr(ap.time,'time',lambda:clock[0])
+ case={'id':'case','job':{'label':'岗位'},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':False},'candidates':{}}
+ class EndPass(Exception):pass
+ async def checkpoint(job):
+  if clock[0]>_at('2026-11-27 10:05')+400:raise EndPass
+ async def sync(*args):synced.append(clock[0]);raise ActionBudgetExhausted('navigate',_at('2026-11-27 11:00'))
+ async def sleep(seconds):clock[0]+=seconds
+ async def nothing(*args,**kwargs):return []
+ async def repair(session):return {'status':'recovered'}
+ monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap.asyncio,'sleep',sleep)
+ monkeypatch.setattr(ap,'check_page_health',nothing);monkeypatch.setattr(ap,'heal_paused_tasks_safely',nothing);monkeypatch.setattr(boss_chat,'recover_chat_selection',repair)
+ monkeypatch.setattr(a,'availability',lambda cid,now=None,budget=True:{'allowed':True,'state':'open','next_at':None})
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:case,list=lambda:[case],save=lambda c:None),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:events.append(args[-1]))
+ prior={'incident_id':'i','task_id':'task','status':'retrying','attempts':2,'next_check_at':0,'updated_at':1,'failures':['123-0'],'reason':'等待恢复'}
+ job={'id':'run','params':{'new_contacts':False},'selection_recovery':{'case':dict(prior)}}
+ with pytest.raises(EndPass):await ap.run_account_executor(manager,job,NS())
+ assert len(synced)==1  # 只试了一次，之后等到整点
+ assert job['selection_recovery']['case']['attempts']==2 and job['selection_recovery']['case']['status']=='retrying'
+ assert a.members()[0]['status']=='running'
+ assert not [f for c,f in logs if f.get('type')=='untyped_error_fallback']
+ assert [f for c,f in logs if f.get('type')=='action_budget_wait' and f.get('scope')=='navigate' and f.get('case_id')=='case']
+ hits=[e for e in events if '整页跳转' in e];assert len(hits)==1 and '下一个整点' in hits[0] and '不需要处理' in hits[0]
+
+
+async def test_navigation_refusal_during_outreach_waits_for_the_next_hour(tmp_path,monkeypatch):
+ # Fix round 1：首聊中途被整页跳转子预算拒绝，原来算一次“开聊入口失败”（累计 3 次出待办）并写“约 15 分钟后重试”。
+ # 现在不计入口失败，说明等到下一个整点，本小时不再开批。
+ from cloakup import autopilot as ap,daily_report as dr
+ from cloakup.account_execution import ActionBudgetExhausted
+ env=_outreach_env(tmp_path,monkeypatch,[('t1',[_job('a')],5)],[3],start=_aligned('2026-11-27 10:05'),step=10)
+ calls=[]
+ async def contact(manager,job,session,case):calls.append(env.clock[0]);raise ActionBudgetExhausted('navigate',_aligned('2026-11-27 11:00'))
+ monkeypatch.setattr(ap,'first_contact',contact)
+ await env.run()
+ assert len(calls)==1 and not env.job.get('outreach_deferrals')
+ assert not [e for e in env.events if '约 15 分钟后重试' in e]
+ hits=[e for e in env.events if '整页跳转' in e and '首聊' in e];assert len(hits)==1 and '下一个整点' in hits[0]
+ assert dr._classify({'kind':'step','message':hits[0]})==('action_budget','waiting')
+
+
+async def test_pending_resume_offer_gets_two_quick_rereads_then_the_poll_floor(tmp_path,monkeypatch,no_jitter):
+ # 11-28 警告后降强度 Fix round 1（管理员裁定）：候选人申请发简历、会话还没核验到时，约 20 秒快速重读每个申请最多 2 次，之后回到约 20 分钟的收件间隔；
+ # 新的申请（另一条会话）重新有 2 次。
+ from cloakup import autopilot as ap
+ a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
+ case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':False},'candidates':{}}
+ start=1_800_000_000.0;clock=[start];synced=[];offers=['chat-1']
+ class EndPass(Exception):pass
+ async def checkpoint(job):
+  if clock[0]>start+6000:raise EndPass
+ async def sync(manager,job,session,case):
+  synced.append(clock[0]);job['inbound_resume_cases']=['case'];job['inbound_resume_offer_ids']={'case':list(offers)}
+  if len(synced)==4:offers[:]=['chat-2']
+  return 1
+ async def sleep(seconds):clock[0]+=seconds
+ async def nothing(*args,**kwargs):return []
+ monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap.asyncio,'sleep',sleep);monkeypatch.setattr(ap.time,'time',lambda:clock[0])
+ monkeypatch.setattr(ap,'check_page_health',nothing);monkeypatch.setattr(ap,'heal_paused_tasks_safely',nothing)
+ monkeypatch.setattr(a,'availability',lambda cid,now=None,budget=True:{'allowed':True,'state':'open','next_at':None})
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:case,list=lambda:[case],save=lambda c:None),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:None)
+ job={'params':{'new_contacts':False}}
+ with pytest.raises(EndPass):await ap.run_account_executor(manager,job,NS())
+ gaps=[b-a_ for a_,b in zip(synced,synced[1:])]
+ assert ap.RESUME_OFFER_QUICK_REREADS==2
+ assert all(g<120 for g in gaps[:2]) and gaps[2]>=1200 and gaps[3]>=1200  # chat-1：两次快读后回到轮询下限
+ assert len(gaps)>=7 and all(g<120 for g in gaps[4:6]) and gaps[6]>=1200  # chat-2 是新的申请：又有两次
+
+
+@pytest.mark.real_limits
+async def test_legacy_single_job_loop_waits_outside_the_ceiling_and_during_a_rest(tmp_path,monkeypatch):
+ # 11-28 警告后降强度 Fix round 1（真实上限）：旧的单岗位循环（只读同步、探索仍会走到）对没有时段设置的岗位不看执行时段，也不看执行器休息。
+ from cloakup import autopilot as ap,task_policy as tp
+ import cloakup.account_execution as ae
+ a=AccountExecution(Database(tmp_path))
+ case={'id':'case','autonomy':{'enabled':True},'candidates':{}};synced=[]
+ class Waited(Exception):pass
+ async def sleep(seconds):raise Waited()
+ async def sync(*args):synced.append(1);return 1
+ async def checkpoint(job):pass
+ monkeypatch.setattr(ap.asyncio,'sleep',sleep);monkeypatch.setattr(ap,'sync_and_follow',sync)
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:case),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:None)
+ def job():return {'params':{'case_id':'case','read_only':True,'continuous':False,'new_contacts':False}}
+ monkeypatch.setattr(tp,'BOSS_WINDOW_CEILING',{**tp.BOSS_WINDOW_CEILING_DEFAULT,'weekdays':[]})
+ j=job()
+ with pytest.raises(Waited):await ap.run_autopilot(manager,j,NS())
+ assert not synced and j['autopilot_stage']=='outside_window'
+ monkeypatch.setattr(tp,'BOSS_WINDOW_CEILING',{'enabled':False})
+ a.db.put(ae.DUTY,ae.BOSS_ENV,{'id':ae.BOSS_ENV,'rest_until':time.time()+600})
+ with pytest.raises(Waited):await ap.run_autopilot(manager,job(),NS())
+ assert not synced
+ a.db.put(ae.DUTY,ae.BOSS_ENV,{'id':ae.BOSS_ENV,'rest_until':0})
+ assert (await ap.run_autopilot(manager,job(),NS()))['status']=='succeeded' and synced==[1]
+
+
+def test_case_ids_by_env(tmp_path):
+ # 第 2 批 Task 1：执行器只看自己平台环境的成员岗位；不传 env 仍是全部环境（与改造前一致）。
+ a=AccountExecution(Database(tmp_path))
+ a.set_task('boss-task',['b1'],'running');a.set_task('liepin-task',['l1'],'running',env='liepin:default')
+ assert a.case_ids('boss:default')==['b1'] and a.case_ids('liepin:default')==['l1'] and sorted(a.case_ids())==['b1','l1']
+
+
+def test_boss_executor_does_not_see_liepin_member(tmp_path):
+ a=AccountExecution(Database(tmp_path))
+ a.set_task('liepin-task',['l1'],'running',env='liepin:default')
+ assert a.availability('l1',env='boss:default')['state']=='paused'
+ assert a.availability('l1',env='liepin:default')['allowed'] and a.can_send('l1',env='liepin:default') and not a.can_send('l1')
+
+
+# ---- 11-29 猎聘第 2 批 Task 4：执行器按平台运行，只读平台（writes_enabled=False、self_heal=False）没有任何写平台的路径。 ----
+def _liepin_executor(tmp_path,monkeypatch,adapter,*,sync=None,new_contacts=True,boss_member=True):
+ """一个猎聘成员（可选再加一个 BOSS 成员）和猎聘执行器；收件、首聊、代办、页面检查和自愈都换成记录调用的替身，跑一轮后结束。"""
+ import dataclasses
+ from cloakup import autopilot as ap, browser_errands, sourcing_platform as sp
+ a=AccountExecution(Database(tmp_path))
+ if boss_member:a.set_task('boss-task',['b1'],'running')
+ a.set_task('lp-task',['l1'],'running',env='liepin:default')
+ cases={cid:{'id':cid,'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}} for cid in ('b1','l1')}
+ calls=NS(sync=[],contact=[],errands=[],health=[],heal=[],recheck=[],events=[])
+ async def checkpoint(job):pass
+ async def default_sync(manager,job,session,case):
+  calls.sync.append((case['id'],job['params'].get('read_only'),job['params'].get('inbound_resume_accept')))
+  job.setdefault('inbound_resume_cases',[])
+  return 1
+ async def contact(*args):calls.contact.append(args[-1]['id']);return 'contacted'
+ async def errands(manager,job,session):calls.errands.append(1)
+ async def health(session):calls.health.append(1)
+ async def heal(manager,job,session):calls.heal.append(1)
+ async def recheck(manager,job,session):calls.recheck.append(1)
+ class EndPass(Exception):pass
+ async def sleep(seconds):raise EndPass
+ monkeypatch.setattr(ap,'sync_and_follow',sync or default_sync);monkeypatch.setattr(ap,'first_contact',contact);monkeypatch.setattr(ap.asyncio,'sleep',sleep)
+ monkeypatch.setattr(browser_errands,'at_safe_point',errands);monkeypatch.setattr(ap,'check_page_health',health)
+ monkeypatch.setattr(ap,'heal_paused_tasks',heal);monkeypatch.setattr(ap,'recheck_page_problem_pauses',recheck)
+ monkeypatch.setattr(ap,'withdrawn_case',lambda *a:False)
+ import cloakup.greeting_policy as gp
+ monkeypatch.setattr(gp,'key',lambda *a:'k')
+ chat=NS(begin_list_round=lambda *a:None,end_list_round=lambda *a:None)
+ monkeypatch.setitem(sp._ADAPTERS,'liepin',dataclasses.replace(adapter,chat=chat))
+ manager=NS(account_execution=a,db=NS(get=lambda *a:{}),cases=NS(load=lambda cid:cases[cid],list=lambda:list(cases.values())),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),
+            checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:calls.events.append(args[-1]),jobs={})
+ job={'id':'lp-run','params':{'new_contacts':new_contacts}}
+ async def run():
+  with pytest.raises(EndPass):await ap.run_account_executor(manager,job,NS(platform='liepin'))
+ return NS(account=a,cases=cases,calls=calls,manager=manager,job=job,run=run,EndPass=EndPass)
+
+
+async def test_readonly_platform_never_replies(tmp_path,monkeypatch,liepin_readonly):
+ # 只读平台：每个岗位都在恢复轮次里收件，强制只读、不同意接收简历（即使岗位开着自动化、来信待处理）；只读写回原值。
+ w=_liepin_executor(tmp_path,monkeypatch,liepin_readonly)
+ await w.run()
+ assert w.calls.sync==[('l1',True,False)]
+ assert 'inbound_resume_accept' not in w.job['params'] and w.job['params']['read_only'] is False
+
+
+async def test_readonly_platform_no_outreach(tmp_path,monkeypatch,liepin_readonly):
+ # 只读平台：不首聊、不排开聊批次、不做浏览器代办，不做页面健康检查和自愈；页面问题暂停的只读检查照常。
+ w=_liepin_executor(tmp_path,monkeypatch,liepin_readonly,new_contacts=True)
+ await w.run()
+ assert w.calls.contact==[] and w.calls.errands==[] and w.calls.health==[] and w.calls.heal==[]
+ assert w.calls.recheck==[1] and not any('开聊' in e for e in w.calls.events)
+
+
+async def test_readonly_platform_standby_does_no_errands_or_healing(tmp_path,monkeypatch,liepin_readonly):
+ # 猎聘任务全部暂停（执行器待机）：同样不做代办、不自愈，只读检查页面问题暂停。
+ w=_liepin_executor(tmp_path,monkeypatch,liepin_readonly)
+ w.account.set_task('lp-task',['l1'],'paused',actor='admin',reason='manual')
+ await w.run()
+ assert w.job['autopilot_stage']=='standby' and w.calls.sync==[] and w.calls.errands==[] and w.calls.heal==[] and w.calls.recheck==[1]
+
+
+async def test_write_disabled_error_from_sync_stops_the_run_as_page_level(tmp_path,monkeypatch,liepin_adapter):
+ # 替身的写入动作（send_once）抛 PlatformWriteDisabled：不是单条问题，执行器不把岗位放下了事，向上抛出由工作台按页面级暂停。
+ from cloakup.sourcing_platform import PlatformWriteDisabled
+ from cloakup.sourcing import classify
+ def send_once(*a):raise PlatformWriteDisabled()
+ async def sync(manager,job,session,case):send_once()
+ w=_liepin_executor(tmp_path,monkeypatch,liepin_adapter,sync=sync)
+ with pytest.raises(PlatformWriteDisabled) as caught:
+  from cloakup import autopilot as ap
+  await ap.run_account_executor(w.manager,w.job,NS(platform='liepin'))
+ assert classify(caught.value)==('page','platform_write_disabled') and str(caught.value)=='该平台当前只读接入，系统没有执行任何写入动作'  # 12-01 3a 任务 7 修正轮 1：“本批”改“当前”
+
+
+async def test_boss_executor_unchanged_when_liepin_registered(tmp_path,monkeypatch,liepin_adapter):
+ # 猎聘已登记、还有一个运行中的猎聘任务：BOSS 执行器照旧按权重首聊（同 test_outreach_picks_job_by_weight_share），不读猎聘岗位、不算它的额度。
+ env=_outreach_env(tmp_path,monkeypatch,[('t1',[_job('a',3),_job('b',1)],8)],[20])
+ env.account.set_task('lp-task',['l1'],'running',env='liepin:default')
+ await env.run()
+ assert env.contacts.count('a')==6 and env.contacts.count('b')==2 and len(env.contacts)==8
+ assert 'l1' not in env.synced and 'l1' not in env.attempts
+
+
+async def test_boss_executor_unchanged_inbox_pass_when_liepin_registered(tmp_path,monkeypatch,liepin_adapter):
+ # 同 test_account_pass_prioritizes_all_inboxes_and_paused_job_is_read_only：BOSS 收件照旧，可写、不强制只读；做代办和页面检查。
+ from cloakup import autopilot as ap
+ a=AccountExecution(Database(tmp_path));a.set_task('task-one',['one'],'paused');a.set_task('task-two',['two'],'running');a.set_task('lp-task',['l1'],'running',env='liepin:default')
+ cases={cid:{'id':cid,'autonomy':{'enabled':True},'candidates':{}} for cid in ['one','two']}
+ calls=[];seen=[]
+ async def checkpoint(job):pass
+ async def sync(manager,job,session,case):calls.append((case['id'],job['params']['read_only'],job['params'].get('inbound_resume_accept')));return 1
+ async def health(session):seen.append('health')
+ class EndPass(Exception):pass
+ async def sleep(seconds):raise EndPass
+ monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap.asyncio,'sleep',sleep);monkeypatch.setattr(ap,'check_page_health',health)
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:cases[cid]),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None)
+ job={'params':{'new_contacts':False}}
+ with pytest.raises(EndPass):await ap.run_account_executor(manager,job,object())
+ assert calls==[('two',False,None)] and seen==['health']
+
+
+async def test_standby_releases_only_for_queued_runs_of_its_own_platform(tmp_path,monkeypatch,liepin_adapter):
+ # 待机的执行器只给本平台或通用网页（平台 None）的排队运行让席位：排队的猎聘运行不让 BOSS 执行器退出，反过来也一样。
+ from cloakup import autopilot as ap
+ for runner,other,own in ((object(),'liepin_autopilot','boss_autopilot'),(NS(platform='liepin'),'boss_autopilot','liepin_autopilot')):
+  a=AccountExecution(Database(tmp_path/own))
+  a.set_task('paused',['c'],'paused',env='liepin:default' if own=='liepin_autopilot' else None)
+  class EndIdle(Exception):pass
+  async def sleep(n):raise EndIdle
+  async def checkpoint(job):pass
+  async def noop(*a):pass
+  monkeypatch.setattr(ap.asyncio,'sleep',sleep);monkeypatch.setattr(ap,'heal_paused_tasks_safely',noop)
+  from cloakup import browser_errands
+  monkeypatch.setattr(browser_errands,'at_safe_point',noop)
+  me={'id':'me','params':{},'mode':own}
+  jobs={'me':me,'q':{'id':'q','status':'queued','mode':other,'params':{}}}
+  manager=NS(account_execution=a,checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:None,jobs=jobs)
+  with pytest.raises(EndIdle):await ap.run_account_executor(manager,me,runner)
+  assert not me.get('release_requested') and me['autopilot_stage']=='standby'
+  # 同平台的排队运行、通用网页排队运行仍让出席位。
+  for mode in (own,'web'):
+   me={'id':'me','params':{},'mode':own};jobs.update(me=me,q={'id':'q','status':'queued','mode':mode,'params':{}})
+   result=await ap.run_account_executor(manager,me,runner)
+   assert me['release_requested'] and result['status']=='succeeded'
+
+
+def test_week_old_conversations_are_not_scrolled_for(monkeypatch):
+ # 11-30 管理员：近一周没有沟通的候选人不再去扫描（BOSS、猎聘同一规则，尽量减少机器化动作）。执行器为找会话在列表里一屏屏往下滚
+ # （11-2x 共 102 次、336 屏）。超过 7 天没收发消息的：简历申请不接、原会话核验放下、放下的会话不再滚出来复核；一周内的照旧。
+ import time as _t
+ from cloakup import autopilot as ap
+ now=_t.time();old=now-8*86400;new=now-2*86400
+ def person(pid,chat,at,**kw):return {'id':pid,'conversation':{'chat_id':chat},'inbox':[{'external_id':'m'+pid,'text':'可以发简历给您吗','observed_at':at}],'outbox':[],'history':[],'platform_actions':[],'resumes':[],**kw}
+ monkeypatch.setattr(ap,'withdrawn_case',lambda *a:False)
+ monkeypatch.setattr(ap,'claimed_elsewhere',lambda *a:None)
+ monkeypatch.setattr(ap.adapter_for('boss').resume,'is_resume_permission_text',lambda t:'简历' in t)
+ case={'id':'case','candidates':{'p_old':person('p_old','1-0',old),'p_new':person('p_new','2-0',new),'q_old':person('q_old','3-0',old),'q_new':person('q_new','4-0',new)},
+       'deferred_chat_ids':['3-0','4-0','9-0'],'deferred_chat_check_at':0}
+ job={'selection_recovery':{'case':{'status':'retry','failures':['1-0','2-0'],'chat_attempts':{'1-0':1,'2-0':1}}}}
+ assert ap._resume_offer_pending(case['candidates']['p_new']) and not ap._resume_offer_pending(case['candidates']['p_old'])
+ offers,pending,reveal=ap.reveal_targets(NS(),job,case)
+ assert offers==['2-0','4-0'] and pending=={'2-0'} and reveal==['2-0','4-0','9-0']
+ assert job['selection_recovery']['case']['failures']==['2-0'] and '1-0' not in job['selection_recovery']['case']['chat_attempts']
+
+
+def test_week_old_conversation_is_opened_only_for_a_new_message_or_a_resume_to_archive():
+ # 11-30：列表上看得到的一周没沟通的会话，只在候选人来了新消息（新未读）或有附件待归档时打开；追聊、核验、来信待处理、摘要变化都不再打开。
+ from cloakup.autopilot import stale_open_reasons
+ reasons=['原会话核验','新未读','建立同步基线','列表摘要变化','追聊到期','附件待归档','同意接收简历','资料或回执待核验','来信待处理']
+ import time as _t
+ old={'inbox':[{'observed_at':_t.time()-8*86400}],'outbox':[]};fresh={'inbox':[{'observed_at':_t.time()-86400}],'outbox':[]}
+ assert stale_open_reasons(old,reasons)==['新未读','附件待归档']
+ assert stale_open_reasons(fresh,reasons)==reasons and stale_open_reasons(None,reasons)==reasons
+
+
+@pytest.mark.real_limits
+def test_liepin_page_budget_follows_level(tmp_path):
+    # 12-02 第 3b 批（设计 6.2）：猎聘页面操作与整页跳转上限跟首聊级别走；没有记录时是第 1 级，与原来的固定上限相同。
+    from cloakup import account_execution as ae
+    db = Database(tmp_path / 'db.sqlite')
+    assert ae.action_limits('liepin:default', db=db) == (40, 250) and ae.navigation_limit('liepin:default', db=db) == 6
+    db.put('outreach_level', 'liepin', {'id': 'liepin', 'level': 4})
+    assert ae.action_limits('liepin:default', db=db) == (110, 600) and ae.navigation_limit('liepin:default', db=db) == 10
+    assert ae.action_limits('liepin:default') == (40, 250) and ae.navigation_limit('liepin:default') == 6  # 没给 db：照配置
+    budget = AccountExecution(db).action_budget(env='liepin:default')
+    assert (budget['hour_limit'], budget['day_limit'], budget['navigate_limit']) == (110, 600, 10)
+
+
+@pytest.mark.real_limits
+def test_boss_page_budget_ignores_levels(tmp_path):
+    # 12-02 第 3b 批：BOSS 没有级别表，猎聘升到最高级也不影响 BOSS 的 40／250、整页跳转 6。
+    from cloakup import account_execution as ae
+    db = Database(tmp_path / 'db.sqlite'); db.put('outreach_level', 'liepin', {'id': 'liepin', 'level': 5})
+    assert ae.action_limits('boss:default', db=db) == (40, 250) and ae.action_limits(db=db) == (40, 250) and ae.navigation_limit('boss:default', db=db) == 6
+    budget = AccountExecution(db).action_budget()
+    assert (budget['hour_limit'], budget['day_limit'], budget['navigate_limit']) == (40, 250, 6)
+
+
+@pytest.mark.real_limits
+def test_config_can_only_tighten_liepin_level_budget(tmp_path, monkeypatch):
+    # 12-02 第 3b 批：配置（环境变量）显式调得比内置值低时取配置，级别再高也不放宽；没调低的那几项照级别表。
+    from cloakup import account_execution as ae
+    db = Database(tmp_path / 'db.sqlite'); db.put('outreach_level', 'liepin', {'id': 'liepin', 'level': 4})
+    monkeypatch.setenv('CLOAKUP_MAX_ACTIONS_PER_HOUR', '30')
+    assert ae.action_limits('liepin:default', db=db) == (30, 600) and ae.navigation_limit('liepin:default', db=db) == 10
+    monkeypatch.setenv('CLOAKUP_MAX_ACTIONS_PER_DAY', '200'); monkeypatch.setenv('CLOAKUP_MAX_NAVIGATIONS_PER_HOUR', '4')
+    assert ae.action_limits('liepin:default', db=db) == (30, 200) and ae.navigation_limit('liepin:default', db=db) == 4
+    monkeypatch.setenv('CLOAKUP_MAX_ACTIONS_PER_HOUR', '9999')  # 配置调高不算数：仍是级别表的值
+    assert ae.action_limits('liepin:default', db=db)[0] == 110
+
+
+def test_liepin_resume_offers_use_the_liepin_permission_text(monkeypatch):
+ # 12-01 3a 终审 I3：reveal_targets 与 _row_resume_offer 调 _resume_offer_pending 时没传平台，猎聘候选人按 BOSS 的“对方想发送附件简历”文字判，
+ # 猎聘上可能触发接收简历的快速重读。现在按岗位所属平台判（猎聘没有这种文字，不算简历申请）；BOSS 不变。
+ import time as _t
+ from cloakup import autopilot as ap
+ text='对方想发送附件简历给您，您是否同意'
+ def person(pid,chat):return {'id':pid,'conversation':{'chat_id':chat},'inbox':[{'external_id':'m'+pid,'text':text,'observed_at':_t.time()}],'outbox':[],'history':[],'platform_actions':[],'resumes':[]}
+ monkeypatch.setattr(ap,'withdrawn_case',lambda *a:False);monkeypatch.setattr(ap,'claimed_elsewhere',lambda *a:None)
+ boss={'id':'b','candidates':{'p':person('p','1-0')}};liepin={'id':'l','platform':'liepin','candidates':{'p':person('p','a'*32)}}
+ assert ap.reveal_targets(NS(),{},boss)[0]==['1-0'] and ap.reveal_targets(NS(),{},liepin)[0]==[]
+ row={'chat_id':'a'*32,'text':text}
+ assert ap._row_resume_offer(boss['candidates']['p'],{'chat_id':'1-0','text':text}) and not ap._row_resume_offer(liepin['candidates']['p'],row,'liepin')
+
+
+async def test_liepin_handoff_to_admin_ends_outreach_and_later_rounds_hold(tmp_path,monkeypatch,liepin_adapter):
+ # 12-02 猎聘第 3b 批 Task 5：first_contact 返回 'handed_to_admin'（人工阶段交给管理员代点）按受阻处理、本轮不再开批；
+ # 之后只要有一条在等管理员代点，执行器就不开首聊批次（不进 first_contact、不写开批事件），收件照常。开批前清掉上一批的找人记录。
+ import dataclasses,time
+ from cloakup import autopilot as ap
+ w=_liepin_executor(tmp_path,monkeypatch,dataclasses.replace(liepin_adapter,outreach_enabled=True),boss_member=False)
+ w.account.set_task('lp-task-2',['l2'],'running',env='liepin:default')
+ for cid in ('l1','l2'):w.cases[cid]={'id':cid,'platform':'liepin','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ waits=[];monkeypatch.setattr(ap,'jitter',lambda seconds,sigma=0.3:waits.append(seconds) or seconds)
+ async def contact(*args):w.calls.contact.append(args[-1]['id']);return 'handed_to_admin'
+ monkeypatch.setattr(ap,'first_contact',contact)
+ session=NS(platform='liepin',_liepin_search={'case_id':'l1'})
+ async def run():
+  with pytest.raises(w.EndPass):await ap.run_account_executor(w.manager,w.job,session)
+ await run()
+ assert len(w.calls.contact)==1 and ap.OUTREACH_BLOCKED_BACKOFF in waits and session._liepin_search is None
+ assert sum('开始主动开聊批次' in e for e in w.calls.events)==1
+ handed=w.calls.contact[0]
+ w.cases[handed]['candidates']={'p':{'id':'p','outbox':[{'id':'m','intent':'first_contact','status':'admin_pending','admin_pending_at':time.time()}]}}
+ w.calls.sync.clear();await run()
+ assert len(w.calls.contact)==1 and sum('开始主动开聊批次' in e for e in w.calls.events)==1 and w.calls.sync
+ # BOSS 执行器不看猎聘的人工阶段。
+ from cloakup.sourcing_platform import adapter_for
+ assert ap._liepin_manual_hold(w.manager,adapter_for('boss')) is None and ap._liepin_manual_hold(w.manager,adapter_for('liepin'))=='pending'
+
+
+async def test_executor_round_runs_the_level_evaluation_before_page_work(tmp_path,monkeypatch,liepin_adapter):
+ # 12-02 猎聘第 3b 批 Task 7：执行器每一轮开头（碰页面之前）过一次级别评定的钩子；待机、休息、时段外不开新一轮时不过。
+ from cloakup import autopilot as ap
+ w=_liepin_executor(tmp_path,monkeypatch,liepin_adapter)
+ seen=[];real=ap.evaluate_outreach_level
+ def hook(manager,job,P):seen.append((P.platform,list(w.calls.sync)));return real(manager,job,P)
+ monkeypatch.setattr(ap,'evaluate_outreach_level',hook)
+ await w.run()
+ # 人工阶段（上线时的状态）：钩子直接返回，不读写级别文档（替身库没有 put，写了会报错），运行记录上也不留标记。
+ assert seen==[('liepin',[])] and w.calls.sync==[('l1',False,None)] and 'outreach_level_day' not in w.job
+ w.account.set_task('lp-task',['l1'],'paused',actor='admin',reason='manual');seen.clear()
+ await w.run()
+ assert seen==[] and w.job['autopilot_stage']=='standby'
+
+
+async def test_executor_round_evaluates_the_level_in_the_auto_phase(tmp_path,monkeypatch,liepin_adapter):
+ # 自动首聊阶段：第一轮记下今天有执行（没有更早的执行日可评），之后各轮不再读写级别文档。
+ from cloakup import autopilot as ap, liepin_contact, outreach_level
+ from cloakup.autonomy import day_key
+ monkeypatch.setattr(liepin_contact,'LIEPIN_FIRST_CONTACT_AUTO',True)
+ w=_liepin_executor(tmp_path,monkeypatch,liepin_adapter)
+ docs={};puts=[]
+ def get(kind,key):
+  if kind!='outreach_level':return {}
+  if key not in docs:raise FileNotFoundError(key)
+  return dict(docs[key])
+ w.manager.db=NS(get=get,put=lambda kind,key,doc,**kw:(puts.append(kind),docs.__setitem__(key,dict(doc))))
+ async def no_quota(manager,session,now=None):return None
+ monkeypatch.setattr(ap,'read_platform_quota',no_quota)  # 替身库能写了，平台额度的每日读取会去碰页面：本用例不测它
+ await w.run()
+ assert puts==['outreach_level'] and docs['liepin']['last_active_day']==day_key() and docs['liepin']['last_evaluated_day']=='' and w.job['outreach_level_day']==day_key()
+ assert outreach_level.current(w.manager.db,'liepin')==1 and not any('首聊额度' in e for e in w.calls.events)
+ await w.run()
+ assert puts==['outreach_level']

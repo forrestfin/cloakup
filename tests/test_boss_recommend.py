@@ -330,3 +330,14 @@ async def test_automatic_contact_does_not_require_a_greeting_proof(monkeypatch):
     proof=await adapter.prepare(case,candidate,{'text':'任务问候语'})
     assert proof['geek_id']=='g-1' and proof['greeting_action']=='platform'
     assert await adapter.configure('交付顾问','任务问候语')=={}
+
+
+async def test_switch_budget_refusal_stays_a_budget_wait(switch_world,monkeypatch):
+    # 11-29 Fix round 2（M1）：切换岗位的点击被页面预算拒绝时，switch_job 把它重新包成“推荐页面未能切换到当前岗位”，
+    # 上层按开聊入口失败处理（累计当天入口失败次数、约 15 分钟后重试）。预算拒绝原样抛出，上层按有类型的等待处理。
+    from cloakup.account_execution import ActionBudgetExhausted
+    logged=[];monkeypatch.setattr(br,'log',lambda *a,**k:logged.append(k))
+    async def refused(session,frame,css):raise ActionBudgetExhausted('hour',123.0)
+    monkeypatch.setattr(br,'_frame_click',refused)
+    with pytest.raises(ActionBudgetExhausted) as caught:await br.switch_job(SwitchSession(),'job-BBBBBB','岗位乙')
+    assert caught.value.scope=='hour' and caught.value.next_at==123.0 and '推荐页面未能切换' not in str(caught.value) and not logged

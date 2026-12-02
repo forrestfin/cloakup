@@ -9,7 +9,8 @@ import time
 from urllib.parse import urlencode
 
 from .boss import validate_job_url
-from .boss_recommend import RECOMMEND_FRAME, RECOMMEND_URL, SWITCH_LABEL, JOB_ID
+from .boss_recommend import RECOMMEND_FRAME, RECOMMEND_URL, SWITCH_LABEL, JOB_ID, OPTIONS_CHECK
+from .boss_selectors import inject, observe as observe_locators, mark_healthy
 from .logbook import log
 from .pacing import jitter
 from .sourcing import SourcingError
@@ -23,14 +24,16 @@ TEXT_LEN = '((document.body&&document.body.innerText)||"").trim().length'
 LOGIN = 'BOSS 已显示登录表单，请在专用窗口重新登录后继续；未读取岗位'
 CHALLENGE = '平台出现校验，读取岗位已停止'
 # 推荐页岗位下拉选项：value=encryptJobId，文字在 span.label（岗位名 + 城市／薪资等），当前岗位带 curr。
-OPTIONS_JS = "Array.from(document.querySelectorAll('.job-selecter-wrap li.job-item')).map(e=>({value:e.getAttribute('value')||'',text:((e.querySelector('span.label')||e).innerText||'').replace(/\\s+/g,' ').trim(),current:e.classList.contains('curr')}))"
+OPTIONS_JS = inject("Array.from(document.querySelectorAll('@@recommend.job_option@@')).map(e=>({value:e.getAttribute('value')||'',text:((e.querySelector('@@recommend.job_option_label@@')||e).innerText||'').replace(/\\s+/g,' ').trim(),current:e.classList.contains('curr')}))")
 # 职位管理列表（“全部”标签当前页）：只读岗位名、标签、状态；最多 MAX_ROWS 行，另报总行数与是否有分页。
-ROWS_JS = '''(max=>{const items=Array.from(document.querySelectorAll('ul.job-list-content > li.job-item-container'));
+ROWS_JS = inject('''(max=>{const items=Array.from(document.querySelectorAll('@@jobs.row@@'));
  const t=e=>((e&&e.innerText)||'').replace(/\\s+/g,' ').trim();
- const paged=Array.from(document.querySelectorAll('[class*="pagination"],[class*="pager"]')).some(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&/\\b2\\b/.test(t(e))});
- return {total:items.length,paged,rows:items.slice(0,max).map(e=>{const box=e.querySelector('.job-status-wrapper .status-box');
-  return {title:t(e.querySelector('.job-name')),labels:Array.from(e.querySelectorAll('.info-labels .divider-label-text')).map(t).slice(0,8),
-          status_class:box&&typeof box.className==='string'?box.className:'',status_text:t(box).slice(0,20)}})}})(''' + str(MAX_ROWS) + ')'
+ const paged=Array.from(document.querySelectorAll('@@jobs.pager@@')).some(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&/\\b2\\b/.test(t(e))});
+ return {total:items.length,paged,rows:items.slice(0,max).map(e=>{const box=e.querySelector('@@jobs.row_status@@');
+  return {title:t(e.querySelector('@@jobs.row_title@@')),labels:Array.from(e.querySelectorAll('@@jobs.row_labels@@')).map(t).slice(0,8),
+          status_class:box&&typeof box.className==='string'?box.className:'',status_text:t(box).slice(0,20)}})}})(''' + str(MAX_ROWS) + ')')  # 整段经 inject 生成：第四批 Task 3 换用替换写法时随之重新生成
+# 11-28 第四批 B：列表画好了却一行都读不到时检查的登记项。
+ROWS_CHECK = ('jobs.row', 'jobs.row_title')
 
 
 def job_url(encrypt_id):
@@ -60,8 +63,8 @@ async def _guard(session):
     from . import page_health
     url, frames = await page_health.read_frames(session, 'chat')
     path = urlparse(url or '').path
-    if any(p in path for p in ('/web/user', '/login', '/passport', '/signin')) or any(f.get('login') for f in frames):raise SourcingError(LOGIN)
-    if any(f.get('challenge') for f in frames):raise SourcingError(CHALLENGE)
+    if any(p in path for p in ('/web/user', '/login', '/passport', '/signin')) or any(f.get('login') for f in frames):raise SourcingError(LOGIN,error_level='page',error_code='login_required')
+    if any(f.get('challenge') for f in frames):raise SourcingError(CHALLENGE,error_level='page',error_code='verification_required')
 
 
 async def read_recommend_options(session):
@@ -69,8 +72,8 @@ async def read_recommend_options(session):
     from . import page_health
     await session.navigate(RECOMMEND_URL)
     state = await page_health.heal(session, 'recommend')
-    if state.get('reason') == 'login_required':raise SourcingError(LOGIN)
-    if state.get('reason') == 'verification_required':raise SourcingError(CHALLENGE)
+    if state.get('reason') == 'login_required':raise SourcingError(LOGIN,error_level='page',error_code='login_required')
+    if state.get('reason') == 'verification_required':raise SourcingError(CHALLENGE,error_level='page',error_code='verification_required')
     if not state.get('healthy'):raise SourcingError('推荐牛人页多次刷新和重置后仍未正常加载（' + str(state.get('cause') or state.get('reason')) + '），未读取岗位')
     frame = next((f for f in session.page.frames if RECOMMEND_FRAME in f.url), None)
     if frame is None:raise SourcingError('推荐牛人页的岗位区域尚未加载，未读取岗位')
@@ -78,6 +81,8 @@ async def read_recommend_options(session):
         await _frame_click(session, frame, SWITCH_LABEL)
         await asyncio.sleep(jitter(1.0, .2))
         raw = await _frame_value(session, RECOMMEND_FRAME, OPTIONS_JS)
+        if not raw:await observe_locators(session, 'recommend', OPTIONS_CHECK, lambda expr: _frame_value(session, RECOMMEND_FRAME, expr))  # 11-28 第四批 B：下拉打开了却一个选项都没有
+        else:mark_healthy(session, OPTIONS_CHECK, keys={'recommend.job_option': [o.get('value') for o in raw if isinstance(o, dict)]})  # 修正轮 1：记下岗位 value 样本
     except (RuntimeError, TimeoutError) as exc:
         raise SourcingError('推荐牛人页的岗位下拉未能打开（' + (str(exc)[:60] or type(exc).__name__) + '），未读取岗位') from exc
     options = []
@@ -120,6 +125,8 @@ async def read_job_rows(session):
     except (RuntimeError, TimeoutError) as exc:raise SourcingError('职位管理列表读取未完成（' + (str(exc)[:60] or type(exc).__name__) + '）') from exc
     if not isinstance(raw, dict):raise SourcingError('职位管理列表读取未完成')
     total = raw.get('total') if type(raw.get('total')) is int else 0
+    if not total:await observe_locators(session, 'jobs', ROWS_CHECK, lambda expr: _read_frame(session, frame, expr))  # 11-28 第四批 B：列表画好了却一行都没有
+    else:mark_healthy(session, ('jobs.row',))
     rows = parse_rows((raw.get('rows') or [])[:MAX_ROWS])
     return {'rows': rows, 'total': total, 'truncated': total > MAX_ROWS or bool(raw.get('paged'))}
 

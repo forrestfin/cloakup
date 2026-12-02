@@ -15,14 +15,19 @@ from urllib.parse import parse_qs, urlparse
 from .boss import validate_job_url
 from .locate import locate
 from .sourcing import SourcingError
+from .boss_selectors import inject
+from .account_execution import ACTION_HEADROOM, ActionBudgetExhausted, _env_kw
 
 GREETING_URL = 'https://www.zhipin.com/web/chat/set/greeting'
 SEARCH_URL = 'https://www.zhipin.com/web/chat/search'
 GREETING_FRAME = '/web/frame/info/set/greeting'
+GREETING_ENABLED_JS = inject("!!document.querySelector('@@greeting.enabled@@')")
+GREETING_RADIO_JS = inject("Array.from(document.querySelectorAll('@@greeting.job_radio@@')).filter(e=>e.querySelector('input[type=radio]')?.checked).map(e=>e.innerText)")
 
 
 class ObservationUnavailable(SourcingError):
     """A page snapshot timed out; no browser action is retried by this error."""
+    error_level, error_code = 'item', 'read_timeout'  # 11-28 第三批 E：单条问题，只放下这一条
 
 
 def valid_message(text):
@@ -45,7 +50,7 @@ async def _observation(session):
     if urlparse(obs.url).path.startswith('/web/user/') and any(
         e.tag == 'button' and e.label == '登录/注册' for e in obs.elements
     ):
-        raise SourcingError('BOSS 已显示登录表单，请在专用窗口重新登录后继续；未执行联系')
+        raise SourcingError('BOSS 已显示登录表单，请在专用窗口重新登录后继续；未执行联系',error_level='page',error_code='login_required')
     return obs
 
 
@@ -100,8 +105,7 @@ class BossFirstContact:
         obs = await _observation(self.s)
         if title in obs.raw.get('text', ''):
             raise SourcingError('当前岗位已存在单独话术。为避免覆盖，请先核实原设置；本次没有修改。')
-        enabled = await _frame_value(self.s, GREETING_FRAME,
-            "!!document.querySelector('.greeting-header .ui-switch.ui-switch-checked')")
+        enabled = await _frame_value(self.s, GREETING_FRAME, GREETING_ENABLED_JS)
         if not enabled:
             raise SourcingError('平台自定义打招呼语尚未启用；本次没有切换账号设置')
         await _click(self.s, '添加打招呼语', frame=GREETING_FRAME)
@@ -165,8 +169,7 @@ class BossFirstContact:
         el, _ = await _find(self.s, '请输入打招呼语', tag='textarea', frame=GREETING_FRAME)
         if el.raw.get('value') != text:
             raise SourcingError('页面正文与已确认草稿不同，未保存、未发送')
-        selected = await _frame_value(self.s, GREETING_FRAME,
-            "Array.from(document.querySelectorAll('.dialog-wrap .radio-group label')).filter(e=>e.querySelector('input[type=radio]')?.checked).map(e=>e.innerText)")
+        selected = await _frame_value(self.s, GREETING_FRAME, GREETING_RADIO_JS)
         if len(selected) != 1 or title not in selected[0]:
             raise SourcingError('话术关联岗位未正确选中，未保存、未发送')
         await _click(self.s, '保存', tag='button', frame=GREETING_FRAME)
@@ -186,6 +189,8 @@ class BossFirstContact:
             el, _ = await _find(self.s, '联系Ta', tag='button')
         try:
             await self.s.click(el.index)
+        except ActionBudgetExhausted:
+            raise  # 11-28 二批终审：预算在 _act 里点击之前就拒绝了，一定没点出去；交给调用方按点击前中止处理
         except Exception as exc:
             # A failed click may already have reached the site. Keep the reason
             # for diagnosis without turning it into permission to click again.
@@ -209,6 +214,15 @@ class BossFirstContact:
                             'url': frame.url, 'at': time.time(), 'text_sha256': hashlib.sha256(text.encode()).hexdigest()}
             await asyncio.sleep(1)
         return None
+
+
+def _require_budget(session, need):
+    """11-28 二批终审：本小时和今天都还剩至少 need 次页面操作，否则在任何平台写入前停下（抛 ActionBudgetExhausted，未占位、未点击）。"""
+    headroom = getattr(session, 'page_budget_headroom', None)
+    if headroom and not headroom(need):
+        account = getattr(getattr(session, 'manager', None), 'account_execution', None)
+        from .sourcing_platform import adapter_of
+        raise ActionBudgetExhausted(*((account.budget_shortfall(need, **_env_kw(adapter_of(session).environment_id)) if account else None) or ('hour', None)), need=need)
 
 
 async def run_first_contact(manager, job, session):
@@ -275,18 +289,27 @@ async def run_first_contact(manager, job, session):
     elif fresh['status'] != 'approved':
         raise SourcingError('消息已失效或已处理，本次不重复发送')
     manager.event(job, 'step', '正在按岗位授权核对首聊话术' if automatic else '顾问已确认，正在核对本岗位的首聊话术')
+    _require_budget(session, ACTION_HEADROOM)  # 11-28 二批终审：写招呼语、打开候选人、打招呼要连着做完，开始前留够余量
     config = await adapter.configure(case['job']['label'], shown['text'])
     job['platform_config'] = config
     manager.persist(job)
     proof = await adapter.candidate(proof['expect_id'], proof['job_id'])
     case = store.load(case['id'])
     candidate = store.candidate(case, candidate['id'])
+    # 11-28 二批终审：准备过程可能刚用完页面预算；占位前再核一次，免得打招呼点击被拒却记成回执未知。
+    _require_budget(session, 1)
     store.claim_send(case, candidate['id'], shown['id'])
     manager.event(job, 'step', '准备仅发起一次联系，随后核对会话结果')
     try:
         job['contact_attempt'] = await adapter.contact_once(proof)
         manager.persist(job)
         receipt = await adapter.receipt(proof, shown['text'])
+    except ActionBudgetExhausted as exc:
+        # 点击之前被预算拒绝：一定没点出去。按点击前中止释放占位，不记回执未知；这条消息作废，需要重新审阅后再联系。
+        case = store.load(case['id'])
+        store.abort_send(case, candidate['id'], shown['id'], 'action_budget')
+        store.save(case)
+        return {'status': 'failed', 'summary': str(exc).split('；')[0] + '，未点击联系、没有发出任何消息；这条首聊已作废，预算恢复后请重新审阅再联系。'}
     except asyncio.CancelledError:
         store._message(candidate, shown['id'])['status'] = 'delivery_unknown'
         candidate['status'] = 'delivery_unknown'

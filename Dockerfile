@@ -19,5 +19,5 @@ COPY docker/supervisord.conf /etc/supervisor/conf.d/cloakup.conf
 COPY docker/entrypoint.py /app/entrypoint.py
 USER cloakup
 WORKDIR /data
-EXPOSE 8765 6080
+EXPOSE 8765
 ENTRYPOINT ["/usr/bin/tini", "--", "python", "/app/entrypoint.py"]

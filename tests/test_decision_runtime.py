@@ -5,6 +5,7 @@ from cloakup.sourcing import CaseStore
 from cloakup.storage import Database
 from cloakup.account_execution import AccountExecution
 from cloakup import decision_runtime as dr
+from cloakup import boss_recommend, boss_chat
 REAL_DIRECT=dr.direct_proposal
 
 @pytest.fixture
@@ -23,7 +24,7 @@ def env(tmp_path,monkeypatch):
  controls={'requests':[],'accepted':[]}
  async def read(*a,**kw):return copy.deepcopy(snap)
  async def inspect(*a):return copy.deepcopy(controls)
- monkeypatch.setattr(dr.boss_chat,'read_conversation',read)
+ monkeypatch.setattr(boss_chat,'read_conversation',read)
  import cloakup.boss_resume as br
  monkeypatch.setattr(br,'inspect_permissions',inspect)
  return m,case,p,plan,snap,controls
@@ -446,14 +447,14 @@ def _first_contact_env(env,monkeypatch,count,choose,closes=False,list_ok=True):
  m.event=lambda *a:None
  async def no_sleep(seconds):seen.setdefault('pauses',[]).append(seconds)
  monkeypatch.setattr(ap.asyncio,'sleep',no_sleep)
- monkeypatch.setattr(gp,'ensure',ensure);monkeypatch.setattr(ap,'open_list',open_list);monkeypatch.setattr(ap,'open_profile',open_profile)
- monkeypatch.setattr(dr,'propose',propose);monkeypatch.setattr(ap,'BossRecommendContact',Adapter)
+ monkeypatch.setattr(gp,'ensure',ensure);monkeypatch.setattr(boss_recommend,'open_list',open_list);monkeypatch.setattr(boss_recommend,'open_profile',open_profile)
+ monkeypatch.setattr(dr,'propose',propose);monkeypatch.setattr(boss_recommend,'BossRecommendContact',Adapter)
  # 关闭弹层与只读校验列表的替身；默认关闭失败，走重新进入推荐列表的兜底。
  async def close(session):seen['closes']=seen.get('closes',0)+1;return closes
  async def verify(*a):
   if not list_ok:raise ap.SourcingError('推荐页面岗位或通道不符')
  async def read(session):seen['reads']=seen.get('reads',0)+1;return copy.deepcopy(cards)
- monkeypatch.setattr(ap,'close_profile',close);monkeypatch.setattr(ap,'verify_list',verify);monkeypatch.setattr(ap,'read_cards',read)
+ monkeypatch.setattr(boss_recommend,'close_profile',close);monkeypatch.setattr(boss_recommend,'verify_list',verify);monkeypatch.setattr(boss_recommend,'read_cards',read)
  return m,c,seen
 
 
@@ -509,6 +510,7 @@ async def test_first_contact_reports_no_candidates_only_when_the_list_runs_out(e
  assert await ap.first_contact(m,{'account_runner':True},NS(),c)=='no_candidates' and seen['profiles']==[]
 
 
+@pytest.mark.real_limits
 async def test_first_contact_review_limit_is_drawn_per_batch():
  # 上限在区间内逐批随机抽取，不是固定次数。
  import random,cloakup.autopilot as ap
@@ -524,12 +526,12 @@ async def test_first_contact_profile_change_sets_aside_only_that_candidate(env,m
  m,c,seen=_first_contact_env(env,monkeypatch,3,lambda geek:'contact',closes=True)
  if where=='review':
   async def changed(session,geek_id,*a,**kw):seen['profiles'].append(geek_id);raise ProfileChanged('当前资料弹层已变化，需重新核对收件人')
-  monkeypatch.setattr(ap,'open_profile',changed)
+  monkeypatch.setattr(boss_recommend,'open_profile',changed)
  else:
   class Adapter:
    def __init__(self,session,require_greeting_proof=True):assert require_greeting_proof is False
    async def prepare(self,case,person,message):raise ProfileChanged('当前资料弹层已变化，需重新核对收件人')
-  monkeypatch.setattr(ap,'BossRecommendContact',Adapter)
+  monkeypatch.setattr(boss_recommend,'BossRecommendContact',Adapter)
  session=NS(_boss_recommend_detail={'geek_id':'g0'})
  assert await ap.first_contact(m,{'account_runner':True},session,c)=='blocked'
  assert seen['profiles']==['g0'] and seen['closes']==1 and session._boss_recommend_detail is None
@@ -787,7 +789,7 @@ async def test_set_aside_new_candidate_is_skipped_by_the_next_batch(env,monkeypa
  async def flaky(session,geek_id,*a,**kw):
   seen['profiles'].append(geek_id)
   if geek_id=='g0':raise ProfileChanged('资料弹层未出现唯一可用的“打招呼”按钮（看到：无），先放下这一位')
- monkeypatch.setattr(ap,'open_profile',flaky)
+ monkeypatch.setattr(boss_recommend,'open_profile',flaky)
  session=NS()
  assert await ap.first_contact(m,{'account_runner':True},session,c)=='blocked'
  assert seen['profiles']==['g0']
@@ -813,3 +815,649 @@ def test_first_contact_payload_carries_screening_summary(env):
  for value in ('有独立交付候选人经验','熟悉制造业招聘','客户原话','证据文字','mh_a','mh_b'):assert value not in wire
  p['screening']={**p['screening'],'revision':'stale'}
  assert dr.payload(c,p,plan,acts,ans,[],[])['first_contact_checks']['screening']=={'passed':None,'unclear_count':0}
+
+
+async def test_repeated_holds_back_off_5m_15m_1h_then_4h_cap(env,monkeypatch):
+ # 11-28 现场：同一位候选人的决策反复暂缓，每次固定约 5 分钟后重开会话并再调一次模型。
+ m,c,p,plan,snap,controls=env;clock=[1000.0]
+ monkeypatch.setattr(dr.time,'time',lambda:clock[0]);monkeypatch.setattr(dr,'jitter',lambda s:s)
+ waits=[]
+ for _ in range(6):
+  dr.hold(m,c,p,'Harness决策未完成：TimeoutError',exc=TimeoutError())
+  person=m.cases.load(c['id'])['candidates'][p['id']]
+  waits.append(person['decision_wait_until']-clock[0]);assert person['decision_hold']['retry_at']==person['decision_wait_until']
+  clock[0]=person['decision_wait_until']+1
+ assert waits==[300,900,3600,14400,14400,14400]
+
+
+async def test_new_candidate_message_resets_hold_backoff_and_releases_the_hold(env,monkeypatch):
+ m,c,p,plan,snap,controls=env;clock=[1000.0]
+ monkeypatch.setattr(dr.time,'time',lambda:clock[0]);monkeypatch.setattr(dr,'jitter',lambda s:s)
+ for _ in range(3):dr.hold(m,c,p,'Harness决策未完成：TimeoutError',exc=TimeoutError())
+ case=m.cases.load(c['id']);person=case['candidates'][p['id']]
+ assert person['decision_wait_until']-clock[0]==3600 and dr.hold_pending(person,case)
+ m.cases.receive(case,p['id'],'q2','那面试怎么安排？');case=m.cases.load(c['id']);person=case['candidates'][p['id']]
+ assert not dr.hold_pending(person,case)
+ dr.hold(m,case,person,'Harness决策未完成：TimeoutError',exc=TimeoutError())
+ person=m.cases.load(c['id'])['candidates'][p['id']]
+ assert person['decision_wait_until']-clock[0]==300
+
+
+async def test_non_held_decision_resets_hold_backoff(env,monkeypatch):
+ m,c,p,plan,snap,controls=env
+ monkeypatch.setattr(dr,'jitter',lambda s:s)
+ for _ in range(2):dr.hold(m,c,p,'Harness决策未完成：TimeoutError',exc=TimeoutError())
+ case=m.cases.load(c['id']);assert case['candidates'][p['id']]['decision_hold_count']==2;case['candidates'][p['id']]['decision_hold']['retry_at']=0;case['candidates'][p['id']]['decision_wait_until']=0;m.cases.save(case)
+ async def propose(*a):return {'action':'wait','reason':'稍后','fact_index':-1},{},{}
+ monkeypatch.setattr(dr,'propose',propose)
+ await dr.run_conversation(m,{'account_runner':True},NS(),c['id'],p['id'],copy.deepcopy(snap))
+ person=m.cases.load(c['id'])['candidates'][p['id']]
+ assert not person.get('decision_hold') and not person.get('decision_hold_count')
+ dr.hold(m,m.cases.load(c['id']),person,'Harness决策未完成：TimeoutError',exc=TimeoutError())
+ person=m.cases.load(c['id'])['candidates'][p['id']]
+ assert 200<person['decision_wait_until']-time.time()<=300
+
+
+async def test_hold_awaiting_admin_answer_has_no_timed_reopen_until_answer_applied(env,monkeypatch):
+ # 等管理员补答的问题：不按时重开，补答写入 FAQ 后再处理。
+ m,c,p,plan,snap,controls=env;clock=[1000.0]
+ monkeypatch.setattr(dr.time,'time',lambda:clock[0])
+ case=m.cases.load(c['id']);case['candidates'][p['id']]['pending_question_id']='question';m.cases.save(case)
+ dr.hold(m,case,case['candidates'][p['id']],'Harness连续选择等待但仍有未处理来信，请检查任务规划或请求重新决策')
+ case=m.cases.load(c['id']);person=case['candidates'][p['id']]
+ assert person['decision_hold']['retry_at'] is None and person['decision_hold']['awaiting_admin']
+ clock[0]+=30*86400
+ assert dr.hold_pending(person,case)
+ async def propose(*a):raise AssertionError('不应调用模型')
+ monkeypatch.setattr(dr,'propose',propose)
+ await dr.run_conversation(m,{'account_runner':True},NS(),c['id'],p['id'],copy.deepcopy(snap))
+ assert dr.release_admin_hold(case['candidates'][p['id']])
+ assert not dr.hold_pending(case['candidates'][p['id']],case)
+
+
+async def test_model_failure_with_pending_question_still_retries_on_timer(env,monkeypatch):
+ m,c,p,plan,snap,controls=env
+ monkeypatch.setattr(dr,'jitter',lambda s:s)
+ case=m.cases.load(c['id']);case['candidates'][p['id']]['pending_question_id']='question';m.cases.save(case)
+ dr.hold(m,case,case['candidates'][p['id']],'Harness决策未完成：TimeoutError',exc=TimeoutError())
+ held=m.cases.load(c['id'])['candidates'][p['id']]['decision_hold']
+ assert held['retry_at'] and not held.get('awaiting_admin')
+
+
+async def test_consecutive_harness_waits_back_off_and_become_a_todo_only_after_six_holds(env,monkeypatch):
+ # 11-28 第三批 F：Harness 连续两次选“等待”但来信未处理，就挂起并要人处理（模型偶发失误变成人的工作）。
+ # 改为按挂起退避（5 分钟 → 15 分钟 → 1 小时 → 4 小时封顶）继续，同一位候选人连续挂起满 6 次（约一天）才生成待办；候选人来新消息后待办自动关闭。
+ from cloakup.attention import AttentionStore
+ m,c,p,plan,snap,controls=env;clock=[1000.0]
+ monkeypatch.setattr(dr.time,'time',lambda:clock[0]);monkeypatch.setattr(dr,'jitter',lambda s:s)
+ calls=[]
+ async def propose(*a):calls.append(1);return {'action':'wait','reason':'稍后','fact_index':-1},{},{}
+ monkeypatch.setattr(dr,'propose',propose)
+ def todos():return [t for t in AttentionStore(m.db).reconcile([],[m.cases.load(c['id'])]) if t['title'].startswith('Harness 多次选择等待') and t.get('candidate_id')==p['id'] and t['status']!='resolved']
+ waits=[]
+ for n in range(7):
+  await dr.run_conversation(m,{'account_runner':True},NS(),c['id'],p['id'],copy.deepcopy(snap))
+  person=m.cases.load(c['id'])['candidates'][p['id']];waits.append(person['decision_wait_until']-clock[0])
+  held=person.get('decision_hold') or {}
+  if n:assert held['kind']=='harness_wait' and held['retry_at'] and not held.get('awaiting_admin') and person['decision_hold_count']==n
+  assert bool(todos())==(n>=6),n
+  clock[0]=person['decision_wait_until']+1
+ assert waits==[300,300,900,3600,14400,14400,14400] and len(calls)==7
+ todo=todos()[0];assert todo['kind']=='decision' and '6' in todo['detail'] and '没有向候选人发消息' in todo['detail']
+ assert not m.cases.load(c['id'])['candidates'][p['id']]['outbox']
+ case=m.cases.load(c['id']);m.cases.receive(case,p['id'],'q2','那面试怎么安排？')
+ assert not todos()
+
+
+async def test_consecutive_wait_hold_still_awaits_admin_when_the_question_is_pending(env,monkeypatch):
+ # 第一批规则保留：待答问题等管理员补答时（已有“候选人问题需顾问确认”待办），连续等待的挂起不按时重开模型，也不另出待办。
+ from cloakup.attention import AttentionStore
+ m,c,p,plan,snap,controls=env
+ case=m.cases.load(c['id']);case['candidates'][p['id']]['pending_question_id']='question';m.cases.save(case)
+ for _ in range(7):dr.hold(m,m.cases.load(c['id']),m.cases.load(c['id'])['candidates'][p['id']],'Harness连续选择等待但仍有未处理来信，请检查任务规划或请求重新决策',kind='harness_wait')
+ person=m.cases.load(c['id'])['candidates'][p['id']]
+ assert person['decision_hold']['retry_at'] is None and person['decision_hold']['awaiting_admin']
+ assert not any(t['title'].startswith('Harness 多次选择等待') for t in AttentionStore(m.db).reconcile([],[m.cases.load(c['id'])]))
+
+
+async def test_config_change_resets_hold_backoff(env,monkeypatch):
+ m,c,p,plan,snap,controls=env
+ monkeypatch.setattr(dr,'jitter',lambda s:s)
+ for _ in range(3):dr.hold(m,c,p,'Harness决策未完成：TimeoutError',exc=TimeoutError())
+ case=m.cases.load(c['id']);case['config_revision']=case.get('config_revision',0)+1;m.cases.save(case)
+ dr.hold(m,case,case['candidates'][p['id']],'Harness决策未完成：TimeoutError',exc=TimeoutError())
+ person=m.cases.load(c['id'])['candidates'][p['id']]
+ assert person['decision_hold_count']==1 and 200<person['decision_wait_until']-time.time()<=300
+
+
+async def test_first_contact_does_not_claim_when_the_page_budget_runs_out_while_preparing(env,monkeypatch):
+ # 11-28 第二批 D：准备开聊（核对资料、写招呼语）的最后一次页面操作用完了本小时预算。打招呼点击会被预算拒绝；
+ # 若照常占位，一次没点出去的开聊会被记成“回执未知”。改为占位前再核一次，未占位、不点击，结束本批。
+ import cloakup.autopilot as ap
+ m,c,seen=_first_contact_env(env,monkeypatch,1,lambda geek:'contact')
+ clicks=[]
+ class Adapter:
+  def __init__(self,session,require_greeting_proof=True):pass
+  async def prepare(self,case,person,message):return {'geek_id':person['profile']['geek_id'],'job_id':'j'}
+  async def configure(self,*a):pass
+  async def candidate(self,*a):
+   monkeypatch.setattr(m.account_execution,'action_budget',lambda now=None:{'exhausted':'hour','next_at':9e9,'hour_used':150,'day_used':150,'hour_limit':150,'day_limit':1500})
+  async def contact_once(self,proof):clicks.append(proof);return {'click_completed':False}
+ monkeypatch.setattr(boss_recommend,'BossRecommendContact',Adapter)
+ assert await ap.first_contact(m,{'account_runner':True},NS(),c)=='blocked'
+ person=m.cases.load(c['id'])['candidates']['boss-geek:g0']
+ assert not clicks and not any(x['status'] in ('sending','delivery_unknown') for x in person['outbox']) and person['status']!='delivery_unknown'
+
+
+async def test_first_contact_click_refused_by_the_budget_is_released_not_delivery_unknown(env,monkeypatch):
+ # 11-28 二批终审：打招呼点击在 _act 里被预算拒绝（没点出去）时，原来 except BaseException 记成回执未知。现在按点击前中止释放占位。
+ import cloakup.autopilot as ap
+ from cloakup.account_execution import ActionBudgetExhausted
+ m,c,seen=_first_contact_env(env,monkeypatch,1,lambda geek:'contact')
+ clicks=[]
+ class Adapter:
+  def __init__(self,session,require_greeting_proof=True):pass
+  async def prepare(self,case,person,message):return {'geek_id':person['profile']['geek_id'],'job_id':'j'}
+  async def configure(self,*a):pass
+  async def candidate(self,*a):pass
+  async def contact_once(self,proof):clicks.append(proof);raise ActionBudgetExhausted('hour',9e9)
+ monkeypatch.setattr(boss_recommend,'BossRecommendContact',Adapter)
+ assert await ap.first_contact(m,{'account_runner':True},NS(),c)=='blocked'
+ person=m.cases.load(c['id'])['candidates']['boss-geek:g0']
+ assert len(clicks)==1 and person['status']!='delivery_unknown'
+ assert [x.get('abort_reason') for x in person['outbox'] if x['intent']=='first_contact']==['action_budget']
+
+
+@pytest.mark.parametrize('scene,reread',[('fresh',False),('expired',True),('job_changed',True),('write_failed',True),('save_uncertain',True),('no_record',True)])
+async def test_first_contact_reuses_greeting_proof_within_ttl(env,monkeypatch,scene,reread):
+ # 11-28 第三批 D：每批首聊前清掉招呼语凭证，强制重新打开招呼语设置页；凭证在 GREETING_TTL 内、岗位没变、上次写入已核实就复用。
+ import hashlib,cloakup.greeting_policy as gp,cloakup.autopilot as ap
+ from cloakup.boss_recommend import job_identity,GREETING_TTL
+ m,c,seen=_first_contact_env(env,monkeypatch,1,lambda geek:'contact')
+ text=gp.render(c['desired_greeting'],c);calls=[]
+ async def ensure(manager,job,session,case):calls.append(getattr(session,'_boss_greeting',None));return True
+ monkeypatch.setattr(gp,'ensure',ensure)
+ state={'status':'verified','expected_hash':gp.stamp(text),'task_revision':c.get('task_policy',{}).get('revision',0),'job_id':job_identity(c),'save_uncertain':False}
+ if scene=='write_failed':state['status']='unverified'
+ if scene=='save_uncertain':state['save_uncertain']=True
+ if scene!='no_record':m.db.put('greeting_readiness',gp.key('legacy',c['id']),state)
+ proof={'job_title':c['job']['label'],'job_id':job_identity(c),'text_sha256':hashlib.sha256(text.encode()).hexdigest(),'checked_at':time.time(),'checked_monotonic':time.monotonic()-(GREETING_TTL+5 if scene=='expired' else 10),'action':'verified'}
+ if scene=='job_changed':proof['job_id']='另一岗位'
+ session=NS(_boss_greeting=dict(proof))
+ with pytest.raises(_Contacted):await ap.first_contact(m,{'account_runner':True},session,c)
+ if reread:assert calls==[None]  # 重读前清掉旧凭证，读不到也不会沿用过期凭证
+ else:assert calls==[] and session._boss_greeting==proof
+
+
+async def test_harness_wait_todo_counts_only_wait_holds_not_model_failures(env,monkeypatch):
+ # 11-28 三批终审：待办写“Harness 已连续 N 次选择等待”，N 却取 decision_hold_count（模型调用异常的暂缓也算进去）。
+ # 改为只数 kind=harness_wait 的暂缓：5 次调用异常 + 1 次等待不出待办；等待满 6 次才出，文字里的次数就是等待次数。
+ from cloakup.attention import AttentionStore
+ m,c,p,plan,snap,controls=env
+ monkeypatch.setattr(dr,'jitter',lambda s:s)
+ def todos():return [t for t in AttentionStore(m.db).reconcile([],[m.cases.load(c['id'])]) if t['title'].startswith('Harness 多次选择等待') and t.get('candidate_id')==p['id'] and t['status']!='resolved']
+ def held(**kw):dr.hold(m,m.cases.load(c['id']),m.cases.load(c['id'])['candidates'][p['id']],'暂缓',**kw)
+ for _ in range(5):held(exc=TimeoutError())
+ held(kind='harness_wait')
+ assert m.cases.load(c['id'])['candidates'][p['id']]['decision_hold_count']==6 and not todos()
+ for _ in range(4):held(kind='harness_wait')
+ assert not todos()
+ held(kind='harness_wait')
+ todo=todos()[0];assert '连续 6 次选择“等待”' in todo['detail']
+
+
+async def test_one_outreach_batch_shares_a_single_review_budget(env,monkeypatch):
+ # 11-28 警告后降强度 Fix round 1：每批最多打开 3 份资料，但审阅上限按 first_contact 每次调用各抽一次，一批里调用两次就能打开 6 份。
+ # 执行器给整批定一个审阅额度（job['outreach_review_budget']），各次调用共用、打开一份减一份，用完本批结束。
+ import cloakup.autopilot as ap
+ first=[True]
+ m,c,seen=_first_contact_env(env,monkeypatch,10,lambda geek:'contact' if first[0] else 'wait')
+ job={'account_runner':True,'outreach_review_budget':3}
+ with pytest.raises(_Contacted):await ap.first_contact(m,job,NS(),c)
+ first[0]=False
+ assert seen['profiles']==['g0'] and job['outreach_review_budget']==2
+ assert await ap.first_contact(m,job,NS(),m.cases.load(c['id']))=='blocked'
+ assert len(seen['profiles'])==3 and job['outreach_review_budget']==0
+ # 11-29 Fix round 2（I2）：额度已用完的调用在核对招呼语、进入推荐页之前就返回，不为一次必然空手的调用花整页跳转。
+ lists=seen['lists']
+ assert await ap.first_contact(m,job,NS(),m.cases.load(c['id']))=='blocked' and len(seen['profiles'])==3 and seen['lists']==lists
+
+
+async def test_executor_stops_the_batch_once_the_shared_review_budget_is_spent(tmp_path,monkeypatch):
+ # 11-29 Fix round 2（I2）：一批最多提交 3 次、共用 3 份审阅额度。第一次提交就把额度用完并开聊成功时，执行器仍再调一次 first_contact：
+ # 白进一次推荐页（整页跳转每小时只有 6 次），返回 blocked 后还给这个岗位记一段“受阻”退避。额度 ≤0 就结束本批，不再调用。
+ from cloakup import autopilot as ap
+ from test_account_execution import _outreach_env,_job
+ world=_outreach_env(tmp_path,monkeypatch,[('t1',[_job('a')],5)],[1])
+ monkeypatch.setattr(ap,'random',NS(randint=lambda lo,hi:hi))
+ seen=[];real=ap.first_contact;waits=[]
+ async def contact(manager,job,session,case):
+  seen.append(job.get('outreach_review_budget'));job['outreach_review_budget']=0  # 这次调用把本批额度用完
+  return await real(manager,job,session,case)
+ monkeypatch.setattr(ap,'first_contact',contact)
+ monkeypatch.setattr(ap,'jitter',lambda seconds,sigma=0.3:waits.append(seconds) or seconds)
+ await world.run()
+ assert seen==[3] and world.contacts==['a'] and ap.OUTREACH_BLOCKED_BACKOFF not in waits
+
+
+# ---- 11-30 猎聘外联演练 Task 6：演练模式（发送前停）。真实走 first_contact 到 Harness“联系”决定，记下来、关详情、看下一位；不写草稿、不授权、不开聊。 ----
+LP_TASK='a'*32
+
+
+def _rehearsal_env(tmp_path,monkeypatch,liepin_adapter,count=5,choose=lambda geek:'contact',verdict=lambda geek:'pass',must=True,plan=True):
+ import cloakup.autopilot as ap,cloakup.screening as sc
+ from cloakup import liepin_search
+ from cloakup.job_sourcing import must_haves_revision
+ monkeypatch.setattr(dr,'direct_proposal',lambda *a:None)
+ db=Database(tmp_path);store=CaseStore(tmp_path,db)
+ case=store.create('https://h.liepin.com/job/showlistpage','测试职位A')
+ store.bind_job(case,{'title':'测试职位A','requirements':'职业要求'});case=store.load(case['id'])
+ case['platform_job']={'platform':'liepin','encrypt_id':'12345678','title':'测试职位A'}
+ case['anonymous_job']={'role':'测试职位A','requirements':['职业要求']};case['autonomy']=case.get('autonomy') or {};store.save(case)
+ store.set_autonomy(store.load(case['id']),True,source='test');case=store.load(case['id']);case['autonomy']['daily_new_limit']=0
+ from cloakup.job_sourcing import raw_profile
+ case['job_sourcing']={**raw_profile(case),'must_haves':[{'id':'mh1','text':'有团队管理经验','source':'jd','note':'','added_at':1.0}] if must else []}
+ store.save(case)
+ # 首聊额度为 0（任务与岗位都是 0）：正常首聊一定被额度挡下，演练不看首聊额度。
+ db.put('task',LP_TASK,{'id':LP_TASK,'revision':1,'config':{'name':'猎聘任务','engine':'liepin_sourcing','case_ids':[case['id']],'schedule':{'enabled':False},'execution':{'daily_new_limit':0,'poll_seconds':1200,'max_messages_per_candidate_day':3}}})
+ account=AccountExecution(db);account.set_task(LP_TASK,[case['id']],'running',env='liepin:default')
+ db.put('account_task',LP_TASK,{**db.get('account_task',LP_TASK),'release_id':'w'*32})  # 12-01 3a 终审 C1：可写猎聘成员没绑定发布版本不放行；这里代表已发布的任务
+ record={'id':'plan','task_id':LP_TASK,'origin':'llm','stale':False,'plan':{'steps':['按岗位要求联系'],'success_criteria':['取得简历'],'risks':['事实不足交管理员']}}
+ events=[]
+ async def checkpoint(*a):pass
+ m=NS(cases=store,db=db,root=tmp_path,checkpoint=checkpoint,account_execution=account,task_plan_records=lambda:[record] if plan else [],definitions=NS(list=lambda:[]),
+      event=lambda job,kind,msg:events.append(msg),persist=lambda job:None)
+ cards=[{'geek_id':'res%04d'%i,'platform_label':'','contact_label':'打招呼','availability':'在职','summary':'职业经历摘要','work_history':''} for i in range(count)]
+ seen={'lists':0,'profiles':[],'proposals':[],'closes':0,'back':0,'greetings':0,'events':events,'cards':cards}
+ async def open_list(session,case):seen['lists']+=1;session._liepin_search={'case_id':case['id'],'searches':[{'conditions':{'keywords':['职业关键词']},'total':len(cards),'skipped':[]}]};return copy.deepcopy(cards)
+ async def read_cards(session):return copy.deepcopy(cards)
+ async def verify_list(*a):return True
+ async def open_profile(session,geek_id,*a):seen['profiles'].append(geek_id);session._boss_recommend_detail={'page':None,'geek_id':geek_id,'overview':'工作经历概览 '+geek_id}
+ async def close_profile(session):seen['closes']+=1;session._boss_recommend_detail=None;return True
+ async def back_to_chat(session):seen['back']+=1;return True
+ async def read_greetings(session):seen['greetings']+=1;return {'selected':'您好，方便聊聊吗？','by_job':{'测试职位A':'您好，看到您的经历想聊聊'}}
+ for name,fn in dict(open_list=open_list,read_cards=read_cards,verify_list=verify_list,open_profile=open_profile,close_profile=close_profile,back_to_chat=back_to_chat,read_greetings=read_greetings).items():
+  monkeypatch.setattr(liepin_search.recommend,name,fn)
+ async def propose(manager,case,person,plan,actions,answer,labels,feedback):
+  geek=person['profile']['geek_id'];seen['proposals'].append(geek)
+  return {'action':choose(geek),'reason':'职业线索与岗位相关','fact_index':-1},{},{}
+ monkeypatch.setattr(dr,'propose',propose)
+ async def screen(manager,case,person,overview,*,llm=None):
+  outcome=verdict(person['profile']['geek_id'])
+  return {'revision':must_haves_revision(case['job_sourcing']['must_haves']),'at':time.time(),'items':[{'id':'mh1','verdict':'unmet' if outcome=='reject' else 'met','evidence':'概览'}],
+          'outcome':outcome,'unclear_ids':[],'model':'stub'}
+ monkeypatch.setattr(sc,'screen',screen)
+ async def no_sleep(seconds):pass
+ monkeypatch.setattr(ap.asyncio,'sleep',no_sleep)
+ def refuse(*a,**kw):raise AssertionError('演练不应写草稿或授权')
+ monkeypatch.setattr(store,'draft',refuse);monkeypatch.setattr(store,'authorize_automation',refuse);monkeypatch.setattr(store,'claim_send',refuse)
+ class Refused:
+  def __init__(self,*a,**kw):raise AssertionError('演练不应创建开聊适配')
+ monkeypatch.setattr(liepin_search.recommend,'BossRecommendContact',Refused)
+ errand={'id':'e'*32,'kind':'outreach_rehearsal','platform':'liepin','case_id':case['id'],'status':'running'}
+ return m,store.load(case['id']),seen,errand
+
+
+def _rehearsal_audit(m,case):
+ return [e for e in m.cases.load(case['id'])['audit'] if e['kind']=='outreach_rehearsal']
+
+
+def _ledger_rows(db):
+ from sqlalchemy import select
+ from cloakup.storage import operations,action_leases
+ with db.engine.begin() as c:return len(c.execute(select(operations.c.id)).all())+len(c.execute(select(action_leases.c.id)).all())
+
+
+async def test_rehearsal_stops_before_any_write(tmp_path,monkeypatch,liepin_adapter):
+ import cloakup.autopilot as ap
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter,count=2)
+ before=_ledger_rows(m.db)
+ summary=await ap.run_outreach_rehearsal(m,{'id':'r'*32,'account_runner':True},NS(platform='liepin',_boss_recommend_detail=None),errand)
+ assert _ledger_rows(m.db)==before
+ case=m.cases.load(c['id'])
+ assert all(not p['outbox'] for p in case['candidates'].values()) and all(p.get('rehearsal_seen_at') for p in case['candidates'].values())
+ [audit]=_rehearsal_audit(m,c);d=audit['details']
+ assert [p['decision'] for p in d['people']]==['contact','contact'] and all(p['reason']=='职业线索与岗位相关' for p in d['people'])
+ assert d['people'][0]['candidate_id']=='liepin-res:res0000' and d['people'][0]['card_outcome']=='已打开详情' and d['people'][0]['screening']['outcome']=='pass'
+ assert d['record_id']==errand['id'] and d['searches']==[{'conditions':{'keywords':['职业关键词']},'total':2,'skipped':[]}] and d['ended']=='完成'
+ assert d['greetings']=={'selected':'您好，方便聊聊吗？','by_job':{'测试职位A':'您好，看到您的经历想聊聊'}} and '您好，看到您的经历想聊聊' in d['greeting_note']
+ assert set(d['budget'])=={'actions','navigations'} and seen['closes']==2 and seen['back']==1 and seen['greetings']==1
+ assert summary['contact']==2 and summary['opened']==2 and summary['searches']==1
+ assert any(e.startswith('开始首聊演练') for e in seen['events'])
+ assert summary['summary'].startswith('演练完成：搜索 1 次，看了 2 位，建议联系 2 位；未开聊、未发送')
+
+
+async def test_rehearsal_opens_at_most_three_profiles_and_searches_at_most_twice(tmp_path,monkeypatch,liepin_adapter):
+ # 真实的 liepin_search.open_list：第一次结果数为 0，再定一次条件、再搜一次；第二次有 10 张卡片，只打开 3 份详情。
+ import cloakup.autopilot as ap
+ from cloakup import liepin_search
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter,count=10)
+ monkeypatch.setattr(liepin_search.recommend,'open_list',liepin_search.open_list)
+ totals=iter([0,10,10]);plans=[]
+ async def plan_search(manager,case,history):plans.append(len(history));return {'keywords':['关键词%d'%len(history)]}
+ async def search(session,conditions):return next(totals),[]
+ monkeypatch.setattr(liepin_search,'plan_search',plan_search);monkeypatch.setattr(liepin_search,'_search',search)
+ monkeypatch.setattr(liepin_search,'read_cards',lambda session:liepin_search.recommend.read_cards(session))
+ session=NS(platform='liepin',_boss_recommend_detail=None,manager=m)
+ summary=await ap.run_outreach_rehearsal(m,{'id':'r'*32,'account_runner':True},session,errand)
+ assert plans==[0,1] and len(seen['profiles'])==3 and summary['searches']==2
+ [audit]=_rehearsal_audit(m,c)
+ assert [s['total'] for s in audit['details']['searches']]==[0,10] and sum(p['card_outcome']=='已打开详情' for p in audit['details']['people'])==3
+
+
+async def test_rehearsal_skips_people_seen_in_an_earlier_rehearsal(tmp_path,monkeypatch,liepin_adapter):
+ import cloakup.autopilot as ap
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter,count=5)
+ job={'id':'r'*32,'account_runner':True}
+ await ap.run_outreach_rehearsal(m,job,NS(platform='liepin',_boss_recommend_detail=None),errand)
+ assert seen['profiles']==['res0000','res0001','res0002']
+ await ap.run_outreach_rehearsal(m,job,NS(platform='liepin',_boss_recommend_detail=None),{**errand,'id':'f'*32})
+ assert seen['profiles'][3:]==['res0003','res0004']
+ second=_rehearsal_audit(m,c)[-1]['details']['people']
+ assert [p['card_outcome'] for p in second[:3]]==['之前的演练已看过']*3
+
+
+@pytest.mark.parametrize('missing,words',[('must','必须项'),('plan','任务计划')])
+async def test_rehearsal_needs_must_haves_and_a_plan(tmp_path,monkeypatch,liepin_adapter,missing,words):
+ import cloakup.autopilot as ap
+ from cloakup.sourcing import SourcingError
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter,must=missing!='must',plan=missing!='plan')
+ with pytest.raises(SourcingError,match=words) as raised:await ap.run_outreach_rehearsal(m,{'id':'r'*32,'account_runner':True},NS(platform='liepin',_boss_recommend_detail=None),errand)
+ assert raised.value.error_level=='item'
+ assert seen['lists']==0 and seen['profiles']==[] and seen['back']==0 and seen['greetings']==0 and not _rehearsal_audit(m,c)
+
+
+async def test_rehearsal_refuses_without_headroom_or_views(tmp_path,monkeypatch,liepin_adapter):
+ import cloakup.autopilot as ap
+ from cloakup.sourcing import SourcingError
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter)
+ session=NS(platform='liepin',_boss_recommend_detail=None)
+ monkeypatch.setattr(m.account_execution,'navigation_room',lambda need,**kw:need<3)
+ from cloakup.account_execution import ActionBudgetExhausted
+ # 终审 Important 5：页面预算不够是有类型的等待（放回排队），不是开批前检查失败。
+ with pytest.raises(ActionBudgetExhausted,match='整页跳转') as raised:await ap.run_outreach_rehearsal(m,{'id':'r'*32,'account_runner':True},session,errand)
+ assert raised.value.scope=='navigate'
+ monkeypatch.undo()
+ m,c,seen,errand=_rehearsal_env(tmp_path/'b',monkeypatch,liepin_adapter)
+ monkeypatch.setattr(ap.job_quota,'views_remaining',lambda *a,**k:0)
+ with pytest.raises(SourcingError,match='打开详情'):await ap.run_outreach_rehearsal(m,{'id':'r'*32,'account_runner':True},session,errand)
+ assert seen['lists']==0
+
+
+async def test_rehearsal_ends_cleanly_when_budget_runs_out(tmp_path,monkeypatch,liepin_adapter):
+ # Review Focus 2：打开第 2 份详情时整页跳转余量用完：结束本批，照样回沟通页、写演练记录，不抛给执行器。
+ import cloakup.autopilot as ap
+ from cloakup import liepin_search
+ from cloakup.account_execution import ActionBudgetExhausted
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter,count=5)
+ async def open_profile(session,geek_id,*a):
+  if seen['profiles']:raise ActionBudgetExhausted('navigate',None)
+  seen['profiles'].append(geek_id);session._boss_recommend_detail={'page':None,'geek_id':geek_id,'overview':'概览'}
+ async def read_greetings(session):raise ActionBudgetExhausted('navigate',None)
+ monkeypatch.setattr(liepin_search.recommend,'open_profile',open_profile);monkeypatch.setattr(liepin_search.recommend,'read_greetings',read_greetings)
+ job={'id':'r'*32,'account_runner':True}
+ summary=await ap.run_outreach_rehearsal(m,job,NS(platform='liepin',_boss_recommend_detail=None),errand)
+ [audit]=_rehearsal_audit(m,c);d=audit['details']
+ assert d['ended']=='本小时整页跳转余量用完，已看 1 位' and seen['back']==1 and seen['greetings']==0 and d['greetings'] is None and d['greeting_note'].startswith('未能确定招呼语')
+ assert summary['opened']==1 and 'outreach_review_budget' not in job
+
+
+async def test_rehearsal_with_no_usable_cards_ends_without_opening_profiles(tmp_path,monkeypatch,liepin_adapter):
+ # Review Focus 1：卡片全部不可联系（已沟通）：不打开任何详情，结束本批，记下每张卡片的跳过原因。
+ import cloakup.autopilot as ap
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter,count=2)
+ for card in seen['cards']:card['contact_label']='继续沟通'
+ summary=await ap.run_outreach_rehearsal(m,{'id':'r'*32,'account_runner':True},NS(platform='liepin',_boss_recommend_detail=None),errand)
+ [audit]=_rehearsal_audit(m,c);d=audit['details']
+ assert seen['profiles']==[] and d['ended']=='没有可看的人' and [p['card_outcome'] for p in d['people']]==['已沟通或不可联系']*2
+ assert summary['opened']==0 and seen['back']==1
+
+
+async def test_rehearsal_screening_unavailable_from_planning_ends_with_audit(tmp_path,monkeypatch,liepin_adapter):
+ import cloakup.autopilot as ap
+ from cloakup import liepin_search
+ from cloakup.screening import ScreeningUnavailable
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter)
+ async def open_list(session,case):raise ScreeningUnavailable('定搜索条件的模型暂不可用')
+ monkeypatch.setattr(liepin_search.recommend,'open_list',open_list)
+ await ap.run_outreach_rehearsal(m,{'id':'r'*32,'account_runner':True},NS(platform='liepin',_boss_recommend_detail=None),errand)
+ [audit]=_rehearsal_audit(m,c)
+ assert audit['details']['ended'].startswith('初筛或模型暂不可用') and seen['back']==1
+
+
+async def test_rehearsal_page_level_problem_still_stops(tmp_path,monkeypatch,liepin_adapter):
+ import cloakup.autopilot as ap
+ from cloakup import liepin_search
+ from cloakup.sourcing import SourcingError
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter)
+ async def open_profile(session,geek_id,*a):raise SourcingError('登录失效',error_level='page',error_code='login_required')
+ monkeypatch.setattr(liepin_search.recommend,'open_profile',open_profile)
+ with pytest.raises(SourcingError,match='登录失效'):await ap.run_outreach_rehearsal(m,{'id':'r'*32,'account_runner':True},NS(platform='liepin',_boss_recommend_detail=None),errand)
+ assert seen['back']==0 and seen['greetings']==0  # 页面级问题不再跳转
+ [audit]=_rehearsal_audit(m,c);assert '页面问题' in audit['details']['ended']
+
+
+async def test_rehearsal_records_wait_and_reject_and_continues(tmp_path,monkeypatch,liepin_adapter):
+ import cloakup.autopilot as ap
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter,count=3,choose=lambda geek:'wait',verdict=lambda geek:'reject' if geek=='res0000' else 'pass')
+ summary=await ap.run_outreach_rehearsal(m,{'id':'r'*32,'account_runner':True},NS(platform='liepin',_boss_recommend_detail=None),errand)
+ people=_rehearsal_audit(m,c)[0]['details']['people']
+ assert [p['decision'] for p in people]==[None,'wait','wait'] and people[0]['screening']['outcome']=='reject' and '有团队管理经验' in people[0]['reason']
+ assert summary['contact']==0 and summary['opened']==3
+ # 演练不发首聊统计用的事件（日报的“审阅后暂不联系”“不符合必须项”不计演练）。
+ assert not any('暂不联系，继续查看下一张推荐卡片' in e or '不符合本岗位必须项' in e for e in seen['events'])
+
+
+async def test_rehearsal_does_not_use_first_contact_quota(tmp_path,monkeypatch,liepin_adapter):
+ import cloakup.autopilot as ap
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter,count=1)
+ before=ap.daily_attempts(m.cases,'first_contact')
+ assert ap.job_quota.allowed(m.cases,m.db.get('task',LP_TASK),c['id'],ap.day_key()) is False
+ summary=await ap.run_outreach_rehearsal(m,{'id':'r'*32,'account_runner':True},NS(platform='liepin',_boss_recommend_detail=None),errand)
+ assert summary['contact']==1 and ap.daily_attempts(m.cases,'first_contact')==before==0
+ # 同样的岗位不经演练调用 first_contact：被首聊额度挡下，不进找人页。
+ assert await ap.first_contact(m,{'account_runner':True},NS(platform='liepin',_boss_recommend_detail=None),m.cases.load(c['id']))=='blocked' and seen['lists']==1
+
+
+async def test_boss_first_contact_unchanged(env,monkeypatch):
+ # BOSS 执行器调用 first_contact 时不传 rehearsal；不传时行为与改造前完全一致（上面的首聊用例断言均未改动）。
+ import inspect,cloakup.autopilot as ap
+ assert inspect.signature(ap.first_contact).parameters['rehearsal'].default is None
+ src=inspect.getsource(ap.run_account_executor)
+ assert 'rehearsal' not in src[src.index('outcome=await first_contact('):src.index(')',src.index('outcome=await first_contact('))]
+ m,c,seen=_first_contact_env(env,monkeypatch,2,lambda geek:'contact')
+ with pytest.raises(_Contacted):await ap.first_contact(m,{'account_runner':True},NS(),c)
+ assert 'rehearsal_seen_at' not in m.cases.load(c['id'])['candidates']['boss-geek:g0']
+
+
+# ---- 11-30 猎聘外联演练终审修复 ----
+def _nav_counter(m,seen,monkeypatch,limit=6):
+ """整页跳转按次计数的预算替身（每小时 limit 次）：找人 1 次、打开详情 1 次（要求至少剩 2 次）、打招呼语去回 2 次、回沟通页 1 次（不在沟通页时）。"""
+ import cloakup.autopilot as ap
+ from cloakup import liepin_search
+ from cloakup.account_execution import ActionBudgetExhausted
+ state={'navs':0,'chat':True}
+ room=lambda need,now=None,**kw:limit-state['navs']>=need
+ monkeypatch.setattr(m.account_execution,'navigation_room',room)
+ monkeypatch.setattr(m.account_execution,'budget_shortfall',lambda need,now=None,**kw:None)
+ async def open_list(session,case):
+  seen['lists']+=1;state['navs']+=1;state['chat']=False
+  session._liepin_search={'case_id':case['id'],'searches':[{'conditions':{'keywords':['职业关键词']},'total':len(seen['cards']),'skipped':[]}]};return copy.deepcopy(seen['cards'])
+ async def open_profile(session,geek_id,*a):
+  if not room(2):raise ActionBudgetExhausted('navigate',None)
+  state['navs']+=1;seen['profiles'].append(geek_id);session._boss_recommend_detail={'page':None,'geek_id':geek_id,'overview':'概览'}
+ async def read_greetings(session):
+  if not room(2):raise ActionBudgetExhausted('navigate',None)
+  state['navs']+=2;state['chat']=True;seen['greetings']+=1
+  return {'selected':'您好，方便聊聊吗？','by_job':{'测试职位A':'您好，看到您的经历想聊聊'}}
+ async def back_to_chat(session):
+  seen['back']+=1
+  if not state['chat']:state['navs']+=1;state['chat']=True
+  return True
+ for name,fn in dict(open_list=open_list,open_profile=open_profile,read_greetings=read_greetings,back_to_chat=back_to_chat).items():monkeypatch.setattr(liepin_search.recommend,name,fn)
+ return state,ap
+
+
+async def test_rehearsal_reads_greetings_within_six_navigations_per_hour(tmp_path,monkeypatch,liepin_adapter):
+ # 终审 Important 1：每小时整页跳转 6 次。找人 1 + 详情 3 + 回沟通页 1 + 打招呼语去回 2 = 7：一整批永远读不到招呼语。
+ # 还在找人页时先读打招呼语（找人页 → 打招呼语页 → 沟通页，共 2 次），回沟通页只作读不了时的兜底：一整批正好 6 次。
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter,count=5)
+ state,ap=_nav_counter(m,seen,monkeypatch)
+ summary=await ap.run_outreach_rehearsal(m,{'id':'r'*32,'account_runner':True},NS(platform='liepin',_boss_recommend_detail=None),errand)
+ [audit]=_rehearsal_audit(m,c);d=audit['details']
+ assert summary['opened']==3 and seen['greetings']==1 and d['greetings'] is not None and '您好，看到您的经历想聊聊' in d['greeting_note']
+ assert state['navs']==6 and state['chat'] is True
+
+
+async def test_rehearsal_action_budget_mid_batch_still_winds_down(tmp_path,monkeypatch,liepin_adapter):
+ # 终审 Important 2：页面操作（不是整页跳转）用完：结束原因说清是哪一种余量；照样收尾回沟通页（收尾不被预算拦），不再读打招呼语。
+ from cloakup import liepin_search
+ from cloakup.account_execution import ActionBudgetExhausted
+ import cloakup.autopilot as ap
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter,count=5)
+ async def open_profile(session,geek_id,*a):
+  if seen['profiles']:raise ActionBudgetExhausted('hour',None)
+  seen['profiles'].append(geek_id);session._boss_recommend_detail={'page':None,'geek_id':geek_id,'overview':'概览'}
+ monkeypatch.setattr(liepin_search.recommend,'open_profile',open_profile)
+ await ap.run_outreach_rehearsal(m,{'id':'r'*32,'account_runner':True},NS(platform='liepin',_boss_recommend_detail=None),errand)
+ [audit]=_rehearsal_audit(m,c);d=audit['details']
+ assert d['ended']=='本小时页面操作余量用完，已看 1 位' and seen['back']==1 and seen['greetings']==0 and d['greeting_note'].startswith('未能确定招呼语')
+
+
+async def test_rehearsal_refuses_short_page_budget_as_a_typed_wait(tmp_path,monkeypatch,liepin_adapter):
+ # 终审 Important 5、2：开批前余量不够是有类型的等待（代办放回排队、不记失败、不出待办），不是开批前检查失败；
+ # 页面操作余量按一整批算（REHEARSAL_ACTION_NEED 次），不是通用的 10 次。
+ import cloakup.autopilot as ap
+ from cloakup.account_execution import ActionBudgetExhausted
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter)
+ session=NS(platform='liepin',_boss_recommend_detail=None)
+ asked=[]
+ monkeypatch.setattr(m.account_execution,'budget_shortfall',lambda need,now=None,**kw:asked.append(need) or (('hour',123.0) if need>ap.ACTION_HEADROOM else None))
+ with pytest.raises(ActionBudgetExhausted) as raised:await ap.run_outreach_rehearsal(m,{'id':'r'*32,'account_runner':True},session,errand)
+ assert raised.value.scope=='hour' and ap.REHEARSAL_ACTION_NEED in asked and ap.REHEARSAL_ACTION_NEED>=30 and seen['lists']==0 and not _rehearsal_audit(m,c)
+
+
+async def test_rehearsal_profile_changed_sets_aside_one_person_quietly(tmp_path,monkeypatch,liepin_adapter):
+ # 终审 Important 2 / Minor 8：演练里资料变化只放下这一位、接着看下一位；不写会被日报算成“资料核对时变化”或首聊审阅的逐人事件。
+ from cloakup import liepin_search
+ from cloakup.sourcing_platform import ProfileChanged
+ import cloakup.autopilot as ap
+ from cloakup import daily_report
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter,count=3)
+ async def open_profile(session,geek_id,*a):
+  seen['profiles'].append(geek_id)
+  if geek_id=='res0000':raise ProfileChanged('打开的简历与卡片对不上，已关闭详情，先放下这一位')
+  session._boss_recommend_detail={'page':None,'geek_id':geek_id,'overview':'概览'}
+ monkeypatch.setattr(liepin_search.recommend,'open_profile',open_profile)
+ summary=await ap.run_outreach_rehearsal(m,{'id':'r'*32,'account_runner':True},NS(platform='liepin',_boss_recommend_detail=None),errand)
+ people=_rehearsal_audit(m,c)[0]['details']['people']
+ assert people[0]['card_outcome']=='资料核对时变化，已放下' and [p['decision'] for p in people[1:]]==['contact','contact'] and summary['contact']==2
+ cats={daily_report._classify({'kind':'step','message':e}) for e in seen['events']}-{None}
+ assert {cat for cat,_ in cats}<={'outreach_rehearsal'},seen['events']
+ assert not any('资料弹层' in e for e in seen['events'])
+
+
+async def test_rehearsal_stops_cleanly_when_the_task_is_paused_mid_batch(tmp_path,monkeypatch,liepin_adapter):
+ # 终审 Important 4：演练期间 job['active_case_id'] 是本岗位，_act 每次页面动作都核对暂停、休息、时段；被拒按“提前结束”写记录，不算失败，
+ # 不再跳转、不读打招呼语；结束后恢复原来的 active_case_id。
+ from cloakup import liepin_search
+ from cloakup.sourcing import SourcingError
+ import cloakup.autopilot as ap
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter,count=5)
+ job={'id':'r'*32,'account_runner':True,'active_case_id':None};active=[];closed=[]
+ async def open_profile(session,geek_id,*a):
+  active.append(job.get('active_case_id'))
+  if seen['profiles']:
+   m.account_execution.set_task(LP_TASK,[c['id']],'paused',env='liepin:default')
+   raise SourcingError('岗位任务已暂停，取消后续页面操作')
+  seen['profiles'].append(geek_id);session._boss_recommend_detail={'page':None,'geek_id':geek_id,'overview':'概览'}
+ async def close_detail(session):closed.append(1)
+ monkeypatch.setattr(liepin_search.recommend,'open_profile',open_profile);monkeypatch.setattr(liepin_search.recommend,'close_detail',close_detail)
+ summary=await ap.run_outreach_rehearsal(m,job,NS(platform='liepin',_boss_recommend_detail=None),errand)
+ [audit]=_rehearsal_audit(m,c);d=audit['details']
+ assert active==[c['id'],c['id']] and job['active_case_id'] is None
+ assert d['ended'].startswith('任务暂停') and '已看 1 位' in d['ended'] and summary['opened']==1
+ assert seen['back']==0 and seen['greetings']==0 and closed==[1]
+
+
+async def test_rehearsal_cancelled_closes_the_detail_and_propagates(tmp_path,monkeypatch,liepin_adapter):
+ # 终审 Minor 11：任务停止（取消）时尽量关掉自己开的详情标签页（收尾），再把取消向上传。
+ import asyncio
+ from cloakup import liepin_search
+ import cloakup.autopilot as ap
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter)
+ closed=[];job={'id':'r'*32,'account_runner':True}
+ async def open_profile(session,geek_id,*a):raise asyncio.CancelledError()
+ async def close_detail(session):closed.append(1)
+ monkeypatch.setattr(liepin_search.recommend,'open_profile',open_profile);monkeypatch.setattr(liepin_search.recommend,'close_detail',close_detail)
+ with pytest.raises(asyncio.CancelledError):await ap.run_outreach_rehearsal(m,job,NS(platform='liepin',_boss_recommend_detail=None),errand)
+ assert closed==[1] and 'active_case_id' not in job and 'outreach_review_budget' not in job
+
+
+async def test_boss_first_contact_does_not_look_up_harness_reasons(env,monkeypatch):
+ # 终审 Minor 7：_harness_reason 只给演练记录用；BOSS 首聊（不传 rehearsal）不读岗位审计找理由。
+ import cloakup.autopilot as ap
+ m,c,seen=_first_contact_env(env,monkeypatch,2,lambda geek:'wait')
+ def boom(*a):raise AssertionError('BOSS 首聊不应查 Harness 理由')
+ monkeypatch.setattr(ap,'_harness_reason',boom)
+ monkeypatch.setattr(ap,'random',NS(randint=lambda lo,hi:hi))
+ assert await ap.first_contact(m,{'account_runner':True},NS(),c) in ('blocked','no_candidates')
+
+
+@pytest.mark.parametrize('greetings,why,expected',[
+ (None,'整页跳转余量不够，这次没读打招呼语','未能确定招呼语（整页跳转余量不够，这次没读打招呼语）'),
+ ({'selected':None,'by_job':{}},None,'没有预存招呼语'),
+ ({'selected':None,'by_job':{'别的职位':'别的'}},None,'没有预存招呼语'),
+ ({'selected':None,'by_job':None},None,'未能确定招呼语'),
+ ({'selected':'通用','by_job':{' 测试职位 A。':'本职位的'}},None,'将用“按职位设置”里本职位的打招呼语：本职位的'),
+ ({'selected':'通用','by_job':{}},None,'将用选中的通用打招呼语'),
+ ({'selected':'通用','by_job':None},None,'将用选中的通用打招呼语')])
+def test_rehearsal_greeting_note_tells_unread_from_unset(greetings,why,expected):
+ # 终审 Minor 9：读到了、没有设置（没有预存招呼语）与没读出来（未能确定招呼语）分开；职位名比对忽略空白和标点；按职位设置是 {} 还是没读出来要说清。
+ import cloakup.autopilot as ap
+ note=ap._rehearsal_greeting_note(greetings,'测试职位A',why)
+ assert note.startswith(expected),note
+ if greetings and greetings.get('selected') and greetings.get('by_job')=={}:assert '没有设置' in note
+ if greetings and greetings.get('by_job') is None:assert '没读出来' in note
+
+
+def test_pending_suppresses_text_resume_requests_but_not_answers(env,monkeypatch):
+ # 12-01 3a 设计 5.6：等管理员在猎聘亲手点“索要简历”期间（platform_actions 有 admin_pending），不再给出平台申请或文字版要简历；照常回答候选人的问题。
+ import cloakup.boss_requests as breq
+ m,c,p,plan,snap,controls=env
+ p['platform_actions']=[{'id':'a1','kind':'ask_resume','status':'admin_pending','at':time.time()}]
+ a,_,_=dr.capabilities(c,p,snap,controls);assert 'answer' in a
+ monkeypatch.setattr(breq,'available',lambda *x:{'ask_resume':'按钮'})
+ p['inbox'][-1]['text']='好的，我有兴趣';p['handled_reply_id']=None
+ a,_,_=dr.capabilities(c,p,snap,controls)
+ assert not {'ask_resume','request_resume','invite_resume','request_both','nudge_resume_after_interest'}&set(a)
+ p['platform_actions'][0]['status']='admin_confirmed'
+ a,_,_=dr.capabilities(c,p,snap,controls);assert 'ask_resume' in a
+
+
+def test_pending_postpones_followups_until_resolved(env,monkeypatch):
+ # 12-01 3a Task 5 复审修正 1：普通追聊话术也会顺带要简历（followup.py 的“方便时发份简历”），等管理员点“索要简历”期间所有 nudge_* 都暂缓；解除（确认、页面线索、过期）后照常追聊。
+ import cloakup.followup as fu
+ m,c,p,plan,snap,controls=env
+ monkeypatch.setattr(fu,'evaluate',lambda *a,**kw:{'state':'due','due':True,'variants':['remind_resume','clarify_previous']})
+ p['inbox'][-1]['text']='好的';p['handled_reply_id']=p['inbox'][-1]['external_id']
+ p['platform_actions']=[{'id':'a1','kind':'ask_resume','status':'admin_pending','at':time.time()}]
+ a,_,_=dr.capabilities(c,p,snap,controls);assert not [k for k in a if k.startswith('nudge_')]
+ for status in ('admin_confirmed','verified_by_page','expired'):
+  p['platform_actions'][0]['status']=status
+  a,_,_=dr.capabilities(c,p,snap,controls);assert {'nudge_remind_resume','nudge_clarify_previous'}<=set(a),status
+
+
+def test_plan_context_accepts_the_plan_refreshed_by_a_job_change_12_02():
+    # 12-02 15:43 猎聘：管理员把任务每日首聊上限改成 50（岗位变更 limit），job_changes._refresh_plan 按新任务修订号重写了一条
+    # 同内容、已验证的计划（origin='job_change'）；plan_context 只认 llm／validated_release，第一位通过初筛的候选人被挡在
+    # “缺少当前有效的任务计划”。自 11-24 起任何岗位变更后首聊都会这样，直到重新验收发布。
+    from types import SimpleNamespace
+    from cloakup.decision_runtime import plan_context
+    def manager(*plans):
+        return SimpleNamespace(account_execution=SimpleNamespace(members=lambda:[{'id':'t1','case_ids':['c1'],'status':'running'}]),
+                               definitions=SimpleNamespace(list=lambda:[]),task_plan_records=lambda:list(plans))
+    refreshed={'id':'p2','task_id':'t1','origin':'job_change','verification':'simulation_passed','stale':False,'plan':{'steps':['s']}}
+    assert plan_context(manager(refreshed),'c1')=={'id':'p2','plan':{'steps':['s']}}
+    assert plan_context(manager({**refreshed,'stale':True}),'c1') is None
+    assert plan_context(manager({**refreshed,'origin':'draft'}),'c1') is None  # 其他来源仍不认

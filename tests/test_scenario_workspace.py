@@ -151,3 +151,128 @@ def test_simulation_uses_job_owned_profile_not_task_greeting(scene):
  assert bundle['config']['greeting']==''
  from cloakup.agent_workspace import case_for
  assert '测试研发岗位' in case_for(bundle,'scenario-synthetic')['desired_greeting']
+
+
+# 11-29 批次 1 终审：猎聘默认网站改为 h.liepin.com 后，线上已有的 www.liepin.com 模板（旧记录可能没有 engine）
+# 仍是同一个已登记场景：不能再建第二份模板，也不能另起一份；同场景的任务仍可应用。
+LEGACY_LIEPIN={'website':'https://www.liepin.com','scenario':'候选人寻访与跟进','name':'猎聘 · 脱敏寻访'}
+
+@pytest.mark.parametrize('engine',[None,'liepin_sourcing'])
+def test_existing_liepin_template_blocks_duplicate_on_new_default_site(scene,engine):
+ s,lab,m,t,c=scene;s.bootstrap()
+ legacy={'id':'legacy-liepin',**LEGACY_LIEPIN,**({'engine':engine} if engine else {})};s.db.put('scenario_template',legacy['id'],legacy,expected=0)
+ with pytest.raises(ValueError,match='该网站与场景已有场景模板，请直接使用它'):s.create({'website':'https://h.liepin.com/','scenario':'候选人寻访与跟进','name':'猎聘 · 脱敏寻访'})
+ assert [x['id'] for x in s.db.list('scenario_template') if 'liepin' in x['website']]==['legacy-liepin']
+ task={'id':'liepin-task','config':{'engine':'liepin_sourcing','website':'https://h.liepin.com/','scenario':'候选人寻访与跟进','execution':{}}}
+ assert s.compatible(legacy,task)
+ assert not s.compatible(legacy,{'id':'boss','config':{**task['config'],'engine':'boss_sourcing','website':'https://www.zhipin.com/'}})
+ listed=m.definitions.list;m.definitions.list=lambda:listed()+[task]
+ try:s.bootstrap()
+ finally:m.definitions.list=listed
+ assert [x['id'] for x in s.db.list('scenario_template') if 'liepin' in x['website']]==['legacy-liepin']
+
+def test_boss_template_still_blocks_duplicate_and_other_scenario_text_is_allowed(scene):
+ s,lab,m,t,c=scene;s.bootstrap()
+ with pytest.raises(ValueError,match='该网站与场景已有场景模板'):s.create({'website':'https://www.zhipin.com/','scenario':t['config']['scenario']})
+ assert s.create({'website':'https://h.liepin.com/','scenario':'候选人寻访与跟进'})['engine']=='liepin_sourcing'
+
+def test_scenario_page_matches_legacy_liepin_template_by_registered_scenario():
+ import shutil,subprocess
+ from pathlib import Path
+ node=shutil.which('node')
+ if not node:pytest.skip('node unavailable')
+ source=Path('cloakup/web/agents.js').read_text()
+ harness=r'''
+const document={addEventListener(){}};const ui={};const esc=v=>String(v??'');const stamp=()=>'';const pageHead=(a,b,c)=>'';const empty=()=>'';
+const state={definitions:[{id:'lp',config:{engine:'liepin_sourcing',website:'https://h.liepin.com/',scenario:'候选人寻访与跟进'}},{id:'bs',config:{engine:'boss_sourcing',website:'https://www.zhipin.com/',scenario:'候选人寻访与跟进'}}],scenario_workspace:{templates:[],sessions:[],test_contexts:[],versions:[],applications:[],bindings:[],available:[{engine:'boss_sourcing',label:'BOSS · 脱敏寻访',website:'https://www.zhipin.com/',scenario:'候选人寻访与跟进',hosts:['zhipin.com']},{engine:'liepin_sourcing',label:'猎聘 · 脱敏寻访',website:'https://h.liepin.com/',scenario:'候选人寻访与跟进',hosts:['liepin.com']}]}};
+'''+source+r'''
+for(const legacy of [{id:'old',website:'https://www.liepin.com',scenario:'候选人寻访与跟进',name:'猎聘 · 脱敏寻访'},{id:'old',website:'https://www.liepin.com',scenario:'候选人寻访与跟进',name:'猎聘 · 脱敏寻访',engine:'liepin_sourcing'}]){
+ state.scenario_workspace.templates=[legacy];const html=scenarioTemplates();
+ if(html.includes('data-sc-establish="liepin_sourcing"'))throw Error('liepin offered again');
+ if(!html.includes('data-sc-establish="boss_sourcing"'))throw Error('boss pending missing');
+ if(!scenarioCompatible(legacy,state.definitions[0]))throw Error('liepin task not compatible');
+ if(scenarioCompatible(legacy,state.definitions[1]))throw Error('boss task compatible with liepin');
+}
+state.scenario_workspace.available=undefined;state.scenario_workspace.templates=[{id:'old',website:'https://www.liepin.com',scenario:'候选人寻访与跟进',name:'x'}];
+if(scenarioTemplates().includes('data-sc-establish="liepin_sourcing"'))throw Error('fallback list offers liepin again');
+'''
+ run=subprocess.run([node,'-e',harness],capture_output=True,text=True,timeout=30)
+ assert run.returncode==0,run.stderr
+
+
+def test_scenario_select_switches_at_once_without_refetching_state():
+ # 11-30 管理员：规划端顶部场景下拉“筛选时都没变化”。原来切换走 guarded：先重拉整个 /api/state（线上约 20MB、30 秒）才重画；
+ # 另有操作在进行（ui.pending）时这次切换被直接丢掉。场景切换只是页面选择：没有未保存的编辑时立即切换、立即重画，不请求接口。
+ import shutil,subprocess
+ from pathlib import Path
+ node=shutil.which('node')
+ if not node:pytest.skip('node unavailable')
+ source=Path('cloakup/web/agents.js').read_text()
+ harness=r'''
+const handlers=[];const document={addEventListener(t,f){handlers.push([t,f]);}};const ui={pending:true};let renders=0,calls=0,guards=0;
+const esc=v=>String(v??'');const stamp=()=>'';const pageHead=()=>'';const empty=()=>'';function render(){renders++;}async function api(){calls++;return {};}async function guarded(fn){guards++;}
+const store={};const localStorage={getItem:k=>store[k]??null,setItem:(k,v)=>{store[k]=v;}};
+const state={definitions:[],scenario_workspace:{templates:[{id:'b',name:'BOSS'},{id:'l',name:'猎聘'}],sessions:[],test_contexts:[],versions:[],applications:[],bindings:[]}};
+'''+source+r'''
+ui.scenarioId='b';
+for(const [t,f] of handlers)if(t==='change')f({target:{id:'scenario-select',value:'l',matches:()=>false}});
+if(ui.scenarioId!=='l')throw Error('did not switch: '+ui.scenarioId);
+if(renders<1)throw Error('not re-rendered');
+if(calls||guards)throw Error('switch went through the network: calls='+calls+' guards='+guards);
+if(store['cloakup-scenario']!=='l')throw Error('choice not remembered');
+'''
+ run=subprocess.run([node,'-e',harness],capture_output=True,text=True,timeout=30)
+ assert run.returncode==0,run.stderr
+
+
+def test_must_have_editor_shows_jd_drafts_marked_pending():
+ # 11-30 猎聘外联演练 Task 4：读到 JD 后生成的必须项草稿在编辑框里标“来自 JD，待确认”，核对保存后才生效；
+ # 猎聘岗位另有“重读 JD”（登记 jd_read 代办，执行器安全点读取），BOSS 岗位不显示。
+ import shutil,subprocess
+ from pathlib import Path
+ node=shutil.which('node')
+ if not node:pytest.skip('node unavailable')
+ source=Path('cloakup/web/agents.js').read_text()
+ harness=r'''
+const handlers=[];const document={addEventListener(t,f){handlers.push([t,f]);},getElementById(){return null;}};const ui={forms:{}};const calls=[],notes=[];
+const esc=v=>String(v??'');const stamp=()=>'';const pageHead=()=>'';const empty=()=>'';function render(){}async function api(url,body){calls.push([url,body]);return {};}
+async function guarded(fn){await fn();}function notify(t){notes.push(t);}const readonlyTask=t=>t.config.engine==='liepin_sourcing';
+const drafts=[{id:'mh_d1',text:'五年以上相关经验',source:'jd',note:'',added_at:1}];
+const lp={id:'c-lp',platform:'liepin',job:{label:'猎聘岗位'},job_sourcing:{must_haves:[{id:'mh_a',text:'已有条件',source:'client_feedback',note:''}],must_have_drafts:drafts}};
+const bs={id:'c-bs',platform:'boss',job:{label:'BOSS 岗位'},job_sourcing:{must_haves:[],must_have_drafts:[]}};
+const state={definitions:[{id:'lpt',config:{engine:'liepin_sourcing',case_ids:['c-lp']}},{id:'bst',config:{engine:'boss_sourcing',case_ids:['c-bs']}}],cases:[lp,bs],scenario_workspace:{templates:[],sessions:[],test_contexts:[],versions:[],applications:[],bindings:[]}};
+'''+source+r'''
+const [lpt,bst]=state.definitions;
+let html=mustHavePanel(lpt,lp);
+if(!html.includes('五年以上相关经验')||!html.includes('来自 JD，待确认'))throw Error('drafts not shown as pending: '+html);
+if(!html.includes('data-jd-reread="c-lp"'))throw Error('liepin reread button missing');
+if(mustHavePanel(bst,bs).includes('data-jd-reread'))throw Error('boss shows reread');
+if(mustHavePanel(bst,bs).includes('来自 JD，待确认'))throw Error('boss shows drafts');
+const el=(data)=>({dataset:data,closest(sel){if(sel==='form')return null;return Object.keys(data).some(k=>sel.includes('[data-'+k.replace(/[A-Z]/g,m=>'-'+m.toLowerCase())+']'))?this:null;}});
+const click=data=>{for(const [t,f] of handlers)if(t==='click')f({target:el(data)});};
+click({mhEdit:'',task:'lpt',mhCase:'c-lp'});
+if(!ui.mustHaveEdit||ui.mustHaveEdit.items.map(v=>v.text).join('|')!=='已有条件|五年以上相关经验')throw Error('edit does not include drafts: '+JSON.stringify(ui.mustHaveEdit));
+html=mustHavePanel(lpt,lp);
+if(!/第 2 条 <span class="meta">来自 JD，待确认<\/span>/.test(html))throw Error('draft row not marked: '+html);
+if(/第 1 条 <span class="meta">来自 JD/.test(html))throw Error('existing row marked as draft');
+if(!html.includes('>保存</button>')||html.includes('保存并验收'))throw Error('liepin save is direct, no isolation wording');
+if(!mustHavePanel(bst,bs).includes('data-mh-edit'))throw Error('boss panel broken');
+// 岗位页：猎聘岗位在所在任务的编辑框里核对；还没加入任务时只列草稿和“重读 JD”。
+if(!platformMustHaves(lp).includes('data-mh-save'))throw Error('case page has no editor for a liepin job in a task');
+const loose={...lp,id:'c-free'};const free=platformMustHaves(loose);
+if(!free.includes('来自 JD，待确认')||!free.includes('data-jd-reread="c-free"')||free.includes('data-mh-edit'))throw Error('loose liepin job: '+free);
+ui.mustHaveEdit=null;
+// fix round 1 Minor 6：猎聘删除确认不说“先验收”，BOSS 照旧。
+const asked=[];globalThis.confirm=t=>{asked.push(t);return false;};
+click({mhDelete:'mh_a',task:'lpt',mhCase:'c-lp'});
+if(!asked[0]||asked[0].includes('验收')||!asked[0].includes('直接生效'))throw Error('liepin delete confirm: '+asked[0]);
+bs.job_sourcing.must_haves=[{id:'mh_b',text:'b',source:'jd'}];click({mhDelete:'mh_b',task:'bst',mhCase:'c-bs'});
+if(!asked[1]||!asked[1].includes('先验收本岗位'))throw Error('boss delete confirm: '+asked[1]);
+click({jdReread:'c-lp',platform:'liepin'});
+setTimeout(()=>{
+ if(JSON.stringify(calls)!==JSON.stringify([['/api/boss/jobs/jd',{platform:'liepin',case_id:'c-lp'}]]))throw Error('reread call: '+JSON.stringify(calls));
+ if(!notes.some(n=>n.includes('已排队，执行器在安全点读取职位 JD')))throw Error('notice: '+JSON.stringify(notes));
+},0);
+'''
+ run=subprocess.run([node,'-e',harness],capture_output=True,text=True,timeout=30)
+ assert run.returncode==0,run.stderr
