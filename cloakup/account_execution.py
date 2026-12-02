@@ -45,12 +45,20 @@ def poll_seconds(case):
     return max(POLL_FLOOR_SECONDS,value) if isinstance(value,(int,float)) and not isinstance(value,bool) else POLL_FLOOR_SECONDS
 
 
+# 12-02 18:00 管理员：猎聘每小时页面操作临时提到 100（整页跳转 15、每天 600 同比例），到 2026-12-02 21:00（上海时间）自动失效，
+# 与 task_policy.LIEPIN_TEMP_EXTENSION 同一晚；只猎聘。收回时设为 None。
+LIEPIN_TEMP_LIMITS={'until':1796216400.0,'actions_hour':100,'actions_day':600,'navigations_hour':15}
+
+
 def _level_limit(env,db,field,configured,ceiling):
     """有级别表的平台（猎聘）且给了 db：取当前级别的值；配置显式调得比内置值（第 1 级）低时取配置。其余情况照配置。"""
     if db is None:return configured
     from .outreach_level import limits
-    level=limits(db,str(env).split(':',1)[0])
-    return configured if level is None or configured<ceiling else getattr(level,field)
+    platform=str(env).split(':',1)[0];level=limits(db,platform)
+    if level is None or configured<ceiling:return configured
+    temp=LIEPIN_TEMP_LIMITS if platform=='liepin' else None
+    if temp and time.time()<temp['until']:return max(getattr(level,field),temp[field])
+    return getattr(level,field)
 
 
 def action_limits(env=BOSS_ENV,*,db=None):

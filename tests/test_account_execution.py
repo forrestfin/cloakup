@@ -1190,7 +1190,8 @@ def test_week_old_conversation_is_opened_only_for_a_new_message_or_a_resume_to_a
 
 
 @pytest.mark.real_limits
-def test_liepin_page_budget_follows_level(tmp_path):
+def test_liepin_page_budget_follows_level(tmp_path, monkeypatch):
+    monkeypatch.setattr('cloakup.account_execution.LIEPIN_TEMP_LIMITS', None)  # 12-02 当晚临时放宽不影响级别表本身的断言
     # 12-02 第 3b 批（设计 6.2）：猎聘页面操作与整页跳转上限跟首聊级别走；没有记录时是第 1 级，与原来的固定上限相同。
     from cloakup import account_execution as ae
     db = Database(tmp_path / 'db.sqlite')
@@ -1214,6 +1215,7 @@ def test_boss_page_budget_ignores_levels(tmp_path):
 
 @pytest.mark.real_limits
 def test_config_can_only_tighten_liepin_level_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr('cloakup.account_execution.LIEPIN_TEMP_LIMITS', None)  # 12-02 当晚临时放宽不影响级别表本身的断言
     # 12-02 第 3b 批：配置（环境变量）显式调得比内置值低时取配置，级别再高也不放宽；没调低的那几项照级别表。
     from cloakup import account_execution as ae
     db = Database(tmp_path / 'db.sqlite'); db.put('outreach_level', 'liepin', {'id': 'liepin', 'level': 4})

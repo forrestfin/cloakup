@@ -28,6 +28,9 @@ def _pinned_limits(request, monkeypatch):
     # BOSS 执行时段上限（工作日 9:30–12:00、13:30–18:00）另有用例；其他用例不该随运行测试的钟点（晚上、周末）变化，这里不设上限。
     monkeypatch.setattr('cloakup.task_policy.BOSS_WINDOW_CEILING', {'enabled': False})
     monkeypatch.setattr('cloakup.task_policy.LIEPIN_WINDOW_CEILING', {'enabled': False})
+    # 12-02 猎聘当晚临时放宽（时段到 21:00、每小时页面操作 100）按真实钟点生效；其他用例不该随运行测试的时刻变化，这里关掉。
+    monkeypatch.setattr('cloakup.task_policy.LIEPIN_TEMP_EXTENSION', None)
+    monkeypatch.setattr('cloakup.account_execution.LIEPIN_TEMP_LIMITS', None)
 
 
 @pytest.fixture

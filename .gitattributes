@@ -1,0 +1,12 @@
+# 12-02：在 Windows 上取代码时，Git 默认会把换行转成 CRLF；docker/supervisord.conf 等文件拷进 Linux 镜像后命令末尾多出 \r，
+# 虚拟屏幕、VNC 等程序的参数被破坏。所有文本文件在任何系统上都以 LF 检出；二进制文件不做换行处理。
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.pdf binary
+*.docx binary
+*.ico binary
+*.woff binary
+*.woff2 binary

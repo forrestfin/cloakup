@@ -131,9 +131,19 @@ def window_status_for(platform,schedule,now=None):
  return {'boss':boss_window_status,'liepin':liepin_window_status}[platform](schedule,now)
 
 
+# 12-02 18:00 管理员：为让候选人 12 的回复当晚就能接住，猎聘执行时段临时延长到当晚 21:00（上海时间），只这一晚、只猎聘；
+# 到点自动失效。不改任务配置里的时段（改了任务修订号会让执行计划失效、回复被挡住）。收回时把它设为 None。
+LIEPIN_TEMP_EXTENSION=(1796205600.0,1796216400.0)  # [2026-12-02 18:00, 21:00) Asia/Shanghai
+
+
 def liepin_window_status(schedule,now=None):
- """猎聘账号任务此刻能否操作网站：与 boss_window_status 同一算法，上限换成 LIEPIN_WINDOW_CEILING。"""
- return boss_window_status(schedule,now,ceiling=LIEPIN_WINDOW_CEILING,ceiling_reason=LIEPIN_WINDOW_REASON)
+ """猎聘账号任务此刻能否操作网站：与 boss_window_status 同一算法，上限换成 LIEPIN_WINDOW_CEILING；LIEPIN_TEMP_EXTENSION 内另外放行。"""
+ now=time.time() if now is None else now
+ ext=LIEPIN_TEMP_EXTENSION
+ if ext and ext[0]<=now<ext[1]:return {'allowed':True,'state':'open','next_at':None}
+ status=boss_window_status(schedule,now,ceiling=LIEPIN_WINDOW_CEILING,ceiling_reason=LIEPIN_WINDOW_REASON)
+ if ext and not status['allowed'] and now<ext[0] and (status['next_at'] is None or ext[0]<status['next_at']):status={**status,'next_at':ext[0]}
+ return status
 
 
 def boss_window_status(schedule,now=None,*,ceiling=None,ceiling_reason=None):
