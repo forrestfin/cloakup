@@ -2360,9 +2360,9 @@ def test_state_exposes_platform_write_and_first_contact_flags(manager):
     # 12-01 第 3a 批 Task 7 修正轮 1：页面不再写死“猎聘只读”，按 /api/state 的 platforms 显示：BOSS 可写可首聊，猎聘可写不首聊；只读替身时两项都是 False。
     manager.attention_monitor_future.cancel()
     flags=manager._snapshot_now()['platforms']
-    # 12-02 第 3b 批 Task 7：有级别表的平台（猎聘）另带当前首聊级别；BOSS 没有这一项。
-    # Task 8：猎聘放开首聊，另标首聊人工阶段（first_contact_manual），并给出任务每日首聊总额能填的最大值（级别表最高一级，50）；BOSS 的开关一字不差。
-    assert flags=={'boss':{'label':flags['boss']['label'],'writes_enabled':True,'outreach_enabled':True},
+    # 12-02 第 3b 批 Task 7：有级别表的平台另带当前首聊级别；12-03 起 BOSS 也有（第 1 级每天 8，任务最多填 20）。
+    # Task 8：猎聘放开首聊，另标首聊人工阶段（first_contact_manual），并给出任务每日首聊总额能填的最大值（级别表最高一级，50）。
+    assert flags=={'boss':{'label':flags['boss']['label'],'writes_enabled':True,'outreach_enabled':True,'outreach_level':{'level':1,'locked':False,'daily':8},'daily_limit_max':20},
                    'liepin':{'label':'猎聘','writes_enabled':True,'outreach_enabled':True,'first_contact_manual':True,'outreach_level':{'level':1,'locked':False,'daily':5},'daily_limit_max':50}}
     assert web.platform_flags()['liepin']=={'label':'猎聘','writes_enabled':True,'outreach_enabled':True,'first_contact_manual':True}
 
@@ -2747,7 +2747,7 @@ def test_resuming_after_a_risk_notice_resets_level(manager,monkeypatch,liepin_ad
     manager.jobs[boss['id']]['status']='failed'
     manager.call(manager.start_account_task('boss-task'))
     assert _level(manager)==3
-    with pytest.raises(FileNotFoundError):manager.db.get('outreach_level','boss')
+    assert manager.db.get('outreach_level','boss')['level']==1   # 12-03 起 BOSS 也有级别：风险提示同样退回第 1 级
     # 猎聘出风险提示：任务暂停，级别此时不动；系统的恢复入口被拒绝，也不回退。
     manager.platform_risk_stop(manager.jobs[lp['id']],'操作过于频繁')
     assert _member_by(manager,'lp-task')['status']=='paused' and _level(manager)==3
@@ -2789,7 +2789,7 @@ def test_risk_notice_while_every_liepin_task_is_stopped_resets_level_12_02_终�
     assert not _member_by(manager,'lp-task').get('platform_risk') and _level(manager)==1
     assert manager.db.get('outreach_level','liepin')['history'][-1]['reason']=='platform_risk'
     manager.platform_risk_stop(None,'操作过于频繁',source='flash',platform='boss')
-    with pytest.raises(FileNotFoundError):manager.db.get('outreach_level','boss')
+    assert manager.db.get('outreach_level','boss')['level']==1   # 12-03 起 BOSS 也有级别：风险提示同样退回第 1 级
     _finish(manager)
 
 
@@ -2853,19 +2853,23 @@ def test_admin_cannot_raise_level_via_api(client):
     for bad in ({},{'locked':'yes'},{'level':2,'locked':1},{'level':None,'locked':None}):
         code,body=client.post('/api/outreach-level/liepin',bad);assert code==400 and '请给出' in body['error'],bad
     assert _level(m)==3 and m.db.get('outreach_level','liepin')=={'id':'liepin','level':3}
-    # BOSS 没有级别，未登记的平台也没有。
-    for platform in ('boss','zhilian'):
-        code,body=client.post('/api/outreach-level/'+platform,{'level':1});assert code==400 and '没有分级首聊额度' in body['error']
+    # 未登记的平台没有级别；12-03 起 BOSS 有三级，只能调低或锁定，表外的级别拒绝并写明最大值。
+    code,body=client.post('/api/outreach-level/zhilian',{'level':1});assert code==400 and '没有分级首聊额度' in body['error']
+    assert client.post('/api/outreach-level/boss',{'level':4})==(400,{'error':'级别只能在 1 到 3 之间，且不能调高'})
+    assert client.post('/api/outreach-level/boss',{'level':2})==(400,{'error':'级别只能在 1 到 3 之间，且不能调高'})   # 还在第 1 级，2 是调高
+    assert client.post('/api/outreach-level/boss',{'locked':True})==(200,{'platform':'boss','level':1,'locked':True,'daily':8})
     assert client.post('/api/outreach-level/liepin',{'level':2,'locked':True})==(200,{'platform':'liepin','level':2,'locked':True,'daily':10})
-    assert client.state()['platforms']['liepin']['outreach_level']=={'level':2,'locked':True,'daily':10} and 'outreach_level' not in client.state()['platforms']['boss']
+    assert client.state()['platforms']['liepin']['outreach_level']=={'level':2,'locked':True,'daily':10} and client.state()['platforms']['boss']['outreach_level']=={'level':1,'locked':True,'daily':8}
     assert client.post('/api/outreach-level/liepin',{'locked':False})==(200,{'platform':'liepin','level':2,'locked':False,'daily':10})
     assert client.post('/api/outreach-level/liepin',{'level':3})[0]==400 and _level(m)==2
+    # 12-03 管理员：显式带 "raise": true 才能调高，一步到位到平台额度那一级。
+    assert client.post('/api/outreach-level/liepin',{'level':5,'raise':True})==(200,{'platform':'liepin','level':5,'locked':False,'daily':50}) and _level(m)==5
 
 
-@pytest.mark.parametrize('platform,stage,recorded',[('liepin','first_contact','first_contact'),('liepin','sync_history',None),('boss','first_contact',None)])
+@pytest.mark.parametrize('platform,stage,recorded',[('liepin','first_contact','first_contact'),('liepin','sync_history',None),('boss','first_contact','first_contact'),('boss','sync_history',None)])
 def test_executor_error_during_first_contact_is_recorded_on_the_pause(manager,monkeypatch,liepin_adapter,platform,stage,recorded):
     # 级别评定要知道“当天首聊阶段有没有页面级暂停”：有级别表的平台（猎聘）执行器在首聊阶段出错暂停时，把阶段记在成员状态历史那一条上（存库，重启后仍在）。
-    # 其他阶段不记；BOSS 没有级别，状态历史与原来一字不差。
+    # 其他阶段不记；12-03 起 BOSS 也有级别，同样记。
     from types import SimpleNamespace
     manager.attention_monitor_future.cancel()
     class Session:
@@ -2926,3 +2930,21 @@ async def test_checkpoint_does_not_revive_a_finished_run_12_02(manager, terminal
     running = {'id': 'e' * 32, 'mode': 'browser_open', 'params': {'platform': 'boss'}, 'status': 'queued'}
     await manager.checkpoint(running)
     assert running['status'] == 'running'  # 还在跑的运行照旧
+
+
+def test_shutdown_keeps_closing_after_one_session_close_fails(manager, monkeypatch):
+    # 12-04 Windows 迁移终审 I-2：一个浏览器会话关闭出错，其余会话和模型客户端照常关闭（启动器停服时不留残余进程），错误记日志。
+    from types import SimpleNamespace
+    calls = []
+    class Bad:
+        async def close(self): calls.append('bad'); raise RuntimeError('boom')
+    class Good:
+        async def close(self): calls.append('good')
+    async def raw_close(): calls.append('client')
+    async def close_harnesses(client): calls.append('harness')
+    monkeypatch.setattr('cloakup.harness_runtime.close_harnesses', close_harnesses)
+    manager.sessions = {'a': Bad(), 'b': Good()}; manager.client = SimpleNamespace(raw=SimpleNamespace(close=raw_close))
+    warned = []
+    monkeypatch.setattr(web.logging.getLogger('cloakup'), 'warning', lambda *a, **k: warned.append(a))
+    manager.call(manager.shutdown())
+    assert calls == ['bad', 'good', 'harness', 'client'] and manager.sessions == {} and warned

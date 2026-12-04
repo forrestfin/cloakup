@@ -141,3 +141,13 @@ def test_liepin_browser_reports_beijing_time_and_the_parser_agrees_12_02(tmp_pat
     assert seen['timezone'] == 'Asia/Shanghai'
     seen.clear();boss.cfg.extra_args = [];asyncio.run(boss.start())
     assert 'timezone' not in seen
+
+
+# 12-03 Windows 本机迁移：Windows 上没有虚拟屏幕，两个平台的浏览器在同一块真实桌面上左右并排、各 1440x1000；Linux 行为不变。
+def test_windows_has_no_display_and_side_by_side_windows():
+    from cloakup.sourcing_platform import adapter_for, display_for, window_args
+    boss, liepin = adapter_for('boss'), adapter_for('liepin')
+    assert display_for(boss, 'win32') is None and display_for(boss, 'linux') == ':99'
+    assert window_args(boss, 'win32') == ['--window-position=0,0', '--window-size=1440,1000']
+    assert window_args(liepin, 'win32') == ['--window-position=1440,0', '--window-size=1440,1000']
+    assert window_args(liepin, 'linux') == []

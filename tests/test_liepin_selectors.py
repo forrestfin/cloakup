@@ -75,10 +75,11 @@ def test_notice_area_never_covers_a_modal():
 @pytest.mark.parametrize('prefix', ['ant', 'ant-teno', 'ant-im'])
 def test_contact_selectors_match_the_synthetic_dialogs(prefix):
     # 12-02 第 3b 批 Task 4：开聊弹窗、职位下拉、推荐窗的 DOM 合成自 11-28 视频，待核实（tests/liepin_dom.py）；站内见过的三种 antd 类名前缀都认。
+    # 12-03：开聊弹窗按 12-02 采到的真实骨架改写；开聊按钮只认正文 .btn-bar 里的 button.btn-ok，推荐窗底部的“免费开聊”不再同时命中（原来两个都命中）。职位下拉与推荐窗仍是合成的。
     job = {'id': '12345678', 'title': '测试职位B'}
     html = fixture('resume.html').replace('<!--PROMO-->', contact_dialog(['示例一', '示例二', '示例三'], prefix=prefix) + job_dropdown([job, job], prefix) + recommend_popup(prefix=prefix))
     expected = {'contact.start': 1, 'contact.title': 2, 'contact.close': 2, 'contact.job_select': 1, 'contact.job_value': 0, 'contact.dropdown': 1, 'contact.job_option': 2, 'contact.greeting': 3,
-                'contact.submit': 2, 'contact.free_chat': 2, 'contact.recommend_check': 10, 'contact.no_remind': 5, 'contact.edit_greeting': 1, 'contact.post_job': 1}
+                'contact.submit': 1, 'contact.free_chat': 2, 'contact.recommend_check': 10, 'contact.no_remind': 5, 'contact.edit_greeting': 1, 'contact.post_job': 1}
     assert {n for n in ls.ENTRIES if n.startswith('contact.')} == set(expected)
     for name, n in expected.items():assert count(html, ls.selector(name)) == n, name
     assert count(fixture('resume.html').replace('<!--PROMO-->', contact_dialog(['示例一'], job=job, prefix=prefix)), ls.selector('contact.job_value')) == 1

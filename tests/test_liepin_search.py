@@ -227,6 +227,21 @@ async def test_title_scope_is_chosen_before_typing_so_the_box_stays_open(plans):
     assert s.context.fills[1][1] == '示例职位甲'
 
 
+async def test_hidden_box_submit_after_typing_skips_that_condition_12_03(plans, monkeypatch):
+    # 12-03 13:33 现场（转自动后第一批）：输完职位名称后条件框没有展开，“确定”不可见，点击 15 秒超时，执行器出错暂停。
+    # 现在只跳过这一项条件（按一次 Esc 收起、记下），其余条件照填、照常搜索，不让整批失败。
+    s = Session()
+    real_fill = Loc.fill
+    async def fill(self, text, **kw):
+        await real_fill(self, text, **kw)
+        self.page.box_open = False   # 真实页面这次输入后没有展开条件框
+    monkeypatch.setattr(Loc, 'fill', fill)
+    await ls.open_list(s, CASE)
+    search = s._liepin_search['searches'][0]
+    assert 'titles' in search['skipped'] and 'Escape' in s.context.keys
+    assert '搜索' in clicked_texts(s) and search['total'] == 128
+
+
 async def test_keyword_suggestions_are_closed_before_clicking_below(plans):
     # 12-01 第三批演练现场：关键词输入后联想下拉没收起，盖住职位名称一行的“全部／目前／过往”，点击 15 秒超时、整批失败。
     s = Session()

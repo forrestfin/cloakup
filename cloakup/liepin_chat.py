@@ -699,7 +699,8 @@ async def open_conversation(session, chat_id, receiver, job_title, reload_gate=N
             snapshot = await read_conversation(session, chat_id, receiver, job_title, required=False)
             if snapshot.get('valid'):return snapshot
             if snapshot.get('reason_code') == 'readonly_unread':raise _unread_refused()
-            if snapshot.get('reason_code') == 'header_identity_unverified':break
+            # 12-03 现场（候选人 12）：头部姓名先画出来、“沟通职位”还空着时是还在加载，不是对不上；有上限地再读。职位已显示仍对不上才立刻放下。
+            if snapshot.get('reason_code') == 'header_identity_unverified' and (snapshot.get('evidence') or {}).get('header_jobs'):break
             await asyncio.sleep(lognormal(0.8, 0.4, 0.35, 2.5))
         if snapshot.get('reason_code') != 'detail_not_open':break
     error = ChatSelectionUnavailable('打开后的会话头部身份未核实，未发送', stage='verify_identity', reason=snapshot.get('reason_code') or 'header_identity_unverified')

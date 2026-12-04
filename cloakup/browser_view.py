@@ -61,7 +61,9 @@ def static_file(platform: str, rel: str, *, root: Path | None = NOVNC_ROOT) -> t
 
 
 def vnc_port(platform: str) -> int:
-    return adapter_for(platform).vnc_port
+    """该平台画面的 VNC 端口；Windows 上一块桌面一个 VNC，设了 CLOAKUP_VNC_PORT 就两个平台共用它。"""
+    shared = os.environ.get('CLOAKUP_VNC_PORT')
+    return int(shared) if shared else adapter_for(platform).vnc_port
 
 
 def _refuse(handler: Any, status: int, text: str) -> None:

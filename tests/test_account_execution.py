@@ -218,7 +218,7 @@ def _outreach_env(tmp_path,monkeypatch,tasks,rounds,outcome=lambda cid:'contacte
  if timed:monkeypatch.setattr(ap,'day_key',lambda now=None,_d=ap.day_key:_d(now or clock[0]))
  else:
   today=ap.day_key();monkeypatch.setattr(ap,'day_key',lambda now=None:today);monkeypatch.setattr(job_quota,'day_key',lambda now=None:today)
- monkeypatch.setattr(job_quota,'task_target',lambda tid,limit,day:limit)
+ monkeypatch.setattr(job_quota,'task_target',lambda tid,limit,day,**kw:limit)
  monkeypatch.setattr(ap,'random',NS(randint=lambda lo,hi:1))
  monkeypatch.setattr(gp,'key',lambda *a:'k')
  async def checkpoint(job):pass
@@ -539,35 +539,38 @@ def _at(text):
  return datetime.strptime(text,'%Y-%m-%d %H:%M').replace(tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
 
 
-def test_action_budget_caps_an_hour_at_40_and_survives_restart(tmp_path,monkeypatch):
- # 11-27 9 点一小时 404 次操作：第 41 次（11-28 外挂警告加固：150→120；警告后降强度：120→40）在本小时内被拒绝，下一个整点恢复；计数存在库里，重启不清零。
+@pytest.mark.real_limits   # 12-03 BOSS 第 1 级页面操作的真实值 60／350
+def test_action_budget_caps_an_hour_and_survives_restart(tmp_path,monkeypatch):
+ # 11-27 9 点一小时 404 次操作：超过每小时上限（11-28 外挂警告加固：150→120；警告后降强度：120→40；12-03 BOSS 回复积压，管理员提到 60）的那次在本小时内被拒绝，下一个整点恢复；计数存在库里，重启不清零。
  from cloakup.account_execution import ActionBudgetExhausted
  logs=[];monkeypatch.setattr('cloakup.logbook.log',lambda category,**fields:logs.append((category,fields)))
  a=AccountExecution(Database(tmp_path));a.set_task('task',['c1'],'running')
- t=_at('2026-11-27 09:05')
- for i in range(40):a.spend_action('click',now=t+i)
+ t=_at('2026-11-27 10:05')   # 标了 real_limits，执行时段上限生效：放在 10 点这个时段内
+ for i in range(60):a.spend_action('click',now=t+i)
  state=a.action_budget(now=t+200)
- assert state['hour_used']==40 and state['day_used']==40 and state['exhausted']=='hour' and state['next_at']==_at('2026-11-27 10:00')
+ assert state['hour_used']==60 and state['day_used']==60 and state['exhausted']=='hour' and state['next_at']==_at('2026-11-27 11:00')
  with pytest.raises(ActionBudgetExhausted):a.spend_action('click',now=t+201)
  restored=AccountExecution(Database(tmp_path))
  assert restored.action_budget(now=t+300)['exhausted']=='hour'
- assert restored.availability('c1',now=t+300)=={'allowed':False,'state':'action_budget_hour','reason':'本小时页面操作已达上限，等到下一个整点','next_at':_at('2026-11-27 10:00')}
+ assert restored.availability('c1',now=t+300)=={'allowed':False,'state':'action_budget_hour','reason':'本小时页面操作已达上限，等到下一个整点','next_at':_at('2026-11-27 11:00')}
  # 下一个整点：小时计数从零开始，当天累计保留。
- after=restored.spend_action('navigate',now=_at('2026-11-27 10:00'))
- assert after['hour_used']==1 and after['day_used']==41 and after['exhausted'] is None
+ after=restored.spend_action('navigate',now=_at('2026-11-27 11:00'))
+ assert after['hour_used']==1 and after['day_used']==61 and after['exhausted'] is None
  hits=[f for c,f in logs if c=='state' and f.get('type')=='action_budget_exhausted']
- assert len(hits)==1 and hits[0]['scope']=='hour' and hits[0]['actor']=='system' and hits[0]['reason']=='hourly_action_budget' and hits[0]['used']==40 and hits[0]['limit']==40
+ assert len(hits)==1 and hits[0]['scope']=='hour' and hits[0]['actor']=='system' and hits[0]['reason']=='hourly_action_budget' and hits[0]['used']==60 and hits[0]['limit']==60
 
 
-def test_action_budget_stops_the_day_at_250_and_resets_next_day(tmp_path,monkeypatch):
- # 11-28 外挂警告加固：每天 1500→1000、每小时 150→120；警告后降强度：250／40（6 个整小时 240 次，第 7 小时再 10 次到 250）。
+@pytest.mark.real_limits   # 12-03 BOSS 第 1 级页面操作的真实值 60／350
+def test_action_budget_stops_the_day_and_resets_next_day(tmp_path,monkeypatch):
+ monkeypatch.setattr('cloakup.account_execution.BOSS_TEMP_LIMITS',None)   # 12-03 当天临时放宽另有用例
+ # 11-28 外挂警告加固：每天 1500→1000、每小时 150→120；警告后降强度：250／40；12-03 BOSS 回复积压，管理员提到 350／60（5 个整小时 300 次，第 6 小时再 50 次到 350）。
  from cloakup.account_execution import ActionBudgetExhausted
  logs=[];monkeypatch.setattr('cloakup.logbook.log',lambda category,**fields:logs.append((category,fields)))
  a=AccountExecution(Database(tmp_path))
  for hour in range(9):
-  for i in range(min(40,250-hour*40)):a.spend_action('click',now=_at('2026-11-27 %02d:00'%(9+hour))+i)
+  for i in range(max(0,min(60,350-hour*60))):a.spend_action('click',now=_at('2026-11-27 %02d:00'%(9+hour))+i)
  state=a.action_budget(now=_at('2026-11-27 19:30'))
- assert state['day_used']==250 and state['exhausted']=='day' and state['next_at']==_at('2026-11-28 00:00')
+ assert state['day_used']==350 and state['exhausted']=='day' and state['next_at']==_at('2026-11-28 00:00')
  with pytest.raises(ActionBudgetExhausted) as err:a.spend_action('click',now=_at('2026-11-27 19:31'))
  assert err.value.scope=='day' and '今天的页面操作已达上限' in str(err.value)
  nxt=a.action_budget(now=_at('2026-11-28 09:00'))
@@ -674,6 +677,42 @@ async def test_first_contact_batch_waits_for_page_budget_headroom(tmp_path,monke
  assert env.attempts==[] and env.synced and ACTION_HEADROOM in asked and ACTION_HEADROOM>=10
 
 
+async def test_first_contact_batch_keeps_an_inbox_reserve_12_03(tmp_path,monkeypatch):
+ # 12-03 现场：10 点这一小时一批首聊用掉 28 次页面操作，收件剩下几次就到顶，BOSS 来信积压。管理员选定回复优先：
+ # 开一批首聊前，本小时和今天剩下的页面操作至少要有 ACTION_HEADROOM + OUTREACH_INBOX_RESERVE 次，给下一轮收件留出余量。
+ from cloakup import autopilot as ap
+ from cloakup.account_execution import ACTION_HEADROOM
+ asked=[]
+ monkeypatch.setattr(AccountExecution,'budget_headroom',lambda self,need,now=None:asked.append(need) or need<=ACTION_HEADROOM)
+ env=_outreach_env(tmp_path,monkeypatch,[('t1',[_job('a')],4)],[3])
+ await env.run()
+ assert ap.OUTREACH_INBOX_RESERVE>=20 and ACTION_HEADROOM+ap.OUTREACH_INBOX_RESERVE in asked and env.attempts==[] and env.synced
+
+
+async def test_no_first_contact_while_inbox_waits_for_page_budget_12_03(tmp_path,monkeypatch):
+ # 12-03 管理员：回复优先。这一轮有岗位的收件因页面操作预算没读成（收件暂缓），本轮不开首聊批次，先等预算恢复把来信处理完。
+ from cloakup import autopilot as ap
+ from cloakup.account_execution import ActionBudgetExhausted
+ env=_outreach_env(tmp_path,monkeypatch,[('t1',[_job('a')],4)],[3])
+ async def sync(manager,job,session,case):env.synced.append(case['id']);raise ActionBudgetExhausted('hour',env.clock[0]+10)
+ monkeypatch.setattr(ap,'sync_and_follow',sync)
+ await env.run()
+ assert env.synced and env.attempts==[] and any('先处理来信' in e for e in env.events)
+
+
+async def test_no_first_contact_while_a_reply_is_unanswered_12_03(tmp_path,monkeypatch):
+ # 12-03 14:03 现场：重启后的只读轮读完收件（只读不回），接着就开了首聊，22 位的来信还没回。管理员选定回复优先：有来信没回就先不首聊。
+ from cloakup import autopilot as ap
+ env=_outreach_env(tmp_path,monkeypatch,[('t1',[_job('a')],4)],[3])
+ env.cases['a']['candidates']['p1']={'id':'p1','status':'replied','outbox':[],'inbox':[{'external_id':'m1','text':'请问工作地点在哪？'}]}
+ await env.run()
+ assert env.synced and env.attempts==[] and any('先回复，本轮不新增开聊' in e for e in env.events)
+ # 正在暂缓（等重试）的来信不挡首聊；回过了也不挡。
+ env.restart();env.cases['a']['candidates']['p1']['decision_wait_until']=env.clock[0]+10**9
+ await env.run();assert env.attempts
+ assert not ap._reply_backlog(NS(cases=NS(load=lambda cid:{'candidates':{'p':{'status':'replied','inbox':[{'external_id':'m1','text':'x'}],'handled_reply_id':'m1'}}})),['a'])
+
+
 async def test_one_list_round_per_cycle_merges_every_jobs_reveal_targets(tmp_path,monkeypatch):
  # 11-28 诊断：4 个岗位各扫一遍同一份列表。执行器每轮开始合并各岗位要滚出来的会话，开一轮共用的列表读取；本轮结束即作废。
  from cloakup import autopilot as ap, boss_chat
@@ -704,6 +743,23 @@ def test_hard_risk_notice_holds_outreach_on_the_resume_day_and_the_next_day(tmp_
  assert not risk_notice_holds_outreach(m,_shanghai('2026-11-30 09:00'))
  m['platform_risk']['level']='general'
  assert not risk_notice_holds_outreach(m,_shanghai('2026-11-29 09:00'))
+
+
+def test_admin_waives_the_second_hard_risk_hold_day_only_on_that_day_12_03(tmp_path,monkeypatch):
+ # 12-03 管理员：BOSS 11-28“外挂”硬风控、12-02 恢复，按规则 12-02、12-03 都不首聊；管理员决定 12-03 破例开首聊。
+ # 只免“次日”这一天：恢复当天照样不首聊，别的日子、一般风控不受影响；破例的日子写在 HARD_RISK_SECOND_DAY_WAIVED 里，过了就无效。
+ import cloakup.autopilot as ap
+ a=AccountExecution(Database(tmp_path))
+ m=_risk_member(a,_shanghai('2026-11-28 23:02'),_shanghai('2026-12-02 09:00'));m['platform_risk']={**m['platform_risk'],'text':'外挂','level':'hard'}
+ assert ap.HARD_RISK_SECOND_DAY_WAIVED==('2026-12-03',)
+ assert ap.risk_notice_holds_outreach(m,_shanghai('2026-12-02 15:00'))   # 恢复当天不免
+ assert not ap.risk_notice_holds_outreach(m,_shanghai('2026-12-03 10:00')) and ap.risk_hold_waived(m,_shanghai('2026-12-03 10:00'))
+ monkeypatch.setattr(ap,'HARD_RISK_SECOND_DAY_WAIVED',())
+ assert ap.risk_notice_holds_outreach(m,_shanghai('2026-12-03 10:00')) and not ap.risk_hold_waived(m,_shanghai('2026-12-03 10:00'))
+ # 另一次硬风控的次日不在破例名单里：照旧不首聊。
+ monkeypatch.setattr(ap,'HARD_RISK_SECOND_DAY_WAIVED',('2026-12-03',))
+ m2=_risk_member(a,_shanghai('2026-12-05 10:00'),_shanghai('2026-12-09 10:00'));m2['platform_risk']={**m2['platform_risk'],'text':'外挂','level':'hard'}
+ assert ap.risk_notice_holds_outreach(m2,_shanghai('2026-12-10 10:00')) and not ap.risk_hold_waived(m2,_shanghai('2026-12-10 10:00'))
 
 
 def test_inbox_poll_interval_has_a_floor_of_twenty_minutes():
@@ -1204,13 +1260,15 @@ def test_liepin_page_budget_follows_level(tmp_path, monkeypatch):
 
 
 @pytest.mark.real_limits
-def test_boss_page_budget_ignores_levels(tmp_path):
-    # 12-02 第 3b 批：BOSS 没有级别表，猎聘升到最高级也不影响 BOSS 的 40／250、整页跳转 6。
+@pytest.mark.real_limits   # 12-03 BOSS 第 1 级页面操作的真实值 60／350
+def test_boss_page_budget_ignores_liepin_levels(tmp_path, monkeypatch):
+    monkeypatch.setattr('cloakup.account_execution.BOSS_TEMP_LIMITS', None)   # 12-03 当天临时放宽另有用例
+    # 12-02 第 3b 批：猎聘升到最高级也不影响 BOSS。12-03 起 BOSS 有自己的级别，第 1 级页面操作 60／350（管理员为回复积压提高）、整页跳转 6。
     from cloakup import account_execution as ae
     db = Database(tmp_path / 'db.sqlite'); db.put('outreach_level', 'liepin', {'id': 'liepin', 'level': 5})
-    assert ae.action_limits('boss:default', db=db) == (40, 250) and ae.action_limits(db=db) == (40, 250) and ae.navigation_limit('boss:default', db=db) == 6
+    assert ae.action_limits('boss:default', db=db) == (60, 350) and ae.action_limits(db=db) == (60, 350) and ae.navigation_limit('boss:default', db=db) == 6
     budget = AccountExecution(db).action_budget()
-    assert (budget['hour_limit'], budget['day_limit'], budget['navigate_limit']) == (40, 250, 6)
+    assert (budget['hour_limit'], budget['day_limit'], budget['navigate_limit']) == (60, 350, 6)
 
 
 @pytest.mark.real_limits

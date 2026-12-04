@@ -1482,3 +1482,33 @@ def test_two_day_unknown_streak_at_the_lowest_level_generates_its_own_todo(tmp_p
     assert [x['status'] for x in todos()]==['resolved']
     # from == to 只在第 1 级成立；别的同级记录不合法，不出待办。
     db.put('outreach_level','liepin',{'id':'liepin','level':2,'demoted':{'day':'2026-12-09','from':2,'to':2}});assert [x for x in todos() if x['status']=='pending']==[]
+
+
+def test_launcher_halted_todo_opens_and_closes(tmp_path):
+    # 12-03 Windows 本机迁移 Task 3：启动器 1 小时内满 5 次停止自动重启，写 <--root>/launcher/halted.json；工作台重新运行后连续运行满 10 分钟启动器才删掉它。
+    import json
+    from datetime import datetime
+    from cloakup.daily_report import report_timezone
+    marker=tmp_path/'launcher'/'halted.json';marker.parent.mkdir();at=1764748800.0
+    marker.write_text(json.dumps({'at':at,'restarts':5,'last_exit':1}))
+    store=AttentionStore(Database(tmp_path),root=tmp_path)
+    [todo]=[t for t in store.reconcile([],[]) if t['kind']=='launcher_halted']
+    day=datetime.fromtimestamp(at,report_timezone()).date().isoformat()
+    assert todo['status']=='pending' and not todo['manual_close']
+    assert '1 小时内意外退出 5 次' in todo['detail'] and 'data/logs/error-'+day+'.jsonl' in todo['detail'] and 'cloakup-workbench' in todo['detail']
+    marker.unlink()
+    [closed]=[t for t in store.reconcile([],[]) if t['kind']=='launcher_halted']
+    assert closed['status']=='resolved' and closed['auto_resolved']
+
+
+def test_launcher_marker_ignored_without_root(tmp_path):
+    marker=tmp_path/'launcher'/'halted.json';marker.parent.mkdir();marker.write_text('{"at":1,"restarts":5,"last_exit":1}')
+    assert not [t for t in AttentionStore(Database(tmp_path)).reconcile([],[]) if t['kind']=='launcher_halted']
+
+
+def test_workbench_gives_attention_its_root(tmp_path):
+    # 启动器写在 --root 下的 launcher/halted.json，工作台的待办要从同一个目录读。
+    from cloakup.workbench import Workbench
+    m=Workbench(tmp_path)
+    try:assert m.attention.root==tmp_path.resolve()
+    finally:m.close()

@@ -161,7 +161,7 @@ def _auto(monkeypatch):
 
 async def test_manual_phase_hands_first_contact_to_admin_without_clicking(liepin_env):
     from cloakup import daily_report, liepin_contact
-    env = liepin_env;assert liepin_contact.LIEPIN_FIRST_CONTACT_AUTO is False and liepin_contact.ADMIN_PENDING_DAYS == 7 and liepin_contact.MANUAL_DAILY == 1
+    env = liepin_env;assert liepin_contact.LIEPIN_FIRST_CONTACT_AUTO is False and liepin_contact.ADMIN_PENDING_DAYS == 7 and liepin_contact.MANUAL_DAILY == 5
     out = await ap.first_contact(env.m, env.job, env.session, env.case())
     [(person, msg)] = _first_contacts(env)
     assert out == 'handed_to_admin' and msg['status'] == 'admin_pending' and msg['text'] == GREETING and abs(msg['admin_pending_at'] - time.time()) < 5
@@ -176,8 +176,12 @@ async def test_manual_phase_hands_first_contact_to_admin_without_clicking(liepin
     assert person['profile']['display_name'] in event and daily_report._classify({'kind': 'step', 'message': event}) == ('first_contact_admin', 'manual')
 
 
-async def test_manual_phase_allows_one_handoff_per_day(liepin_env):
+async def test_manual_phase_hands_out_one_at_a_time_up_to_the_daily_count(liepin_env, monkeypatch):
+    # 12-03 管理员：猎聘不能只盯一个人。人工阶段每天最多交出 MANUAL_DAILY（5）位，一次一位：有一条在等管理员代点就不开批；
+    # 管理员代点的已被系统对上（matched）不再挡后面的交出。这里把每天条数钉成 1，看“当天交满”这一条规则。
     from cloakup import liepin_contact
+    assert liepin_contact.MANUAL_DAILY == 5
+    monkeypatch.setattr(liepin_contact, 'MANUAL_DAILY', 1)
     env = liepin_env
     assert await env.contact() == 'handed_to_admin' and env.seen.lists == 1
     # 第二次：入口就返回，不进找人页、不打开详情、不问模型。
@@ -188,9 +192,9 @@ async def test_manual_phase_allows_one_handoff_per_day(liepin_env):
     assert liepin_contact.manual_hold(env.store) == 'handed_today' and await env.contact() == 'blocked'
     msg['admin_pending_at'] -= 86400;env.store.save(case)
     assert liepin_contact.manual_hold(env.store) is None
-    # 还在等管理员的（哪天交出的都算）、管理员代点已被系统对上的（开关改自动之前）都不再开批。
+    # 还在等管理员的（哪天交出的都算）不再开批；管理员代点已被系统对上的（12-03 起）不挡。
     msg['status'] = 'admin_pending';env.store.save(case);assert liepin_contact.manual_hold(env.store) == 'pending'
-    msg.update(status='sent', approval_actor='admin_on_behalf');env.store.save(case);assert liepin_contact.manual_hold(env.store) == 'matched'
+    msg.update(status='sent', approval_actor='admin_on_behalf');env.store.save(case);assert liepin_contact.manual_hold(env.store) is None
     # 作废的那一位之后不再联系：放开后看的是下一位。
     msg['status'] = 'expired';env.store.save(case)
     assert await env.contact() == 'handed_to_admin' and env.seen.profiles == ['res0000', 'res0001']
@@ -359,9 +363,33 @@ def test_rehearsal_hint_when_the_recorded_greeting_is_not_on_the_platform():
     assert ap._rehearsal_greeting_hint(case, None) == '' == ap._rehearsal_greeting_hint({'job': {'label': 'x'}}, {'selected': 'a', 'by_job': {}})
 
 
-async def test_dismissed_admin_handoff_is_skipped_afterwards(liepin_env):
-    # 12-02 Task 5 fix round 1（复核 Minor 2）：管理员决定不联系、写说明关闭待办 → 安全点把记录作废，不再挡 7 天；当天仍只交一条，隔天交的是下一位。
+async def test_manual_phase_five_handoffs_a_day_12_03(liepin_env):
+    # 12-03 管理员：人工阶段每天最多交出 5 位，一次一位。前一位管理员代点、系统对上之后交下一位；当天交满 5 位后不再开批。
+    import copy
     from cloakup import liepin_contact
+    env = liepin_env
+    for _n in range(2):
+        assert liepin_contact.manual_hold(env.store) is None and await env.contact() == 'handed_to_admin'
+        assert liepin_contact.manual_hold(env.store) == 'pending' and await env.contact() == 'blocked'
+        case = env.case()
+        for p in case['candidates'].values():
+            for m in p['outbox']:
+                if m.get('status') == 'admin_pending':m.update(status='sent', approval_actor='admin_on_behalf')
+        env.store.save(case)
+    assert env.seen.profiles[:2] == ['res0000', 'res0001']
+    # 当天再交出 3 位（都已对上）：合计 5 位，今天不再开批。
+    case = env.case();[person] = [p for p in case['candidates'].values() if p['outbox']][:1]
+    for k in range(3):
+        extra = copy.deepcopy(person);extra['id'] = f'extra{k}';extra['outbox'] = [{**copy.deepcopy(person['outbox'][0]), 'id': f'm{k}'}]
+        case['candidates'][extra['id']] = extra
+    env.store.save(case)
+    assert liepin_contact.manual_hold(env.store) == 'handed_today' and await env.contact() == 'blocked'
+
+
+async def test_dismissed_admin_handoff_is_skipped_afterwards(liepin_env, monkeypatch):
+    # 12-02 Task 5 fix round 1（复核 Minor 2）：管理员决定不联系、写说明关闭待办 → 安全点把记录作废，不再挡 7 天；当天交满后不再交，隔天交的是下一位。
+    from cloakup import liepin_contact
+    monkeypatch.setattr(liepin_contact, 'MANUAL_DAILY', 1)   # 12-03 起每天 5 位；这里看“当天交满”
     from cloakup.attention import AttentionStore
     env = liepin_env;s = AttentionStore(env.db)
     assert await env.contact() == 'handed_to_admin'
@@ -433,7 +461,8 @@ async def test_admin_handoff_is_matched_in_the_initiated_tab_and_the_todo_closes
     # 计数：当天、当小时各 1 次；与系统发出的分得开（Task 7 的级别评估只数 automation）。
     assert ap.daily_attempts(env.store, 'first_contact', platform='liepin') == 1 == job_quota.hour_attempts(env.store, time.time(), platform='liepin')
     assert ap.daily_attempts(env.store, 'first_contact', platform='boss') == 0 and ap._automated_first_contact(msg) and msg['approval_actor'] != 'automation'
-    assert liepin_contact.manual_hold(env.store) == 'matched' and await env.contact() == 'blocked' and _ledger_rows(env.db) == 0
+    # 12-03 管理员：对上之后不再挡，人工阶段可以接着交下一位（当天不超过 MANUAL_DAILY）。
+    assert liepin_contact.manual_hold(env.store) is None and _ledger_rows(env.db) == 0
     # 追聊：这条会话归系统，代点的首聊与系统发出的一样是追聊的起点（不再是 no_verified_send）。
     assert followup.evaluate(env.case(), person, platform='liepin')['state'] not in ('no_verified_send', 'closed', 'disabled')
 
@@ -500,12 +529,12 @@ async def test_no_evaluation_while_first_contact_is_manual(liepin_runner, monkey
     assert env.db.get('outreach_level', 'liepin') == before and env.db.revision('outreach_level', 'liepin') == revision and not [e for e in env.seen.events if '首聊额度' in e]
 
 
-def test_boss_has_no_level_evaluation(liepin_runner):
-    env = liepin_runner;job = {'id': 'r1'}
-    class NoDb:
-        def __getattr__(self, name): raise AssertionError('BOSS 不该为级别读写库：' + name)
-    assert ap.evaluate_outreach_level(NS(db=NoDb()), job, ap.adapter_for('boss'), now=D2) is None and job == {'id': 'r1'}
-    with pytest.raises(FileNotFoundError): env.db.get('outreach_level', 'boss')
+def test_boss_level_is_evaluated_and_liepin_waits_for_automatic_first_contact(monkeypatch):
+    # 12-03 管理员：BOSS 首聊分级快升 8 → 12 → 20，BOSS 一直评级；猎聘仍在人工阶段（LIEPIN_FIRST_CONTACT_AUTO=False）时不评。没有级别表的平台不评。
+    from cloakup import liepin_contact
+    assert ap._level_evaluated('boss') is True and ap._level_evaluated('other') is False
+    monkeypatch.setattr(liepin_contact, 'LIEPIN_FIRST_CONTACT_AUTO', False);assert ap._level_evaluated('liepin') is False
+    monkeypatch.setattr(liepin_contact, 'LIEPIN_FIRST_CONTACT_AUTO', True);assert ap._level_evaluated('liepin') is True
 
 
 def test_day_facts_count_only_system_first_contacts_of_that_day(liepin_runner):
@@ -665,3 +694,44 @@ async def test_detail_tab_is_closed_when_the_contact_decision_is_held_12_02(liep
     monkeypatch.setattr(decision_runtime, 'initial_contact_decision', held)
     assert await env.contact() == 'blocked'
     assert env.seen.detail_closes == 1 and env.session._boss_recommend_detail is None and env.seen.claims == []
+
+
+def test_reply_due_marks_unhandled_incoming_ahead_of_follow_ups_12_03():
+    # 12-03 现场：BOSS 22 位候选人的最新来信没处理过（读过一次后不再是“新未读”），每轮预算都先花在追聊上。
+    # 打开会话的顺序里，“有来信还没回”（与 decision_runtime 判断新来信同一口径）排在追聊等其他事之前。
+    due = {'status': 'replied', 'inbox': [{'external_id': 'm1', 'text': '请问工作地点在哪？'}], 'handled_reply_id': None}
+    handled = {**due, 'handled_reply_id': 'm1'}
+    assert ap._reply_due(due) and not ap._reply_due(handled) and not ap._reply_due(None)
+    assert not ap._reply_due({**due, 'status': 'do_not_contact'}) and not ap._reply_due({**due, 'alias_of': 'x'})
+    assert not ap._reply_due({'status': 'waiting_reply', 'inbox': []})
+    import inspect
+    src = inspect.getsource(ap.sync_and_follow)
+    assert "not row.get('unread',False),not _reply_due(person,P.platform),not needs" in src
+
+
+def test_unanswered_replies_are_revealed_from_the_virtual_list_12_03():
+    # 12-03 现场：BOSS 21 位的来信没回，会话被后来的消息挤出沟通列表可视区；系统每轮只滚出简历申请、待核验、到期复核的会话，看不到它们。
+    # 有来信没回、下一步要写回复的会话也滚出来，来信最早的先，每轮最多 REPLY_REVEAL_PER_ROUND 条；已处理、在暂缓、交给人的不滚。
+    import time as _t
+    def person(i, **kw):
+        return {'id': f'p{i}', 'status': 'replied', 'outbox': [], 'conversation': {'chat_id': f'{i}-0', 'receiver': f'候选人{i}', 'job_title': '测试职位A'},
+                'inbox': [{'external_id': f'm{i}', 'text': '请问工作地点在哪？', 'observed_at': _t.time() - 3600 * (10 - i)}], **kw}
+    people = {f'p{i}': person(i) for i in range(7)}
+    people['p0']['handled_reply_id'] = 'm0'
+    people['p1']['decision_wait_until'] = _t.time() + 3600
+    case = {'id': 'c', 'candidates': people, 'execution': {}}
+    m = NS(cases=NS(load=lambda cid: case), account_execution=NS())
+    _, _, reveal = ap.reveal_targets(m, {'id': 'job'}, case)
+    assert reveal == ['2-0', '3-0', '4-0', '5-0', '6-0'][:ap.REPLY_REVEAL_PER_ROUND] and ap.REPLY_REVEAL_PER_ROUND == 5
+
+
+def test_read_only_round_opens_only_what_it_must_verify_12_03():
+    # 12-03 16:00 现场：重启后的只读轮次把 39 个会话逐个点开（含要回复的来信），一轮耗掉 80 次页面操作、一条没回。
+    # 可写平台的只读轮次不打开只为回复来信、追聊才要开的会话；同步历史、新未读、核验类照旧。只读接入的平台照旧读。
+    assert ap._read_only_skip(['来信待处理'], True) and ap._read_only_skip(['来信待处理', '追聊到期'], True)
+    assert not ap._read_only_skip(['新未读', '追聊到期'], True) and not ap._read_only_skip(['列表摘要变化'], True)
+    assert not ap._read_only_skip(['来信待处理', '原会话核验'], True) and not ap._read_only_skip(['资料或回执待核验'], True)
+    assert not ap._read_only_skip(['同意接收简历'], True) and not ap._read_only_skip(['来信待处理'], False)
+    assert not ap._read_only_skip(['来信待处理'], True, writes_enabled=False)
+    import inspect
+    assert "if _read_only_skip(reasons,job['params'].get('read_only'),P.writes_enabled):continue" in inspect.getsource(ap.sync_and_follow)

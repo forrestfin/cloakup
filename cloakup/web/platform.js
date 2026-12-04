@@ -213,7 +213,7 @@ const REPLY_ONLY_TEXT='只回复候选人主动发起的会话（新招呼）：
 function taskPlatform(t){return ({boss_sourcing:'boss',liepin_sourcing:'liepin'})[t?.config?.engine]||null;}
 // 服务端没给开关时（旧状态）BOSS 按可写可首聊、其他平台按只读，与开关下发前一致。
 // 12-02 第 3b 批 Task 8：放开首聊但还在人工阶段的平台（服务端 first_contact_manual，猎聘上线时的状态）标“首聊人工阶段”；BOSS 没有这一项。
-const MANUAL_FIRST_TEXT='首聊在人工阶段：系统找人、逐条核对后不点击，交给管理员亲手打招呼（每天至多 1 位）；回复、跟进与索要简历照常';
+const MANUAL_FIRST_TEXT='首聊在人工阶段：系统找人、逐条核对后不点击，交给管理员亲手打招呼（一次一位，每天至多 5 位）；回复、跟进与索要简历照常';
 function platformMode(platform){const f=state.platforms?.[platform];return f?{writes:!!f.writes_enabled,outreach:!!f.writes_enabled&&!!f.outreach_enabled,manual:!!f.writes_enabled&&!!f.outreach_enabled&&!!f.first_contact_manual}:{writes:platform==='boss',outreach:platform==='boss',manual:false};}
 function platformReadonly(platform){return !!platform&&!platformMode(platform).writes;}
 function platformModeText(platform){if(!platform)return '';const m=platformMode(platform);return !m.writes?READONLY_TEXT:!m.outreach?REPLY_ONLY_TEXT:m.manual?MANUAL_FIRST_TEXT:'';}

@@ -1,5 +1,6 @@
 """Persistent operator inbox; reminders never authorize candidate sends."""
-import copy,hashlib,threading,time,re
+import copy,hashlib,json,threading,time,re
+from pathlib import Path
 from .autonomy import intent_labels,day_key
 from .access import risk_record_level
 from .faq import question_topic
@@ -117,7 +118,7 @@ def label_platform_todos(desired,members,cases,runs,errands):
         if isinstance(item.get('detail'),str):item['detail']=item['detail'].replace('BOSS',label)
 
 
-AUTO_CLOSE_ONLY=('schedule_never_runs','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift',
+AUTO_CLOSE_ONLY=('schedule_never_runs','launcher_halted','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift',
                  # 12-02 猎聘第 3b 批 Task 5：招呼语含联系方式的待办只随岗位话术改好关闭。fix round 1：代点待办、开聊弹窗对不上的待办可以写说明手动关闭
                  # （分别是决定不联系这一位、让下一批在页面上重新核对；执行器在安全点照此处理记录）。
                  'liepin_greeting_contact')
@@ -182,7 +183,8 @@ def _page_check_note(db,member,runs):
 
 
 class AttentionStore:
-    def __init__(self,db):self.db=db;self._lock=threading.RLock()
+    # root：工作台的 --root 目录（Windows 启动器在其下写 launcher/halted.json）；没给就不看启动器状态。
+    def __init__(self,db,root=None):self.db=db;self.root=Path(root) if root else None;self._lock=threading.RLock()
     def reconcile(self,runs,cases):
         # 状态快照在工作线程里算，执行器也会在事件循环上对账：串行化，避免同一条待办被两边各建一次。
         with self._lock:return self._reconcile(runs,cases)
@@ -605,7 +607,7 @@ class AttentionStore:
                     '已做：今天不再操作页面，收件、回复和首聊都停下，任务保持运行，下一个执行时段（工作日）开始后自动继续；今天没处理完的来信顺延到那时。登录、验证和风险提示的检查不受影响。'
                     '需要：一般不需要处理；如果今天的操作量明显异常（例如来信不多却很早用满），请看一下日报。此待办过了今天自动关闭。',**({} if boss else {'platform':A.platform}))
         # 12-02 猎聘第 3b 批 Task 7 修正轮 1（设计 6.3）：连续两天回执不明、首聊级别退了一级（级别文档的 demoted，outreach_level.evaluate 记）。
-        # 管理员核对后写说明关闭；级别下一次变化（升级、风险回退、管理员调低）时记录清掉，待办自动关闭。只有有级别表的平台（猎聘）会有，由 label_platform_todos 标上【猎聘】。
+        # 管理员核对后写说明关闭；级别下一次变化（升级、风险回退、管理员调低）时记录清掉，待办自动关闭。只有有级别表的平台会有（猎聘；12-03 起 BOSS 也有），猎聘的由 label_platform_todos 标上【猎聘】。
         from . import outreach_level
         from .sourcing_platform import adapter_for as level_adapter,has_adapter as level_has_adapter
         for platform,table in outreach_level.LEVELS.items():
@@ -618,7 +620,7 @@ class AttentionStore:
             if not isinstance(day,str) or not day or any(not isinstance(v,int) or isinstance(v,bool) or not 1<=v<=len(table) for v in (was,now_level)) or now_level>was or (now_level==was and was!=1):continue
             label=(level_adapter(platform).label if level_has_adapter(platform) else '') or platform
             happened=f'{label}连续两天有多条招呼拿不到回执（到 {day} 为止的两个执行日，系统发出的首聊各有超过 1 条回执不明）。'
-            need=f'需要：请在{label}“我发起的”里核对这些会话是否真的发出；确认无碍后写一句说明关闭本待办。'
+            need=f'需要：请在{label}'+('“我发起的”' if platform=='liepin' else '沟通列表')+'里核对这些会话是否真的发出；确认无碍后写一句说明关闭本待办。'
             if now_level==was:
                 # 12-02 终审 L1：同一段逐日连续的不明只留一条待办（key 用这一段的起始日 since）；第 1 级只有升级会清掉记录，锁定时不会升级，说清楚。
                 since=demoted.get('since') if isinstance(demoted.get('since'),str) and demoted.get('since') else day
@@ -884,6 +886,20 @@ class AttentionStore:
                         add('question:'+case['id']+':'+c['id']+':'+last['external_id'],'question','候选人问题需顾问确认','请在沟通记录中查看原问题，补充已确认的岗位事实或由顾问接续；系统不会猜测具体条件。',planning_request_id=feedback['id'] if feedback else None,question=last.get('text',''),reply_id=last['external_id'],topic=question_topic(last.get('text','')),**refs)
                 # 已取得简历后转顾问接续属于正常流程：简历已由飞书简历群交付，不再生成“待顾问接续”待办，也不推送给管理员。
                 # 候选人上的 handoff 标记保留，用于阻止后续追聊；异常（发送失败、问题待答等）仍照常生成待办。
+        # 12-03 Windows 本机迁移 Task 3：启动器 1 小时内满 5 次意外退出后停止自动重启（scripts/windows_run.py 写 halted.json），
+        # 标记在就出待办，不在就自动关闭（管理员手动重启后，启动器等工作台连续运行满 10 分钟才删掉标记）。
+        from datetime import datetime
+        from .daily_report import report_timezone
+        halted=self.root/'launcher'/'halted.json' if self.root else None
+        if halted and halted.exists():
+            try:info=json.loads(halted.read_text(encoding='utf-8'))
+            except (OSError,ValueError):info={}
+            info=info if isinstance(info,dict) else {}
+            at=info.get('at') if isinstance(info.get('at'),(int,float)) else None
+            day=datetime.fromtimestamp(at,report_timezone()).date().isoformat() if at else datetime.now(report_timezone()).date().isoformat()
+            add('launcher_halted:'+str(at),'launcher_halted','工作台多次意外退出，启动器已停止自动重启',
+                '工作台 1 小时内意外退出 '+str(info.get('restarts','多'))+' 次（最近一次退出码 '+str(info.get('last_exit','未知'))+'），启动器已停止自动重启，期间没有操作网站。'
+                '请查看 data/logs/error-'+day+'.jsonl（以及同日的 data/logs/workbench-console-'+day+'.log）找到原因，处理后在任务计划程序里手动运行 cloakup-workbench；重新运行后工作台连续正常运行约 10 分钟，此待办自动关闭。')
         label_platform_todos(desired,members,cases,runs,errands)
         for item in desired.values():
             if item['kind']=='question':

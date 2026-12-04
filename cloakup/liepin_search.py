@@ -226,6 +226,11 @@ async def _click(session, page, path, chain, *, kind='click', expect_row=None, r
     await session._act(kind, go)
 
 
+async def _escape(session, page):
+    """按一次 Esc（计入页面操作预算）：只收起浮层或弹窗，不点任何按钮。12-03 起开聊后的推荐窗认不出 × 时也用它。"""
+    await session._act('key', lambda: page.keyboard.press('Escape'))
+
+
 async def _fill(session, page, path, chain, text):
     loc, _ = await _resolve(page, path, chain)
     await session._act('type', lambda: loc.fill(text, timeout=20000))  # 浏览器的 fill 已拟人化：先清空，再逐键输入
@@ -309,7 +314,14 @@ async def _scoped(session, page, box, field, cond, skipped):
     current = await _read(page, SEARCH_PATH, '((document.querySelector(' + json.dumps(selector(box) + ' ' + selector('search.box_scope_value')) + ')||{}).innerText||"").trim()')
     if current != scope and not await _choose(session, page, [(box, None), ('search.box_scope', None)], scope):skipped.append(field + '_scope')
     await _fill(session, page, SEARCH_PATH, [(box, None), ('search.box_input', None)], ' '.join(words))
-    await _click(session, page, SEARCH_PATH, [(box, None), ('search.box_submit', None)])
+    try:await _click(session, page, SEARCH_PATH, [(box, None), ('search.box_submit', None)])
+    except Exception as exc:
+        # 12-03 13:33 现场：输完后条件框没展开，“确定”不可见，点击 15 秒超时、执行器出错暂停。只跳过这一项（按一次 Esc 收起、记下），其余条件照常搜索。
+        if type(exc).__name__ != 'TimeoutError':raise
+        log('state', type='liepin_search', step='box_submit_hidden', field=field)
+        await session._act('key', lambda: page.keyboard.press('Escape'));await _pause(.5, .2, 1.5)
+        skipped.append(field)
+        return
     await _pause()
 
 

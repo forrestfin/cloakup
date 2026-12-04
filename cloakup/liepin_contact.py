@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 
 from . import liepin_chat, liepin_jobs, liepin_readonly
 from .account_execution import ActionBudgetExhausted
-from .liepin_search import RESUME_PATH, WAIT_READS, _click, _item, _on, _pause, _read, _res_id, _until
+from .liepin_search import RESUME_PATH, WAIT_READS, _click, _escape, _item, _on, _pause, _read, _res_id, _until
 from .liepin_selectors import (CONTACT_CONTINUE, CONTACT_DIALOG_TITLE, CONTACT_FORBIDDEN, CONTACT_NEVER_CLICK_WORDS, CONTACT_RECOMMEND_TITLE_HEAD, CONTACT_RECOMMEND_TITLE_PART, CONTACT_SENT_TOAST,
                                CONTACT_START, CONTACT_SUBMIT, REGISTRY, inject)
 from .logbook import log
@@ -54,14 +54,16 @@ DIALOG_MISSING = '点' + START + '后没有出现选择职位的窗口，消息�
 MISMATCH_TEXT = {'job': '猎聘开聊弹窗里找不到岗位绑定的职位（或不唯一）', 'greeting': '猎聘上的打招呼语与岗位记录不一致（找不到全等且唯一的一条）', 'verify': '猎聘开聊弹窗里选好后复核不一致'}
 # 12-02 第 3b 批 Task 5（设计 4.3）：首聊先人工一次。开关为 False（上线时的状态）时系统不点任何按钮：autopilot.first_contact 在 Harness 决定联系后只记一条
 # admin_pending 的首聊记录（不占发送、不授权），attention.reconcile 生成待办请管理员亲手打一次招呼。维护方核对页面无误后把开关改为 True（代码改动，走重建与验收）。
-LIEPIN_FIRST_CONTACT_AUTO = False
+# 12-03 管理员：转自动（开聊弹窗的打招呼语、开聊按钮已按 12-02 采到的真实页面改好；职位下拉选项和推荐窗仍是合成写法，对不上时停下不发）。
+LIEPIN_FIRST_CONTACT_AUTO = True
 # 12-02 Task 8 修正轮 1：人工阶段的第二道闸。适配放开首聊（outreach_enabled）后，开关关着时既建不出开聊对象（liepin_search._contact），
 # contact_once 也在第一句拒绝；都在调用时读上面的开关。
 MANUAL_PHASE = '猎聘首聊仍在人工阶段，系统没有点击任何按钮'
 # 管理员这么多天没处理：待办关闭、记录作废（expired），这位不再联系。
 ADMIN_PENDING_DAYS = 7
-# 人工阶段每天最多交给管理员几条（只能调小）；交出后当天不再开批。
-MANUAL_DAILY = 1
+# 人工阶段每天最多交给管理员几条（只能调小）；一次只交一条，前一条管理员代点并被系统对上（或作废）后才交下一条。
+# 12-03 管理员：猎聘不能只盯一个人，1 → 5（与第 1 级每天首聊数相同）。
+MANUAL_DAILY = 5
 # 自动阶段一次开聊最多的页面点击数（开聊按钮、打开下拉、选职位、选打招呼语、立即开聊、关推荐窗）：占位前本小时和今天都要剩这么多，免得点到一半被预算拦下。只能调大。
 ACTION_NEED = 6
 
@@ -108,13 +110,15 @@ _SHAPE = inject(r'''(()=>{''' + _BASE_JS + r'''
 SHAPE_JS = _SHAPE.replace('__GUARD__', '')
 # 同上，外加登录、验证、风险提示的只读检查。检查会取走一闪而过的风险提示记录，所以只有 _look 用它（读到的一定交给 _check_state）；点击前的当场重认只用 SHAPE_JS。
 STATE_JS = _SHAPE.replace('__GUARD__', ',guard:' + liepin_chat.RECOVERY_GUARD_JS)
-# 开聊弹窗里的内容（第 i 个弹窗还是开聊弹窗才读）：下拉个数与当前显示的职位、各单选项是否与绑定的打招呼语全等及是否选中、底部各按钮是不是可见且文字全等于 SUBMIT。只回是非，不回页面文字。
+# 开聊弹窗里的内容（第 i 个弹窗还是开聊弹窗才读）：下拉个数与当前显示的职位、各打招呼语选项是否与绑定的打招呼语全等及是否选中、开聊按钮是不是可见且文字全等于 SUBMIT。只回是非，不回页面文字。
+# 12-03 按真实弹窗：选中看 li-select-active（旧的 antd 单选写法一并认），文字取 p.lang-text（没有就取整项）。
 DIALOG_JS = inject(r'''((i,id,title,greet)=>{''' + _BASE_JS + _JOB_JS + r'''
  const e=document.querySelectorAll(DLG)[i];if(!e||!vis(e)||kindOf(e)!=='contact')return {open:false};
- const on=x=>/(^|\s)[\w-]*radio-wrapper-checked(\s|$)/.test(x.getAttribute('class')||'')||Array.from(x.querySelectorAll('input[type="radio"]')).some(r=>r.checked===true);
+ const on=x=>/(^|\s)(li-select-active|[\w-]*radio-wrapper-checked)(\s|$)/.test(x.getAttribute('class')||'')||Array.from(x.querySelectorAll('input[type="radio"]')).some(r=>r.checked===true);
+ const said=x=>norm((x.querySelector('.lang-text')||x).innerText);
  const sel=Array.from(e.querySelectorAll('@@contact.job_select@@')).filter(vis);const cur=sel.length===1?Array.from(sel[0].querySelectorAll('@@contact.job_value@@')).filter(vis):[];
  return {open:true,selects:sel.length,job:cur.length===1?jobOf(cur[0]):null,
-  radios:Array.from(e.querySelectorAll('@@contact.greeting@@')).map(x=>({visible:vis(x),match:norm(x.innerText)===greet,checked:on(x)})),
+  radios:Array.from(e.querySelectorAll('@@contact.greeting@@')).map(x=>({visible:vis(x),match:said(x)===greet,checked:on(x)})),
   submit:Array.from(e.querySelectorAll('@@contact.submit@@')).map(x=>vis(x)&&norm(x.innerText)===__SUBMIT__)}})''').replace('__SUBMIT__', json.dumps(SUBMIT, ensure_ascii=False))
 # 展开的下拉里的职位选项（顺序与点击时的定位一致）：各自是否可见、是否带绑定的职位标识、职位名是否全等。
 OPTIONS_JS = inject(r'''((id,title)=>{''' + _BASE_JS + _JOB_JS + r'''
@@ -170,12 +174,39 @@ def _startable(state):
         raise _changed('简历详情页上的开聊按钮不是预期的样子（不是恰好一个可点的开聊按钮），未点击，先放下这一位')
 
 
+_popup_recorded = set()   # 已记过推荐窗骨架的日子（每天至多一次）
+
+
+async def _remember_popup(session):
+    """推荐窗的 × 认不出来时只读记下猎聘各标签页的骨架（liepin_probe：只有标签、类名、界面用词，不含页面文字和属性值），写到 analysis/，每天至多一次。出错只记日志。"""
+    from .autonomy import day_key
+    day = day_key()
+    if day in _popup_recorded:return
+    _popup_recorded.add(day)
+    try:
+        from . import liepin_probe
+        root = getattr(getattr(session, 'manager', None), 'root', None)
+        if root is None:return
+        path = liepin_probe.save_capture(await liepin_probe.capture_tabs(session), root)
+        log('state', type='liepin_contact', step='popup_skeleton_saved', file='analysis/' + path.name)
+    except Exception as exc:
+        log('error', type='liepin_contact', step='popup_skeleton_failed', reason=type(exc).__name__)
+
+
 async def _close(session, page, kind):
     """只点按标题认出的这一种弹窗（kind）自己的 ×：这种弹窗恰好一个、里面恰好一个可见的 × 才点，点击前当场再认一次。返回这种弹窗是否已不在。"""
     hit = _dialogs(await _read(page, RESUME_PATH, SHAPE_JS), kind)
     if not hit:return True
     if len(hit) != 1 or hit[0].get('closes') != 1 or type(hit[0].get('index')) is not int:
-        log('state', type='liepin_contact', step='close_unclear', kind=kind, dialogs=len(hit), closes=hit[0].get('closes'));return False
+        log('state', type='liepin_contact', step='close_unclear', kind=kind, dialogs=len(hit), closes=hit[0].get('closes'))
+        if kind != 'recommend' or len(hit) != 1:return False
+        # 12-03 14:06 第一次自动开聊现场：推荐窗认出来了，里面没有认得的 ×（closes=0）。只读记下页面骨架（补准 × 的定位用），再按一次 Esc 收起；
+        # Esc 不点任何按钮（免费开聊、勾选框永远不碰），收不掉就留着，下次开聊前再试。
+        await _remember_popup(session)
+        await _escape(session, page);await _pause(.6, .3, 1.8)
+        gone = not _dialogs(await _read(page, RESUME_PATH, SHAPE_JS), kind)
+        log('action', type='liepin_contact', step='dialog_escaped', kind=kind, gone=gone)
+        return gone
     index = hit[0]['index']
     async def still():
         if not any(d.get('index') == index for d in _dialogs(await _read(page, RESUME_PATH, SHAPE_JS), kind)):raise _item('要关的弹窗已经变了，未点击')
@@ -445,8 +476,8 @@ def expire_admin_pending(store, now=None, *, cases=None):
 
 def manual_hold(store, day=None, *, cases=None):
     """人工阶段（LIEPIN_FIRST_CONTACT_AUTO=False）是否不再开首聊批次，返回原因或 None；自动阶段总是 None。不碰页面。
-    'pending'：有一条还在等管理员代点；'handed_today'：今天已交出 MANUAL_DAILY 条（不论现在什么状态）；
-    'matched'：管理员代点的已被系统对上（sent）——开关改成自动之前不再生成新的首聊待办，也不开批（设计 4.3）。"""
+    'pending'：有一条还在等管理员代点；'handed_today'：今天已交出 MANUAL_DAILY 条（不论现在什么状态）。
+    12-03 管理员：管理员代点已被系统对上（sent）的不再挡后面的交出（原设计 4.3 对上后就不再开批）。"""
     if LIEPIN_FIRST_CONTACT_AUTO:return None
     from .autonomy import day_key
     day = day or day_key();today = 0;reason = None
@@ -454,7 +485,6 @@ def manual_hold(store, day=None, *, cases=None):
         if (case.get('platform') or 'boss') != 'liepin':continue
         for _person, message in admin_handoffs(case):
             if message.get('status') == 'admin_pending':reason = 'pending'
-            elif message.get('status') == 'sent':reason = reason or 'matched'
             today += day_key(message['admin_pending_at']) == day
     return reason or ('handed_today' if today >= MANUAL_DAILY else None)
 

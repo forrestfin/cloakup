@@ -166,8 +166,10 @@ REGISTRY = {
     'contact.job_value': {'selector': _ant('.{p}-select-selection-item'), 'page': 'resume', 'use': 'send', 'label': '“开聊职位”下拉当前显示的职位（发送前核对）', 'invariants': {'max': 1}},
     'contact.dropdown': {'selector': _ant('.{p}-select-dropdown:not(.{p}-select-dropdown-hidden)'), 'page': 'resume', 'use': 'read', 'label': '展开的“开聊职位”下拉弹出层', 'invariants': {}},
     'contact.job_option': {'selector': _ant('.{p}-select-item-option'), 'page': 'resume', 'use': 'send', 'click': True, 'label': '“开聊职位”下拉里的职位选项（只点与岗位绑定职位一致的那一项）', 'invariants': {}},
-    'contact.greeting': {'selector': _ant('.{p}-radio-wrapper'), 'page': 'resume', 'use': 'send', 'click': True, 'label': '开聊弹窗里的打招呼语单选项（只点原文与岗位记录全等的那一条）', 'invariants': {}},
-    'contact.submit': {'selector': _ant('.{p}-modal-footer button'), 'page': 'resume', 'use': 'send', 'click': True, 'label': '开聊弹窗底部的开聊按钮（标题是开聊弹窗、文字全等于 CONTACT_SUBMIT、职位与打招呼语核对一致才点）', 'invariants': {}},
+    # 12-03 按 12-02 采到的真实开聊弹窗改写（原来是按 antd 惯例合成的单选框与底部栏）：打招呼语是 .hpublic-message-select-box-new 里的 div.li-item，
+    # 选中的带 li-select-active、文字在 p.lang-text；“立即开聊”在弹窗正文的 .btn-bar 里（button.btn-ok），没有 modal-footer。
+    'contact.greeting': {'selector': '.hpublic-message-select-box-new .li-item', 'page': 'resume', 'use': 'send', 'click': True, 'label': '开聊弹窗里的打招呼语选项（只点原文与岗位记录全等的那一条）', 'invariants': {}},
+    'contact.submit': {'selector': '.btn-bar button.btn-ok', 'page': 'resume', 'use': 'send', 'click': True, 'label': '开聊弹窗里的开聊按钮（标题是开聊弹窗、文字全等于 CONTACT_SUBMIT、职位与打招呼语核对一致才点）', 'invariants': {}},
     'contact.free_chat': {'selector': _dialog('button:not(' + '):not('.join(_ant('.{p}-modal-close').split(', ')) + ')'), 'page': 'resume', 'use': 'send', 'forbidden': True,
                           'label': '弹窗里关闭 × 以外的按钮：推荐窗的“免费开聊 N/N”等（群发，永不点击；开聊弹窗的开聊按钮另按标题与文字全等放行）', 'invariants': {}},
     'contact.recommend_check': {'selector': _dialog(*_ant('.{p}-checkbox-wrapper').split(', '), *_ant('.{p}-checkbox').split(', ')), 'page': 'resume', 'use': 'send', 'forbidden': True, 'label': '推荐窗里的全选与各候选人勾选框（永不点击）', 'invariants': {}},

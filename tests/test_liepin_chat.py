@@ -109,6 +109,44 @@ async def test_open_verified_conversation(monkeypatch):
     lc.end_list_round(s)
 
 
+async def test_header_job_still_loading_is_waited_for_not_set_aside_12_03(monkeypatch):
+    # 12-03 现场（候选人 12）：点开会话后头部姓名先出来、“沟通职位”还是空的，消息区还在转圈；第一次读就按身份未核实放下，
+    # 连续三轮都撞上这个时机，会话被放下。头部职位还空着时按“还在加载”有上限地再读，出来以后与岗位一致就照常核实通过。
+    s = session_for(fixture('chat_list.html'))
+    full = fixture('chat_read.html');loading = full.replace('<span>测试职位A</span>', '<span></span>')
+    assert loading != full
+    reads = []
+    async def select(sess, chat_id):sess.page.html = loading
+    monkeypatch.setattr(lc, 'select_chat_row', select)
+    original = lc.read_conversation
+    async def read(*a, **kw):
+        reads.append(1)
+        if len(reads) == 3:s.page.html = full   # 第 3 次读（点击后第 2 次）时职位画出来
+        return await original(*a, **kw)
+    monkeypatch.setattr(lc, 'read_conversation', read)
+    snap = await lc.open_conversation(s, JIA, '候选人甲', '测试职位A')
+    assert snap['valid'] and snap['job_title'] == '测试职位A' and len(reads) == 3
+
+
+async def test_header_job_that_stays_empty_is_still_set_aside_after_bounded_reads(monkeypatch):
+    # 头部职位一直空着：读满上限后照旧按身份未核实放下，不无限等；职位显示了但不是本岗位的，第一次读就放下。
+    s = session_for(fixture('chat_list.html'))
+    loading = fixture('chat_read.html').replace('<span>测试职位A</span>', '<span></span>')
+    async def select(sess, chat_id):sess.page.html = loading
+    monkeypatch.setattr(lc, 'select_chat_row', select)
+    reads = []
+    original = lc.read_conversation
+    async def read(*a, **kw):reads.append(1);return await original(*a, **kw)
+    monkeypatch.setattr(lc, 'read_conversation', read)
+    with pytest.raises(ChatSelectionUnavailable) as caught:await lc.open_conversation(s, JIA, '候选人甲', '测试职位A')
+    assert caught.value.diagnostics['reason'] == 'header_identity_unverified' and len(reads) == 1 + 5
+    s2 = session_for(fixture('chat_list.html'));reads.clear()
+    async def select2(sess, chat_id):sess.page.html = fixture('chat_read.html')
+    monkeypatch.setattr(lc, 'select_chat_row', select2)
+    with pytest.raises(ChatSelectionUnavailable) as caught:await lc.open_conversation(s2, JIA, '候选人甲', '别的职位')
+    assert caught.value.diagnostics['header_jobs'] == ['测试职位A'] and len(reads) == 2
+
+
 async def test_unread_row_open_refused(monkeypatch, liepin_readonly):
     s = session_for(fixture('chat_list.html'))
     calls, select = opened(s, 'chat_read.html')

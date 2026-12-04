@@ -26,7 +26,15 @@
 
 架构图：`docs/images/cloakup-execution-agent-architecture.png`
 
-## 启动（Docker）
+## 切换到 Windows 专用机之后
+
+目前线上仍是 Mac + Docker（见下一节）。切换到 Windows 专用机之后，线上运行在一台无人值守、不能虚拟化的 Windows 专用机上：PostgreSQL 17、工作台和两个有头浏览器（BOSS、猎聘并排在同一块桌面上）都直接装在 Windows 上，由任务计划程序 `cloakup-workbench` 在 `cloakup` 用户登录时运行启动器 `scripts/windows_run.py`；更新用 `scripts/windows_up.py`。工作台只监听 `127.0.0.1:8766`，远程经 SSH 隧道（`ssh -L 8766:127.0.0.1:8766 cloakup@<机器地址>`）访问。
+
+从零安装、迁移切换、日常运维和回滚的逐步操作见安装手册 `docs/windows-install.md`；设计见 `docs/superpowers/specs/2026-12-03-windows-native-migration-design.md`。`docs/windows-deployment.md` 是 Docker Desktop + WSL2 的旧指引，不适用于专用机。
+
+## 启动（Docker，目前的线上方式）
+
+切换前这是线上的启动方式。切换到 Windows 专用机之后，Docker 只用于回滚，Windows 运行期间 Mac 上不运行 Docker；任何时候只允许一台机器在运行。
 
 ```bash
 # 首次启动：交互输入 CloakBrowser 授权（不回显、不落盘）

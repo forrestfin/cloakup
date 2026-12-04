@@ -109,12 +109,14 @@ def count(html, css, url='https://h.liepin.com/'):
 
 # ---- 12-02 第 3b 批 Task 4：简历详情页点开聊按钮之后的开聊弹窗、职位下拉、已发送提示、推荐窗 ----
 # 合成自 11-28 视频，待核实：没有采到这几块的真实 DOM，只知道看得见的文字和控件种类，结构按 antd 弹窗／下拉／单选／勾选框的惯例写（prefix 可换成站内别的类名前缀）。
-def _modal(title, body, footer, prefix='ant', header=True):
+def _modal(title, body, footer, prefix='ant', header=True, close=True):
+    """footer 为 None 时没有底部栏（12-03 核对：真实开聊弹窗的“立即开聊”在弹窗正文的 .btn-bar 里，没有 modal-footer）。"""
     p = prefix
     head = '<div class="%s-modal-header"><div class="%s-modal-title">%s</div></div>' % (p, p, title) if header else '<div class="pop-head"><span>%s</span></div>' % title
     return ('<div class="%s-modal-root"><div class="%s-modal-mask"></div><div tabindex="-1" class="%s-modal-wrap" role="dialog"><div role="document" class="%s-modal" aria-modal="true"><div class="%s-modal-content">'
-            '<button type="button" aria-label="Close" class="%s-modal-close"><span class="%s-modal-close-x">×</span></button>%s<div class="%s-modal-body">%s</div><div class="%s-modal-footer">%s</div></div></div></div></div>'
-            % (p, p, p, p, p, p, p, head, p, body, p, footer))
+            '%s%s<div class="%s-modal-body">%s</div>%s</div></div></div></div>'
+            % (p, p, p, p, p, '<button type="button" aria-label="Close" class="%s-modal-close"><span class="%s-modal-close-x">×</span></button>' % (p, p) if close else '<span class="pop-close-icon"></span>',
+               head, p, body, '' if footer is None else '<div class="%s-modal-footer">%s</div>' % (p, footer)))
 
 
 def _job_label(job):
@@ -122,14 +124,20 @@ def _job_label(job):
 
 
 def contact_dialog(greetings, checked=0, job=None, title='请选择职位开聊', prefix='ant', header=True, submit='立即开聊', ids=False):
-    """开聊弹窗：开聊职位下拉（job 为当前显示的职位，None 时是占位文字）、打招呼语单选（checked 为选中的下标，默认第一条）、“修改打招呼语”链接、底部开聊按钮、右上角 ×。"""
+    """开聊弹窗：开聊职位下拉（job 为当前显示的职位，None 时是占位文字）、打招呼语单选（checked 为选中的下标，默认第一条）、“修改打招呼语”链接、开聊按钮、右上角 ×。
+    12-03 按 12-02 采到的真实骨架（data/analysis/liepin-pages-20261202-092028.json）改写：打招呼语是 .hpublic-message-select-box-new 里的 div.li-item
+    （选中的带 li-select-active，文字在 p.lang-text），修改链接是 a.edit-btn，“立即开聊”在正文 .btn-bar 里的 button.btn-ok，没有 modal-footer。"""
     p = prefix
     value = '<span class="%s-select-selection-item"%s>%s</span>' % (p, ' data-value="%s"' % job['id'] if ids else '', _job_label(job)) if job else '<span class="%s-select-selection-placeholder">请选择开聊的职位</span>' % p
     select = '<div class="%s-select %s-select-single"><div class="%s-select-selector"><span class="%s-select-selection-search"><input type="search" class="%s-select-selection-search-input" readonly></span>%s</div></div>' % (p, p, p, p, p, value)
-    radios = ''.join('<label class="%s-radio-wrapper%s"><span class="%s-radio%s"><input type="radio" class="%s-radio-input"><span class="%s-radio-inner"></span></span><span>%s</span></label>'
-                     % (p, ' %s-radio-wrapper-checked' % p if i == checked else '', p, ' %s-radio-checked' % p if i == checked else '', p, p, text) for i, text in enumerate(greetings))
-    body = '<div class="form-row"><div class="form-label">开聊职位</div>%s</div><div class="form-row"><div class="form-label">打招呼语</div><div class="%s-radio-group">%s</div><a class="edit-greeting">修改打招呼语</a></div>' % (select, p, radios)
-    return _modal(title, body, '<button type="button" class="%s-btn %s-btn-primary"><span>%s</span></button>' % (p, p, submit), prefix, header)
+    items = ''.join('<div class="li-item li-select-new%s"><span class="select-circle-wrap%s"><span class="select-circle"></span></span><p class="lang-text">%s</p></div>'
+                    % (' li-select-active' if i == checked else '', ' select-circle-wrap-active' if i == checked else '', text) for i, text in enumerate(greetings))
+    body = ('<form class="%s-form"><div class="%s-form-item"><label class="%s-form-item-required">开聊职位</label>%s</div>'
+            '<div class="%s-form-item"><label class="%s-form-item-required">打招呼语</label><div class="hpublic-message-select-box-new hpublic-message-select-box-auto"><ul>%s</ul>'
+            '<a class="edit-btn"><span class="anticon"><svg></svg></span>修改打招呼语</a></div></div>'
+            '<div class="btn-bar hide-btn-cancel"><button type="button" class="%s-btn %s-btn-primary %s-btn-lg btn-ok xpath-job-and-msg-ok-btn-new"><span>%s</span></button></div></form>'
+            % (p, p, p, select, p, p, items, p, p, p, submit))
+    return _modal(title, body, None, prefix, header)
 
 
 def job_dropdown(jobs, prefix='ant', ids=False):
@@ -139,14 +147,14 @@ def job_dropdown(jobs, prefix='ant', ids=False):
     return '<div class="%s-select-dropdown"><div class="rc-virtual-list">%s</div><div class="dropdown-foot">没有合适职位<a class="post-job">去发职位</a></div></div>' % (p, items)
 
 
-def recommend_popup(label='测**', count=10, prefix='ant', header=True):
+def recommend_popup(label='测**', count=10, prefix='ant', header=True, close=True):
     """开聊后 1–2 秒弹出的推荐窗：标题“已向<称呼>发送打招呼语”，副标题，默认全选的相似候选人、全选、七天内不再提示、“免费开聊 N/N”、右上角 ×。"""
     p = prefix
     box = lambda text, cls='': '<label class="%s-checkbox-wrapper %s-checkbox-wrapper-checked %s"><span class="%s-checkbox %s-checkbox-checked"><input type="checkbox" class="%s-checkbox-input"><span class="%s-checkbox-inner"></span></span><span>%s</span></label>' % (p, p, cls, p, p, p, p, text)
     rows = ''.join('<div class="similar-item">%s</div>' % box('示**%d 示例职位甲 示例公司A' % i) for i in range(3))
     remind = '<label class="%s-checkbox-wrapper no-remind"><span class="%s-checkbox"><input type="checkbox" class="%s-checkbox-input"><span class="%s-checkbox-inner"></span></span><span>七天内不再提示</span></label>' % (p, p, p, p)
     body = '<p class="sub-title">限时福利，一键免费开聊相似候选人</p><div class="similar-list">%s</div>%s' % (rows, box('全选', 'check-all'))
-    return _modal('已向%s发送打招呼语' % label, body, '%s<button type="button" class="%s-btn %s-btn-primary"><span>免费开聊 %d/%d</span></button>' % (remind, p, p, count, count), prefix, header)
+    return _modal('已向%s发送打招呼语' % label, body, '%s<button type="button" class="%s-btn %s-btn-primary"><span>免费开聊 %d/%d</span></button>' % (remind, p, p, count, count), prefix, header, close)
 
 
 SENT_TOAST = '<div class="ant-message"><div class="ant-message-notice"><div class="ant-message-notice-content"><span>已向候选人发出消息，可到我的沟通中查看</span></div></div></div>'

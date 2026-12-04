@@ -212,7 +212,7 @@ async def test_remove_requires_no_open_conversations(setup):
 async def test_weights_and_limit_need_no_validation(setup):
     s=setup;await _add_b(s);s.busy['job']={'id':'run'};tests=len(s.m.db.list('agent_test'))
     for body,match in [({'action':'weights','weights':{s.b['id']:11}},'1至10'),({'action':'weights','weights':{'x'*32:2}},'不在任务'),
-                       ({'action':'limit','limit':9},'0至8'),({'action':'limit','limit':True},'0至8'),({'action':'shuffle'},'不支持')]:
+                       ({'action':'limit','limit':21},'0至20'),({'action':'limit','limit':True},'0至20'),({'action':'shuffle'},'不支持')]:
         with pytest.raises(ValueError,match=match):jc.request(s.m,s.task['id'],body)
     assert jc.request(s.m,s.task['id'],{'action':'weights','weights':{s.b['id']:4}})['status']=='pending'
     assert jc.request(s.m,s.task['id'],{'action':'limit','limit':6})['status']=='pending'
@@ -483,18 +483,18 @@ def _liepin_released(s):
     return task,cases.load(case['id'])
 
 
-def test_liepin_task_limit_goes_up_to_the_top_level_and_boss_stays_at_8(setup):
+def test_liepin_task_limit_goes_up_to_the_top_level_and_boss_to_20(setup):
     # 12-02 猎聘第 3b 批 Task 8（管理员 12-02 决定：猎聘每天最多 50，是平台额度）：猎聘任务的每日首聊总额可设到级别表最高一级（50），
-    # 51 拒绝并写明最大值；实际上限仍是 min(当前级别, 任务配置, 平台剩余)，第 1 级时配 50 也只按 5 算。BOSS 任务 9 照旧拒绝、文字不变。
+    # 51 拒绝并写明最大值；实际上限仍是 min(当前级别, 任务配置, 平台剩余)，第 1 级时配 50 也只按 5 算。12-03 起 BOSS 也有级别表：任务可设到 20（平台额度），21 拒绝。
     from cloakup import job_quota as jq,outreach_level
     from cloakup.autonomy import day_key
     s=setup;task,case=_liepin_released(s);top=outreach_level.LEVELS['liepin'][-1].daily
-    assert top==50 and jq.limit_ceiling('liepin',8)==top and jq.limit_ceiling('boss',8)==8 and jq.limit_ceiling('boss',20)==20
+    assert top==50 and jq.limit_ceiling('liepin',8)==top and jq.limit_ceiling('boss',8)==20 and jq.limit_ceiling('boss',20)==20
     for bad in (top+1,-1,True,'50'):
         with pytest.raises(ValueError,match='每日首聊总额须为0至50的整数'):jc.request(s.m,task['id'],{'action':'limit','limit':bad})
     assert jc.request(s.m,task['id'],{'action':'limit','limit':top})['status']=='applied'
     cfg=s.m.definitions.get(task['id'])['config']
     assert cfg['execution']['daily_new_limit']==50 and s.m.cases.load(case['id'])['autonomy']['daily_new_limit']==50
     assert jq.task_target(task['id'],50,day_key(),**jq.cap_kw(s.m.db,'liepin'))==outreach_level.LEVELS['liepin'][0].daily==5
-    with pytest.raises(ValueError,match='每日首聊总额须为0至8的整数'):jc.request(s.m,s.task['id'],{'action':'limit','limit':9})
-    assert jc.request(s.m,s.task['id'],{'action':'limit','limit':8})['status'] in ('applied','pending')
+    with pytest.raises(ValueError,match='每日首聊总额须为0至20的整数'):jc.request(s.m,s.task['id'],{'action':'limit','limit':21})
+    assert jc.request(s.m,s.task['id'],{'action':'limit','limit':20})['status'] in ('applied','pending')

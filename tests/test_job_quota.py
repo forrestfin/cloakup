@@ -106,12 +106,13 @@ async def test_first_contact_entry_uses_task_quota(monkeypatch):
     case = _case('a', 0, autonomy={'enabled': True, 'revision': 1, 'daily_new_limit': 20})
     task = _task([{'case_id': 'a', 'weight': 1, 'outreach': 'active'}]);task['config']['engine'] = 'boss_sourcing'
     seen = []
-    monkeypatch.setattr(ap.job_quota, 'allowed', lambda store, t, cid, day: seen.append((t['id'], cid)) or False)
-    db = NS(list=lambda kind: [task] if kind == 'task' else [])
+    monkeypatch.setattr(ap.job_quota, 'allowed', lambda store, t, cid, day, **kw: seen.append((t['id'], cid)) or False)
+    def missing(kind, key):raise FileNotFoundError(kind)   # 12-03 起 BOSS 也读首聊级别；假库里没有级别记录，按第 1 级算
+    db = NS(list=lambda kind: [task] if kind == 'task' else [], get=missing)
     manager = NS(cases=_store([case]), db=db)
     assert await ap.first_contact(manager, {}, NS(), case) == 'blocked' and seen == [('t1', 'a')]
     case['autonomy']['daily_new_limit'] = 0
-    assert await ap.first_contact(NS(cases=_store([case]), db=NS(list=lambda kind: [])), {}, NS(), case) == 'blocked' and len(seen) == 1
+    assert await ap.first_contact(NS(cases=_store([case]), db=NS(list=lambda kind: [], get=missing)), {}, NS(), case) == 'blocked' and len(seen) == 1
 
 
 def test_job_removed_today_still_counts_toward_task_total():

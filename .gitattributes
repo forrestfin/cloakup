@@ -10,3 +10,5 @@
 *.ico binary
 *.woff binary
 *.woff2 binary
+# 12-03 noVNC 1.3.0 发布包原样保存（vendor/novnc/VERSION 写明来源），任何系统上都不做换行转换。
+vendor/novnc/** -text

@@ -17,6 +17,7 @@ dependencies = [
     "sqlalchemy>=2.0,<2.1",
     "psycopg[binary]>=3.2,<4",
     "pypdf>=5.0",
+    "tzdata; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]

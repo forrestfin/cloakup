@@ -46,8 +46,12 @@ def poll_seconds(case):
 
 
 # 12-02 18:00 管理员：猎聘每小时页面操作临时提到 100（整页跳转 15、每天 600 同比例），到 2026-12-02 21:00（上海时间）自动失效，
-# 与 task_policy.LIEPIN_TEMP_EXTENSION 同一晚；只猎聘。收回时设为 None。
-LIEPIN_TEMP_LIMITS={'until':1796216400.0,'actions_hour':100,'actions_day':600,'navigations_hour':15}
+# 与 task_policy.LIEPIN_TEMP_EXTENSION 同一晚；只猎聘。那次未上线，已于 12-02 23:00 收回；格式 {'until','actions_hour','actions_day','navigations_hour'}。
+LIEPIN_TEMP_LIMITS=None
+# 12-03 15:05 管理员：BOSS 今天页面操作已用 305/350，还有 21 位来信没回（下午多次上线重启，每次重启后的只读核对轮次耗掉不少）。
+# 只今天、只 BOSS：每天上限 350 → 500，每小时仍按级别（60）；到 2026-12-04 00:00（上海时间）自动失效。收回时设为 None。
+# 20:05 管理员：再加 150（500 → 650），仍只到今天 24 点。
+BOSS_TEMP_LIMITS={'until':1796313600.0,'actions_day':650}
 
 
 def _level_limit(env,db,field,configured,ceiling):
@@ -56,8 +60,8 @@ def _level_limit(env,db,field,configured,ceiling):
     from .outreach_level import limits
     platform=str(env).split(':',1)[0];level=limits(db,platform)
     if level is None or configured<ceiling:return configured
-    temp=LIEPIN_TEMP_LIMITS if platform=='liepin' else None
-    if temp and time.time()<temp['until']:return max(getattr(level,field),temp[field])
+    temp={'liepin':LIEPIN_TEMP_LIMITS,'boss':BOSS_TEMP_LIMITS}.get(platform)
+    if temp and time.time()<temp['until'] and field in temp:return max(getattr(level,field),temp[field])
     return getattr(level,field)
 
 

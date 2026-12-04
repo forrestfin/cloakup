@@ -1,5 +1,7 @@
 # 在 Windows 上部署 Cloakup
 
+> **旧指引**：本文是 Docker Desktop + WSL2 的方式，不适用于不能虚拟化的 Windows 专用机；专用机请按 `docs/windows-install.md`。
+
 本文给拿到这套应用、要在 Windows 电脑上运行的人看。整套应用跑在 Docker 里（工作台、两个执行浏览器、数据库都在容器内），Windows 只负责运行 Docker 和打开网页。
 
 > 说明：本指引按现有部署方式（`compose.yaml`、`scripts/docker_up.py`）整理，尚未在 Windows 实机完整跑通过；第一次部署请按“验证”一节逐项确认。

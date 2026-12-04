@@ -53,7 +53,7 @@ from .attention import AttentionStore, FAILURE_MARKS, sourcing_overview, release
 from .autonomy import day_key
 from .storage import Database
 from .platform import TaskStore, preflight, environment_signature, run_task
-from .sourcing_platform import adapter_for, adapter_of, busy_on, has_adapter, platform_of, registered
+from .sourcing_platform import adapter_for, adapter_of, busy_on, display_for, has_adapter, platform_of, registered, window_args
 from .pacing import jitter
 
 BROWSER_LICENSE_RETRIES = 3
@@ -338,7 +338,8 @@ class WebSession(BrowserSession):
         self.cfg.headless = os.environ.get('CLOAKUP_HEADLESS') == '1'
         if self.platform:
             self.cfg.extra_args.append('--restore-last-session')
-            self.cfg.display=adapter_for(self.platform).display
+            self.cfg.display=display_for(adapter_for(self.platform))
+            self.cfg.extra_args.extend(window_args(adapter_for(self.platform)))
             self.cfg.timezone=adapter_for(self.platform).timezone
         self.manager, self.job = manager, job
         self.instance_id = uuid.uuid4().hex
@@ -623,7 +624,7 @@ class Workbench:
             logging.getLogger("cloakup").warning("读取页面定位替换记录失败，按原写法运行：%s",exc)
         self.cases = CaseStore(self.root, self.db)
         self.account_execution = AccountExecution(self.db)
-        self.attention = AttentionStore(self.db)
+        self.attention = AttentionStore(self.db, root=self.root)
         self.definitions = TaskStore(self.db)
         self.definitions.import_cases(self.cases.list())
         from .planning_dialogue import PlanningDialogue
@@ -1718,12 +1719,12 @@ class Workbench:
 
     async def set_outreach_level(self,platform,body):
         """12-02 猎聘第 3b 批 Task 7：管理员把某平台的首聊级别调低或锁定／解锁（POST /api/outreach-level/<平台>，{"level":2,"locked":true}，两项至少给一项）。
-        不能调高、不能调到表外（outreach_level.set_level 拒绝）；没有级别表的平台（BOSS）拒绝。只改本机记录，执行器下一次取上限时生效，不碰页面。"""
+        不能调高、不能调到表外（outreach_level.set_level 拒绝）；没有级别表的平台拒绝（12-03 起 BOSS 也有级别表）。只改本机记录，执行器下一次取上限时生效，不碰页面。"""
         from . import outreach_level
         if platform not in outreach_level.LEVELS:raise ValueError(f'{platform_label(platform)} 没有分级首聊额度')
-        level,locked=body.get('level'),body.get('locked')
-        if (level is None and locked is None) or (locked is not None and not isinstance(locked,bool)):raise ValueError('请给出要调到的级别（level，1 到 5 的整数）或是否锁定（locked，true／false），至少一项')
-        outreach_level.set_level(self.db,platform,level,locked)
+        level,locked,raise_=body.get('level'),body.get('locked'),body.get('raise') is True   # 12-03：显式 "raise": true 才能调高
+        if (level is None and locked is None) or (locked is not None and not isinstance(locked,bool)):raise ValueError(f'请给出要调到的级别（level，1 到 {len(outreach_level.LEVELS[platform])} 的整数）或是否锁定（locked，true／false），至少一项')
+        outreach_level.set_level(self.db,platform,level,locked,raise_=raise_)
         return {'platform':platform,**outreach_level_view(self.db,platform)}
 
     async def account_task_action(self,task_id,body):
@@ -2513,7 +2514,8 @@ class Workbench:
         for key in list(self.sessions):
             session = self.sessions.pop(key, None)
             if session is not None:
-                await session.close()
+                try:await session.close()
+                except Exception as exc:logging.getLogger('cloakup').warning('停服时关闭浏览器会话 %s 出错，继续关闭其余会话：%s',key,exc,exc_info=True)
         if self.client is not None:
             from .harness_runtime import close_harnesses
             await close_harnesses(self.client)
@@ -2928,11 +2930,13 @@ def serve(root: Path, port: int = 8765):
     except Exception:
         manager.close()
         raise
-    previous_term = None
+    previous_term = previous_break = None
     if threading.current_thread() is threading.main_thread():
         def stop_signal(signum, frame):
             raise KeyboardInterrupt()
         previous_term = signal.signal(signal.SIGTERM, stop_signal)
+        # Windows 启动器用 CTRL_BREAK_EVENT 停服务（Python 收到 SIGBREAK），与 SIGTERM 走同一条 manager.close() 路径
+        if hasattr(signal, "SIGBREAK"): previous_break = signal.signal(signal.SIGBREAK, stop_signal)
     print(f"\nCloakup 工作台：http://127.0.0.1:{server.server_port}\n按 Ctrl+C 停止服务。", flush=True)
     try:
         server.serve_forever()
@@ -2942,3 +2946,4 @@ def serve(root: Path, port: int = 8765):
         server.server_close()
         manager.close()
         if previous_term is not None: signal.signal(signal.SIGTERM, previous_term)
+        if previous_break is not None: signal.signal(signal.SIGBREAK, previous_break)

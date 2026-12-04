@@ -39,6 +39,7 @@ class Page:
         self.button = '立即沟通'
         self.spec = None;self.dlg = None;self.recommend = False;self.toast = False;self.extra = ''
         self.direct_send = False;self.popup = True;self.popup_reads = 2;self._popup_in = None
+        self.recommend_close = True;self.escape_closes = True  # 12-03 现场：真实推荐窗上没找到 ×；Esc 能不能收起它
         self.stick = None  # 'greeting'／'job'：点了以后页面显示的仍是原来的那一项
         self.sent = None;self.sent_job = None;self.side_panel = False
         self.submit_error = None;self.after_submit = None  # 点开聊按钮时抛的异常（点击已落到页面上）；点完之后页面上发生的事
@@ -55,13 +56,15 @@ class Page:
             d = self.dlg
             parts.append(contact_dialog(d['greetings'], d['checked'], d['job'], d['title'], d['prefix'], d['header'], ids=d['ids'] and d.get('value_ids', True)))
             if d['open']:parts.append(job_dropdown(d['jobs'], d['prefix'], d['ids']))
-        if self.recommend:parts.append(recommend_popup(prefix=self.prefix, header=self.spec['header']))
+        if self.recommend:parts.append(recommend_popup(prefix=self.prefix, header=self.spec['header'], close=self.recommend_close))
         if self.toast:parts.append(SENT_TOAST)
         base = fixture('resume.html').replace('<span>立即沟通</span>', '<span>' + self.button + '</span>')
         return base.replace('<!--PROMO-->', ''.join(parts) + self.extra + '<!--PROMO-->')
     def is_closed(self):return self.closed
     async def close(self):self.closed = True
-    async def _press(self, key):self.clicked.append('key:' + key)
+    async def _press(self, key):
+        self.clicked.append('key:' + key)
+        if key == 'Escape' and self.recommend and self.escape_closes:self.recommend = False
     async def _wheel(self, dx, dy):pass
     async def _eval(self, expr):
         if expr == '1':return 1
@@ -104,8 +107,8 @@ class Loc:
     def locator(self, css):return Loc(self.page, self.chain + [[css, None]])
     async def click(self, **_kw):
         p = self.page.prefix
-        info = run(TARGET_JS, html=self.page.html(), url=self.page.url, chain=self.chain, title='.' + p + '-modal-title, .pop-head', footer='.' + p + '-modal-footer',
-                   radio='.' + p + '-radio-wrapper', option='.' + p + '-select-item-option')
+        info = run(TARGET_JS, html=self.page.html(), url=self.page.url, chain=self.chain, title='.' + p + '-modal-title, .pop-head', footer='.' + p + '-modal-footer, .btn-bar',
+                   radio='.hpublic-message-select-box-new .li-item', option='.' + p + '-select-item-option')
         assert info['count'] == 1, (self.chain, info)
         self.page.on_click(info)
 
@@ -374,6 +377,20 @@ async def test_leftover_contact_dialog_is_dismissed_before_next_contact(page):
     s = Session(page)
     assert await lc.dismiss_leftovers(s) is True and page.clicked == ['弹窗×'] and page.dlg is None
     assert await lc.dismiss_leftovers(s) is False and page.clicked == ['弹窗×']
+
+
+@pytest.mark.parametrize('escapes', [True, False])
+async def test_recommend_popup_without_a_known_close_is_escaped_and_recorded_12_03(page, monkeypatch, escapes):
+    # 12-03 14:06 第一次自动开聊现场：推荐窗认出来了，但里面没有认得的 ×（closes=0），系统什么都没点、推荐窗留在页面上。
+    # 现在按一次 Esc 收起（不点任何按钮，免费开聊永远不碰），并只读记下页面骨架，供补准 × 的定位；Esc 收不掉也不硬点。
+    recorded = []
+    async def remember(session):recorded.append(1)
+    monkeypatch.setattr(lc, '_remember_popup', remember)
+    page.recommend_close = False;page.escape_closes = escapes
+    out = await contact(page)
+    assert out['click_completed'] is True and out['button_after'] == '继续沟通' and out['recommend_closed'] is escapes
+    assert page.clicked[:-1][-1] == '立即开聊' and page.clicked[-1] == 'key:Escape' and recorded == [1]
+    assert '免费开聊' not in ''.join(page.clicked) and '推荐窗×' not in page.clicked
 
 
 async def test_recommend_popup_absent_is_fine(page):

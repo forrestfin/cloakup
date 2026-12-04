@@ -76,6 +76,25 @@ def _row_resume_offer(person,row,platform:str='boss'):
     return platform=='boss' and bool(re.search(r'对方想发送(?:加密)?附件简历', row.get('text') or ''))
 
 
+# 12-03 16:00 现场：重启后的只读轮次把 39 个会话逐个点开（含要回复的来信），一轮耗掉 80 次页面操作、一条没回。
+# 只读轮次（恢复核验、重启后第一轮）不打开只为“回复来信”“追聊”才要开的会话：只读轮次不能回也不能追，打开了白花页面操作；
+# 同步历史、建立基线、新未读、核验类的照旧打开（只读轮次本来就要靠它们核对原会话）。
+WRITE_ONLY_REASONS={'来信待处理','追聊到期'}
+
+
+def _read_only_skip(reasons,read_only,writes_enabled=True):
+    """可写平台的只读轮次里，这条会话打开的原因只有回复、追聊（只读轮次做不了）时先不打开，留到下一轮。只读接入的平台照旧读。"""
+    return bool(read_only and writes_enabled and reasons and set(reasons)<=WRITE_ONLY_REASONS)
+
+
+def _reply_due(person,platform:str='boss'):
+    """12-03 回复优先：这条会话里候选人最近一条该回的来信还没处理过（与 decision_runtime 判断“新来信”同一口径：reply_target 不是 handled_reply_id）。只读。"""
+    if not person or person.get('status') in TERMINAL or person.get('alias_of'):return False
+    from .decision_runtime import reply_target
+    incoming=reply_target(person,platform)
+    return bool(incoming and incoming.get('external_id')!=person.get('handled_reply_id'))
+
+
 def bind_chat(case, row):
     matches = [c for c in case['candidates'].values() if not c.get('alias_of') and c.get('conversation',{}).get('chat_id')==row['chat_id']]
     if len(matches)==1:return matches[0]
@@ -769,9 +788,21 @@ def reveal_targets(manager,job,case):
     # 已撤下岗位的放下会话不按时复核（11-27 旧 QE：约 7 条旧会话认不出，每约 15 分钟复核一次、次次失败），只在列表摘要变化时复核。
     # 只滚出到了各自重查时间的放下会话；停止重查的不再每轮滚动（候选人新消息会把会话顶到列表上方）。
     deferred_due=[chat_id for chat_id in case.get('deferred_chat_ids',[]) if deferred_recheck_due(case,chat_id) and not stale_chat(chat_id)] if case.get('deferred_chat_ids') and not withdrawn_case(manager,case['id']) else []
-    for chat_id in [*resume_offers, *pending_chat_ids, *deferred_due]:
+    # 12-03 现场：BOSS 21 位的来信没回，会话被后来的消息挤出可视区，系统每轮都看不到它们。有来信没回、不在暂缓、下一步要写回复的会话也滚出来，
+    # 每轮最多 REPLY_REVEAL_PER_ROUND 条（来信最早的先），控制滚动次数。
+    from .decision_runtime import hold_pending
+    now=time.time()
+    waiting=[p for p in by_chat.values() if _reply_due(p,case.get('platform') or 'boss') and not contact_stale(p) and not hold_pending(p,case)
+             and not p.get('decision_wait_until',0)>now and next_step(p)['action'] not in ('wait','handoff')]
+    waiting.sort(key=lambda p:(p.get('inbox') or [{}])[-1].get('observed_at') or 0)
+    reply_due=[p['conversation']['chat_id'] for p in waiting][:REPLY_REVEAL_PER_ROUND]
+    for chat_id in [*resume_offers, *pending_chat_ids, *deferred_due, *reply_due]:
         if chat_id and chat_id not in reveal:reveal.append(chat_id)
     return resume_offers,pending_chat_ids,reveal
+
+
+# 12-03：每轮最多把几条“有来信没回”的会话从虚拟列表里滚出来（只能调小）。
+REPLY_REVEAL_PER_ROUND=5
 
 
 # 12-01 3a 设计 5.3：会话来源。管理员手动发起的会话不接手，计入日报（daily_report.EVENT_RULES 'conversation_origin'）。
@@ -1033,7 +1064,8 @@ async def sync_and_follow(manager,job,session,case):
         needs=bool(person and (needs_sync(case,person) or closure_pending(person) or resume_collection_due(case,person) or person.get('pending_question_id') or can_revisit_question(case,person) or any(is_permission_text(m.get('text','')) for m in person.get('inbox',[])) and not any(a.get('kind')=='accept_resume' for a in person.get('platform_actions',[]))))
         # 候选人主动申请发简历优先于未读和追聊；原会话核验仍先做，避免点到未核实的会话。
         offer=_row_resume_offer(person,row,P.platform)
-        return (row['chat_id'] not in pending_chat_ids,not offer,not row.get('unread',False),not needs)
+        # 12-03 现场：已读进来、还没回的来信排在追聊等其他事之前（原来只看“新未读”，读过一次就排到后面，预算总在轮到它们之前用完）。
+        return (row['chat_id'] not in pending_chat_ids,not offer,not row.get('unread',False),not _reply_due(person,P.platform),not needs)
     # 12-01 3a 设计 5.3：已判为管理员手动发起的会话不接手，列表上再出现也不再打开（排序前就跳过）。
     if P.origin_gate:rows=[row for row in rows if (bind_chat(case,row) or {}).get('conversation_origin')!='admin_manual']
     rows=sorted(rows,key=priority)
@@ -1117,6 +1149,7 @@ async def sync_and_follow(manager,job,session,case):
         ) if trigger]
         reasons=stale_open_reasons(c,reasons)
         if not reasons:continue
+        if _read_only_skip(reasons,job['params'].get('read_only'),P.writes_enabled):continue
         if delivery_due:
             # 回执到期是打开原因之一（11-28 终审：不只是唯一原因）就先记次数再打开，打开失败也按退避间隔，不回到每 4–8 分钟。
             fresh=store.load(case['id']);note_receipt_recheck(store.candidate(fresh,c['id']));store.save(fresh)
@@ -1384,7 +1417,7 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
         await _set_aside_changed_profile(manager,job,session,case['id'],cid,exc)
         return False
     if LC is not None and rehearsal is None:
-        # 人工阶段：已有一条在等管理员代点、今天已交出过、或代点的已对上（开关改自动之前）都不再开批；不进找人页。
+        # 人工阶段：已有一条在等管理员代点、或今天已交满 MANUAL_DAILY 条都不再开批（12-03 起代点已对上的不再挡）；不进找人页。
         if manual and LC.manual_hold(store):return 'blocked'
         if greeting_refused(greeting_text(case)):return 'blocked'
     # 打开资料额度与推荐卡片无关：到上限就不再进入推荐页；本次调用内按打开次数递减，不逐张重算。
@@ -2009,6 +2042,34 @@ def _page_retry_delay(attempts):
     return min(jitter(PAGE_BACKOFF_SECONDS),PAGE_BACKOFF_MAX)
 
 
+# 12-03 管理员（BOSS 来信积压，回复优先）：开一批首聊前，除 ACTION_HEADROOM 外再给收件和回复留这么多次页面操作。只能调大（更严）。
+OUTREACH_INBOX_RESERVE=20
+INBOX_FIRST_MESSAGE='收件因本小时页面操作不够还没读完，先处理来信，本轮不新增开聊；预算恢复后先回复，再按节奏首聊，不需要处理'
+
+
+REPLY_FIRST_MESSAGE='还有候选人的来信没回，先回复，本轮不新增开聊；来信回完后再按节奏首聊，不需要处理'
+
+
+def _reply_backlog(manager,case_ids,platform='boss',now=None):
+    """12-03 回复优先：这些岗位里有没有“有来信没回”且没在暂缓、冷却中的候选人（_reply_due 同一口径）。只读。"""
+    from .decision_runtime import hold_pending
+    now=time.time() if now is None else now
+    for cid in case_ids:
+        try:case=manager.cases.load(cid)
+        except Exception:continue
+        for person in (case.get('candidates') or {}).values():
+            if not _reply_due(person,platform):continue
+            if person.get('decision_wait_until',0)>now or hold_pending(person,case):continue
+            return True
+    return False
+
+
+def _inbox_reserve_room(manager,env='boss:default'):
+    """开首聊批次前：本小时和今天都还剩至少 ACTION_HEADROOM + OUTREACH_INBOX_RESERVE 次页面操作（12-03 回复优先）。"""
+    room=getattr(getattr(manager,'account_execution',None),'budget_headroom',None)
+    return room is None or room(ACTION_HEADROOM+OUTREACH_INBOX_RESERVE,**_env_kw(env))
+
+
 def _page_room(manager,env='boss:default'):
     """11-28 二批终审：本小时和今天都还剩至少 ACTION_HEADROOM 次页面操作；首聊批次、页面自愈开始前核对，免得做到一半被预算拦下。"""
     account=getattr(manager,'account_execution',None)
@@ -2339,6 +2400,7 @@ def _risk_stop(manager,job,notice,source=None):
 # 平台风险提示后管理员恢复任务、本轮不首聊时的事件（按级别）；文字同步 daily_report.EVENT_RULES。
 RISK_HOLD_MESSAGES={'general':'管理员已在平台风险提示后恢复任务：今天不再首聊，只收件和回复，明天恢复正常首聊',
     'hard':'管理员已在平台风险提示后恢复任务：这是反自动化类警告，今天和明天都不首聊，只收件和回复，后天恢复正常首聊'}
+RISK_HOLD_WAIVED_MESSAGE='管理员对今天破例：反自动化类警告后的第二个不首聊日提前结束，今天恢复首聊，额度和节奏照常；再出现风险提示仍立即停止'
 
 
 def risk_notice_holds_outreach(member,now=None):
@@ -2351,7 +2413,23 @@ def risk_notice_holds_outreach(member,now=None):
     # 风险提示之后还没有恢复过（任务仍暂停）：照样不首聊，保守处理。
     if resumed is None:return True
     today=day_key(now or time.time())
-    return today==day_key(resumed) or (risk_record_level(risk)=='hard' and today==day_key(resumed+86400))
+    if today==day_key(resumed):return True
+    return risk_record_level(risk)=='hard' and today==day_key(resumed+86400) and today not in HARD_RISK_SECOND_DAY_WAIVED
+
+
+# 12-03 管理员破例：BOSS 11-28“外挂”硬风控、12-02 恢复，按规则 12-02、12-03 都不首聊；管理员决定 12-03 开首聊。
+# 只免硬风控“恢复次日”的那一天，且只在这里列出的日子（上海时间报告日）；恢复当天、一般风控、以后的硬风控都不受影响。过了这一天条目自然无效，可在下次改动时删掉。
+HARD_RISK_SECOND_DAY_WAIVED=('2026-12-03',)
+
+
+def risk_hold_waived(member,now=None):
+    """这一刻本该因硬风控“恢复次日”不首聊、但管理员已对这一天破例（HARD_RISK_SECOND_DAY_WAIVED）。只读，供执行器记一次日志和事件。"""
+    risk=member.get('platform_risk') or {}
+    if not risk.get('at') or risk_record_level(risk)!='hard':return False
+    resumed=next((h.get('at') for h in member.get('history') or [] if h.get('status')=='running' and h.get('at',0)>risk['at']),None)
+    if resumed is None:return False
+    today=day_key(now or time.time())
+    return today==day_key(resumed+86400) and today!=day_key(resumed) and today in HARD_RISK_SECOND_DAY_WAIVED
 
 
 
@@ -2427,7 +2505,7 @@ def _liepin_manual_hold(manager,P):
 def _outreach_hour_cap(manager,members,now,platform='boss'):
     """账号本小时首聊上限：ceil(当天额度 ÷ 当天执行时段小时数 × 1.5)。当天额度为运行中任务当天目标之和（不超过账号上限 8，旧任务按 8），再不超过每小时 2 次；
     时段取各运行中任务里最长的一天（时段未知按 7 小时），得到的上限最严。与当天已用多少无关，傍晚不加速。
-    12-02 猎聘第 3b 批：有级别的平台，账号上限和每小时封顶取当前级别（account_cap、Level.hourly）；BOSS 仍是 8 和 2。"""
+    12-02 猎聘第 3b 批：有级别的平台，账号上限和每小时封顶取当前级别（account_cap、Level.hourly）；12-03 起 BOSS 也有级别（第 1 级仍是 8 和 2）。"""
     day=day_key(now);total=0;legacy=False;hours=[]
     level=job_quota.level_limits(getattr(manager,'db',None),platform);cap=job_quota.ACCOUNT_DAILY_CAP if level is None else level.daily;tkw={} if level is None else {'cap':cap}
     for member in members:
@@ -2594,6 +2672,7 @@ async def run_account_executor(manager,job,session):
         await heal_paused_tasks_safely(manager,job,session)
         # 11-28 第三批 A：本轮列表只读一次、各岗位要滚出来的会话合并成一张清单滚一遍；本轮结束即作废。
         P.chat.begin_list_round(session,cycle,_round_reveal_targets(manager,job,ids,sync_due,env))
+        inbox_waiting=False   # 12-03 回复优先：本轮有岗位的收件因页面操作预算暂缓时，本轮不开首聊批次
         # Paused memberships perform no browser operations, including reads.
         for cid in ids:
             await manager.checkpoint(job)
@@ -2679,7 +2758,7 @@ async def run_account_executor(manager,job,session):
             except ActionBudgetExhausted as exc:
                 # Fix round 1：页面操作预算（含整页跳转子预算）拒绝不是页面或会话的问题：不计恢复次数、不放下、不暂停，等预算恢复后再读这个岗位。
                 until=exc.next_at or time.time()+jitter(poll_seconds(case))
-                sync_due[cid]=max(sync_due.get(cid,0),until)
+                sync_due[cid]=max(sync_due.get(cid,0),until);inbox_waiting=True
                 job['case_results'][cid]={'status':'waiting','summary':str(exc),'at':time.time()}
                 from .logbook import log
                 log('state',type='action_budget_wait',case_id=cid,scope=exc.scope,actor='executor',reason='action_budget',stage='sync',until=until)
@@ -2710,6 +2789,16 @@ async def run_account_executor(manager,job,session):
         if not (P.writes_enabled and P.outreach_enabled):pass  # 12-01 3a 设计 5.1：可写不等于可首聊
         elif job.get('inbound_resume_cases'):
             manager.event(job,'step','有候选人正在申请发送简历，先完成同意接收，本轮不新增开聊')
+        elif job['params'].get('new_contacts') and not inbox_waiting and _reply_backlog(manager,ids,P.platform):
+            # 12-03 14:03 现场：重启后的只读轮把收件读完了但不回复，接着就开了首聊；还有 22 位的来信没回。有来信没回（且没在暂缓）就先不首聊。
+            if job.get('reply_first_noted')!=cycle:
+                job['reply_first_noted']=cycle;manager.persist(job)
+                manager.event(job,'step',REPLY_FIRST_MESSAGE)
+        elif inbox_waiting and job['params'].get('new_contacts'):
+            # 12-03 管理员：回复优先。收件因页面操作预算没读完时，预算先留给来信，本轮不新增开聊。
+            if job.get('inbox_first_noted')!=cycle:
+                job['inbox_first_noted']=cycle;manager.persist(job)
+                manager.event(job,'step',INBOX_FIRST_MESSAGE)
         elif job['params'].get('new_contacts'):
             # 每个运行中的任务每轮至多开一批：按当天额度与岗位权重选岗位；推荐页今天没人可联系的岗位当天让出额度，次日恢复。
             day=day_key();drained=list((job.get('outreach_exhausted') or {}).get(day) or [])
@@ -2730,7 +2819,7 @@ async def run_account_executor(manager,job,session):
                 if gap.get('anchor')!=latest:gap=job['outreach_gap']={'anchor':latest,'until':latest+jitter(batch_gap)};manager.persist(job)
                 return gap['until']
             hour_used,latest=outreach_clock() if hour_cap>0 else (0,None)
-            # 12-02 猎聘第 3b 批 Task 5：猎聘人工阶段有首聊在等管理员代点（或今天已交出、代点的已对上）时不开批，收件、回复和追聊照常。
+            # 12-02 猎聘第 3b 批 Task 5：猎聘人工阶段有首聊在等管理员代点（或今天已交满）时不开批，收件、回复和追聊照常。
             if _liepin_manual_hold(manager,P):members=[]
             for member in members:
                 if not job['params'].get('new_contacts'):break
@@ -2744,6 +2833,11 @@ async def run_account_executor(manager,job,session):
                         log('state',type='outreach_held',task_id=member['id'],actor='system',reason='platform_risk_notice',day=day,level=risk_record_level(member.get('platform_risk') or {}))
                         manager.event(job,'step',RISK_HOLD_MESSAGES[risk_record_level(member.get('platform_risk') or {})])
                     continue
+                if risk_hold_waived(member) and (job.get('risk_hold_waived') or {}).get(member['id'])!=day:
+                    job['risk_hold_waived']={**(job.get('risk_hold_waived') or {}),member['id']:day};manager.persist(job)
+                    from .logbook import log
+                    log('state',type='outreach_hold_waived',task_id=member['id'],actor='admin',reason='admin_waiver_hard_risk_second_day',day=day)
+                    manager.event(job,'step',RISK_HOLD_WAIVED_MESSAGE)
                 # 两批首聊之间按账号至少隔约 15 分钟；本小时首聊到上限就等下一个整点，收件和回复照常。
                 if hour_cap<=0 or time.time()<gap_until(latest):continue
                 if hour_used>=hour_cap:
@@ -2755,7 +2849,8 @@ async def run_account_executor(manager,job,session):
                         manager.event(job,'step',f'本小时首聊已达上限（{hour_used}/{hour_cap}），等到下一个整点再继续首聊，收件和回复照常；每天额度是上限不是目标，系统自行控制节奏，不需要处理')
                     continue
                 # 11-28 二批终审：一批首聊要连着做完；本小时或今天剩下的页面操作不到 ACTION_HEADROOM 次就不开批，收件和回复照常。
-                if not _page_room(manager,env):continue
+                # 12-03 回复优先：另给下一轮收件留 OUTREACH_INBOX_RESERVE 次（一批首聊约用掉 25–30 次，留余量免得来信又排到下一个整点）。
+                if not _page_room(manager,env) or not _inbox_reserve_room(manager,env):continue
                 cid=_pick_outreach_case(manager,member,lambda c:_outreach_ready(manager,job,c,held,due,env),drained,day,P.platform)
                 if cid is None:continue
                 case=manager.cases.load(cid)

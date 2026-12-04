@@ -14,6 +14,7 @@ from .autonomy import day_key
 from .logbook import log
 
 # 11-28 警告后降强度（管理员选定低强度自动）：账号每天首聊 20 → 8，任务配置的 daily_new_limit 更大时按 8 算（现有配置不用改）；只能调小（更严）。
+# 12-03 起 BOSS 也按级别表（outreach_level.LEVELS['boss']：8 → 12 → 20）；这里只在没有级别表的平台上用到，与 BOSS 第 1 级相同。
 ACCOUNT_DAILY_CAP=8
 # 每账号每天最多打开的推荐资料数（首聊前审阅）；任务配置 execution.profile_view_cap 只能更严。11-28 警告后降强度：80 → 24。
 PROFILE_VIEW_CAP=24
@@ -199,7 +200,7 @@ def account_left(store,day:str,*,platform:str='boss',db=None)->int:
     平台剩余读不到（没有记录、不是当天、数字读不出）时忽略这一项、只按级别算，每天记一条日志，不因此停首聊（设计 6.2）。"""
     from .autopilot import daily_attempts
     left=account_cap(db,platform)-daily_attempts(store,'first_contact',day,platform=platform)
-    if db is None or platform not in outreach_level.LEVELS:return left
+    if db is None or platform not in outreach_level.LEVELS or not reads_platform_quota(platform):return left
     doc=_platform_quota(db,platform,day)
     if doc is None:
         if _unreadable_logged.get(platform)!=day:
@@ -209,6 +210,13 @@ def account_left(store,day:str,*,platform:str='boss',db=None)->int:
     before=lambda m:isinstance(since,(int,float)) and isinstance(m.get('claimed_at'),(int,float)) and m['claimed_at']<since
     spent=sum(attempted_on(m,day,'first_contact') and not before(m) for case in store.list() if _on(case,platform) for c in case['candidates'].values() for m in c['outbox'])
     return min(left,doc['remaining']-spent)
+
+
+def reads_platform_quota(platform:str)->bool:
+    """这个平台的页面模块会不会读平台自己显示的“主动沟通”剩余（autopilot.read_platform_quota）。12-03 BOSS 有了级别表但不读平台剩余：
+    不读的平台只按级别算，也不每天记“平台额度读不到”。"""
+    from .sourcing_platform import adapter_for,has_adapter
+    return has_adapter(platform) and callable(getattr(adapter_for(platform).jobs,'read_outreach_quota',None))
 
 
 def account_exhausted(store,day:str,*,platform:str='boss',db=None)->bool:

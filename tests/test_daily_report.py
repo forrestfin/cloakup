@@ -440,6 +440,9 @@ def test_action_budget_events_are_classified():
     # 11-28 二批终审：打招呼点击被预算拒绝（没点出去）时的事件。
     hello = '页面操作已达上限，本次未点击打招呼、没有发出任何消息；结束本批，预算恢复后再继续首聊'
     assert dr._classify({'kind': 'step', 'message': hello}) == ('action_budget', 'waiting')
+    from cloakup import autopilot as ap   # 12-03 回复优先
+    assert dr._classify({'kind': 'step', 'message': ap.INBOX_FIRST_MESSAGE}) == ('action_budget', 'waiting')
+    assert dr._classify({'kind': 'step', 'message': ap.REPLY_FIRST_MESSAGE}) == ('action_budget', 'waiting')
     # 11-29 Fix round 2（M3）：开始多步操作前余量不够（还没到上限）的说法是“剩下的页面操作不够”，原来没有规则、不进日报。
     from cloakup.account_execution import ActionBudgetExhausted
     for scope in ('hour', 'day'):
@@ -463,6 +466,7 @@ def test_hard_risk_outreach_hold_event_is_classified():
     from cloakup import autopilot as ap
     assert dr._classify({'kind': 'step', 'message': ap.RISK_HOLD_MESSAGES['hard']}) == ('platform_risk', 'outreach_held')
     assert dr._classify({'kind': 'step', 'message': ap.RISK_HOLD_MESSAGES['general']}) == ('platform_risk', 'outreach_held')
+    assert dr._classify({'kind': 'step', 'message': ap.RISK_HOLD_WAIVED_MESSAGE}) == ('platform_risk', 'hold_waived')   # 12-03 管理员破例
 
 
 def test_low_intensity_wait_events_are_classified():
@@ -594,14 +598,15 @@ def report(env, liepin_adapter):
 def test_daily_report_shows_liepin_level(report):
     # 12-02 猎聘第 3b 批 Task 7：日报概览多一行级别、每天上限、当天已发（确认发出的首聊，含管理员代点的；回执不明和别的日子不算）。
     built = dr.build(report.db, report.cases.list(), DAY, now=at('23:59'))
-    assert built['outreach_levels'] == [{'platform': 'liepin', 'label': '猎聘', 'level': 2, 'daily': 10, 'sent': 3}]
+    assert [r for r in built['outreach_levels'] if r['platform'] == 'liepin'] == [{'platform': 'liepin', 'label': '猎聘', 'level': 2, 'daily': 10, 'sent': 3}]
     text = dr.render_markdown(built)
     assert '- 猎聘首聊级别：L2（每天上限 10），今日已发 3' in text.split('## 异常与自动修复')[0]
 
 
 def test_daily_report_has_no_level_line_without_liepin_jobs(env):
-    # BOSS 没有级别：只有 BOSS 岗位时日报里没有这一行；旧日报（没有这个字段）照常渲染。
+    # 只有 BOSS 岗位时只有 BOSS 一行（12-03 起 BOSS 也有级别，第 1 级每天 8），没有猎聘那一行；旧日报（没有这个字段）照常渲染。
     manager, _ = env
     built = dr.build(manager.db, manager.cases.list(), DAY, now=at('23:59'))
-    assert built['outreach_levels'] == [] and '首聊级别' not in dr.render_markdown(built)
+    assert [r['platform'] for r in built['outreach_levels']] == ['boss'] and built['outreach_levels'][0]['daily'] == 8
+    assert '猎聘首聊级别' not in dr.render_markdown(built) and '- BOSS首聊级别：L1（每天上限 8）' in dr.render_markdown(built)
     built.pop('outreach_levels');assert '首聊级别' not in dr.render_markdown(built)

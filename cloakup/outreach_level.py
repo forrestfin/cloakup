@@ -2,7 +2,8 @@
 
 2026-12-02 管理员决定（猎聘第 3b 批，设计 6.2／6.3）：猎聘首聊从第 1 级起步，干净的一天升一级，
 连续两天送达不明退一级，平台风险提示退回第 1 级（`reset`）；管理员只能调低或锁定，不能调高。
-表里的数字只能改得更严（更小的额度、更长的间隔）；没有级别表的平台（BOSS）不受本模块影响，沿用各自的固定上限。
+表里的数字只能改得更严（更小的额度、更长的间隔）；没有级别表的平台不受本模块影响。
+2026-12-03 管理员：BOSS 首聊提到每天 20，分级快升 8 → 12 → 20，规则与猎聘相同；BOSS 第 1 级就是分级之前的固定上限。
 存库文档 kind='outreach_level'、id=<平台>：level、locked、since_day、last_evaluated_day、last_active_day（执行器上一个有执行的日子）、
 demoted（最近一次连续两天回执不明 {day, from, to}，第 1 级时 from == to，第 1 级上逐日连续时另带这一段的起始日 since；级别下一次变化时清掉）、history（最多 30 条，每条 {day, from, to, reason}）。
 """
@@ -32,10 +33,17 @@ LEVELS:dict[str,tuple[Level,...]]={'liepin':(
     Level(20,5,60,4,720,80,450,8),
     Level(35,8,105,6,600,110,600,10),
     Level(50,11,150,6,480,140,750,12),
+),
+# 12-03 管理员：BOSS 平台额度每天 20。第 1 级的首聊各项与之前的固定上限一字不差（页面操作见下）；第 3 级与猎聘同额度那一级（L3）相同。
+# 12-03 管理员（BOSS 来信积压，回复优先）：第 1 级页面操作每小时 40 → 60、每天 250 → 350（与第 2 级相同），整页跳转不变。
+'boss':(
+    Level(8,2,24,3,900,60,350,6),
+    Level(12,3,36,3,900,60,350,6),
+    Level(20,5,60,4,720,80,450,8),
 )}
 KIND='outreach_level'
 HISTORY_LIMIT=30
-LEVEL_ERROR='级别只能在 1 到 5 之间，且不能调高'
+def level_error(platform:str)->str:return f'级别只能在 1 到 {len(LEVELS[platform])} 之间，且不能调高'
 
 
 def _doc(db,platform:str)->dict:
@@ -146,19 +154,20 @@ def reset(db,platform:str,reason:str)->None:
     if seen:log('state',type='outreach_level',platform=platform,actor='system',reason=reason,from_level=seen['from'],to_level=1)
 
 
-def set_level(db,platform:str,level:int|None=None,locked:bool|None=None)->dict:
+def set_level(db,platform:str,level:int|None=None,locked:bool|None=None,*,raise_:bool=False)->dict:
     """管理员调整：只能调到不高于当前的级别，或加／解锁；None 表示那一项不动。返回存库文档。
+    12-03 管理员（“以平台的额度为上限，一步到位”）：显式带 raise_=True 时可以直接调高到表内任意一级，历史记 admin_raise；风险提示照样退回第 1 级。
     与执行器的评定撞上时按最新内容重做一次：那时级别已比要调到的更低就保持更低的（不调高），加／解锁照做。"""
     _require(platform);seen={}
     def apply(doc,attempt):
         old=doc['level'];was_locked=doc['locked']
-        if level is not None and (not isinstance(level,int) or isinstance(level,bool) or not 1<=level<=len(LEVELS[platform]) or (attempt==0 and level>old)):raise ValueError(LEVEL_ERROR)
-        to=old if level is None else min(level,old);lock=was_locked if locked is None else bool(locked)
+        if level is not None and (not isinstance(level,int) or isinstance(level,bool) or not 1<=level<=len(LEVELS[platform]) or (attempt==0 and level>old and not raise_)):raise ValueError(level_error(platform))
+        to=old if level is None else (level if raise_ else min(level,old));lock=was_locked if locked is None else bool(locked)
         seen.clear()
         if to==old and lock==was_locked:return False,None,doc
         at=day_key();doc['locked']=lock;seen.update(old=old,to=to,lock=lock)
         if to!=old:doc['level']=to;doc['since_day']=at;doc.pop('demoted',None)
-        return True,{'day':at,'from':old,'to':to,'reason':'admin'} if to!=old else None,doc
+        return True,{'day':at,'from':old,'to':to,'reason':'admin_raise' if to>old else 'admin'} if to!=old else None,doc
     doc=_change(db,platform,apply)
-    if seen:log('state',type='outreach_level',platform=platform,actor='admin',reason='admin_set_level' if seen['to']!=seen['old'] else ('admin_lock' if seen['lock'] else 'admin_unlock'),from_level=seen['old'],to_level=seen['to'],locked=seen['lock'])
+    if seen:log('state',type='outreach_level',platform=platform,actor='admin',reason=('admin_raise' if seen['to']>seen['old'] else 'admin_set_level') if seen['to']!=seen['old'] else ('admin_lock' if seen['lock'] else 'admin_unlock'),from_level=seen['old'],to_level=seen['to'],locked=seen['lock'])
     return doc

@@ -128,3 +128,12 @@ def test_environment_view_and_todo_links_use_the_generated_link(tmp_path, platfo
     from cloakup.storage import Database
     env = sp.adapter_for(platform).environment_id
     assert AccountExecution(Database(tmp_path)).view(None, False, env=env)['browser_url'] == bv.browser_url(sp.adapter_for(platform))
+
+
+# 12-03 Windows 本机迁移：一块桌面、一个 VNC，两个平台的画面链接都转接到 CLOAKUP_VNC_PORT；没设时照旧按平台的端口。
+def test_shared_vnc_port_from_env(monkeypatch):
+    from cloakup import browser_view
+    monkeypatch.setenv('CLOAKUP_VNC_PORT', '5900')
+    assert browser_view.vnc_port('boss') == browser_view.vnc_port('liepin') == 5900
+    monkeypatch.delenv('CLOAKUP_VNC_PORT')
+    assert browser_view.vnc_port('liepin') == 5901

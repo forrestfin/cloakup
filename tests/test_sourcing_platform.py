@@ -136,7 +136,7 @@ def test_liepin_outreach_enabled_but_first_contact_stays_manual():
     from cloakup import liepin_contact
     a = sp.adapter_for('liepin')
     assert a.writes_enabled and a.outreach_enabled and liepin_contact.LIEPIN_FIRST_CONTACT_AUTO is False
-    assert (liepin_contact.MANUAL_DAILY, liepin_contact.ADMIN_PENDING_DAYS) == (1, 7)
+    assert (liepin_contact.MANUAL_DAILY, liepin_contact.ADMIN_PENDING_DAYS) == (5, 7)   # 12-03 管理员：人工阶段每天最多交出 5 位
     quiet = {'id': 'c', 'platform': 'liepin', 'candidates': {'p': {'id': 'p', 'outbox': []}}}
     waiting = {'id': 'd', 'platform': 'liepin', 'candidates': {'p': {'id': 'p', 'outbox': [{'id': 'm', 'intent': 'first_contact', 'status': 'admin_pending', 'admin_pending_at': time.time()}]}}}
     assert liepin_contact.wants_initiated([quiet], a.outreach_enabled) is False and liepin_contact.wants_initiated([quiet, waiting], a.outreach_enabled) is True
@@ -205,3 +205,10 @@ def test_new_switches_default_to_boss_behaviour():
     # 12-01 3a 设计 5.1：可写 ≠ 可首聊；BOSS 取三个新开关的默认值，行为不变。
     boss = sp.adapter_for('boss')
     assert (boss.outreach_enabled, boss.origin_gate, boss.contact_filter) == (True, False, False)
+
+
+@pytest.mark.real_limits
+def test_liepin_first_contact_is_automatic_12_03():
+    # 12-03 管理员：“能不能别让我点”——猎聘首聊转自动，系统自己点开聊弹窗；首聊额度从第 1 级（每天 5 个、每小时 2 个）起按级别升。
+    from cloakup import liepin_contact
+    assert liepin_contact.LIEPIN_FIRST_CONTACT_AUTO is True and liepin_contact.manual_hold(__import__('types').SimpleNamespace(list=lambda: [])) is None

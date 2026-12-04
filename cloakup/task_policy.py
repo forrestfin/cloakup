@@ -132,8 +132,12 @@ def window_status_for(platform,schedule,now=None):
 
 
 # 12-02 18:00 管理员：为让候选人 12 的回复当晚就能接住，猎聘执行时段临时延长到当晚 21:00（上海时间），只这一晚、只猎聘；
-# 到点自动失效。不改任务配置里的时段（改了任务修订号会让执行计划失效、回复被挡住）。收回时把它设为 None。
-LIEPIN_TEMP_EXTENSION=(1796205600.0,1796216400.0)  # [2026-12-02 18:00, 21:00) Asia/Shanghai
+# 到点自动失效。不改任务配置里的时段（改了任务修订号会让执行计划失效、回复被挡住）。那次未上线，已于 12-02 23:00 收回；格式 (起, 止) 时间戳。
+LIEPIN_TEMP_EXTENSION=None
+# 12-03 19:40 管理员：今天两个平台的执行时间都延长到 21:00（上海时间），只今天；到点自动失效。不改任务配置里的时段。追聊另受 9–20 点限制不变。
+EXTEND_12_03=(1796292000.0,1796302800.0)  # [2026-12-03 18:00, 21:00)
+LIEPIN_TEMP_EXTENSION=EXTEND_12_03
+BOSS_TEMP_EXTENSION=EXTEND_12_03
 
 
 def liepin_window_status(schedule,now=None):
@@ -150,6 +154,8 @@ def boss_window_status(schedule,now=None,*,ceiling=None,ceiling_reason=None):
  """BOSS 账号任务此刻能否操作网站：任务自己的时段（schedule，None 按默认时段）与 BOSS_WINDOW_CEILING 都放行才放行；
  不放行时 next_at 为两者同时放行的最早时刻（永远不相交时为 None）。"""
  now=time.time() if now is None else now;at=now;reason=None
+ ext=BOSS_TEMP_EXTENSION if ceiling is None else None   # 只给 BOSS 自己用；猎聘走 liepin_window_status 的 LIEPIN_TEMP_EXTENSION
+ if ext and ext[0]<=now<ext[1]:return {'allowed':True,'state':'open','next_at':None}
  for _ in range(64):
   own=window_status(schedule,at);cap=window_status(BOSS_WINDOW_CEILING if ceiling is None else ceiling,at)
   if own['allowed'] and cap['allowed']:break

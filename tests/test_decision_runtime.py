@@ -495,7 +495,7 @@ async def test_first_contact_model_failure_still_ends_batch(env,monkeypatch):
 async def test_first_contact_skips_are_capped_per_batch(env,monkeypatch):
  import cloakup.autopilot as ap
  m,c,seen=_first_contact_env(env,monkeypatch,10,lambda geek:'wait')
- monkeypatch.setattr(ap,'FIRST_CONTACT_REVIEWS_PER_BATCH',(4,4))
+ monkeypatch.setattr(ap,'_level_reviews',lambda level:4)   # 12-03 起 BOSS 每批份数也按级别抽
  assert await ap.first_contact(m,{'account_runner':True},NS(),c)=='blocked'
  assert len(seen['profiles'])==4==len(set(seen['profiles']))
 
@@ -651,8 +651,8 @@ async def test_profile_view_cap_blocks_before_opening(env,monkeypatch):
  task={'id':'t1','config':{'execution':{'daily_new_limit':20}}}
  events=[];m.event=lambda job,kind,msg:events.append(msg)
  monkeypatch.setattr(ap,'effective_task',lambda db,cid:task)
- monkeypatch.setattr(ap.job_quota,'allowed',lambda *a:True)
- monkeypatch.setattr(ap.job_quota,'views_remaining',lambda *a:0)
+ monkeypatch.setattr(ap.job_quota,'allowed',lambda *a,**k:True)
+ monkeypatch.setattr(ap.job_quota,'views_remaining',lambda *a,**k:0)
  job={'account_runner':True}
  assert await ap.first_contact(m,job,NS(),c)=='views_exhausted' and await ap.first_contact(m,job,NS(),c)=='views_exhausted'
  assert seen['lists']==0 and seen['profiles']==[] and events.count('今天打开资料已到上限，本岗位今天不再审阅推荐')==1
@@ -664,8 +664,8 @@ async def test_profile_view_cap_reached_mid_batch_and_counted_once_per_call(env,
  m,c,seen=_first_contact_env(env,monkeypatch,3,lambda geek:'wait',closes=True)
  task={'id':'t1','config':{'execution':{'daily_new_limit':20}}};calls=[]
  monkeypatch.setattr(ap,'effective_task',lambda db,cid:task)
- monkeypatch.setattr(ap.job_quota,'allowed',lambda *a:True)
- monkeypatch.setattr(ap.job_quota,'views_remaining',lambda *a:calls.append(1) or 1)
+ monkeypatch.setattr(ap.job_quota,'allowed',lambda *a,**k:True)
+ monkeypatch.setattr(ap.job_quota,'views_remaining',lambda *a,**k:calls.append(1) or 1)
  assert await ap.first_contact(m,{'account_runner':True},NS(),c)=='views_exhausted'
  assert seen['profiles']==['g0'] and len(calls)==1
 

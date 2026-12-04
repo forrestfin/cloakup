@@ -18,6 +18,9 @@ def pytest_configure(config):
 def _pinned_limits(request, monkeypatch):
     """每批审阅份数在生产中从 FIRST_CONTACT_REVIEWS_PER_BATCH 随机抽取（11-28 警告后降强度：1–3 份）；
     用例默认固定取区间上限，不依赖随机结果。标了 real_limits 的用例看真实取值。"""
+    # 临时延长执行时段（task_policy.*_TEMP_EXTENSION，如 12-03 当晚到 21:00）按真实钟点生效；所有用例（含 real_limits）都关掉，免得随运行测试的时刻变化。专门的用例自己打开。
+    monkeypatch.setattr('cloakup.task_policy.LIEPIN_TEMP_EXTENSION', None)
+    monkeypatch.setattr('cloakup.task_policy.BOSS_TEMP_EXTENSION', None)
     if request.node.get_closest_marker('real_limits'):return
     from cloakup import autopilot
     monkeypatch.setattr(autopilot, 'FIRST_CONTACT_REVIEWS_PER_BATCH', (autopilot.FIRST_CONTACT_REVIEWS_PER_BATCH[1],) * 2)
@@ -29,8 +32,15 @@ def _pinned_limits(request, monkeypatch):
     monkeypatch.setattr('cloakup.task_policy.BOSS_WINDOW_CEILING', {'enabled': False})
     monkeypatch.setattr('cloakup.task_policy.LIEPIN_WINDOW_CEILING', {'enabled': False})
     # 12-02 猎聘当晚临时放宽（时段到 21:00、每小时页面操作 100）按真实钟点生效；其他用例不该随运行测试的时刻变化，这里关掉。
-    monkeypatch.setattr('cloakup.task_policy.LIEPIN_TEMP_EXTENSION', None)
     monkeypatch.setattr('cloakup.account_execution.LIEPIN_TEMP_LIMITS', None)
+    monkeypatch.setattr('cloakup.account_execution.BOSS_TEMP_LIMITS', None)   # 12-03 BOSS 当天临时放宽同理
+    # 12-03 管理员为 BOSS 回复积压把第 1 级页面操作提到 60／350；测预算机制本身的用例仍按原来的 40／250 写，这里钉回去。看真实值的用例标 real_limits。
+    # 12-03 管理员：猎聘首聊转自动（LIEPIN_FIRST_CONTACT_AUTO=True）。写在人工阶段的用例（交给管理员、待办、接手管理员代点的会话等）照旧按人工阶段跑；
+    # 自动阶段的用例自己 setattr True。看真实开关的用例标 real_limits。
+    monkeypatch.setattr('cloakup.liepin_contact.LIEPIN_FIRST_CONTACT_AUTO', False)
+    from cloakup import outreach_level
+    boss=outreach_level.LEVELS['boss']
+    monkeypatch.setitem(outreach_level.LEVELS,'boss',(boss[0]._replace(actions_hour=40,actions_day=250),*boss[1:]))
 
 
 @pytest.fixture

@@ -34,8 +34,7 @@ def _at(db,level,**extra):
     db.put('outreach_level','liepin',{'level':level,'locked':False,'since_day':'2026-12-01','last_evaluated_day':'','history':[],**extra})
 
 
-def test_boss_has_no_level_and_liepin_starts_at_one(db):
-    assert outreach_level.current(db,'boss') is None and outreach_level.limits(db,'boss') is None
+def test_liepin_starts_at_one(db):
     assert outreach_level.current(db,'liepin')==1
     lv=outreach_level.limits(db,'liepin');assert (lv.daily,lv.hourly,lv.views,lv.batch_reviews,lv.batch_gap,lv.actions_hour,lv.actions_day,lv.navigations_hour)==(5,2,24,3,900,40,250,6)
     assert db.puts==0   # 只读不落库
@@ -45,11 +44,39 @@ def test_level_five_matches_the_platform_quota(db):
     assert outreach_level.LEVELS['liepin'][4].daily==50 and [l.daily for l in outreach_level.LEVELS['liepin']]==[5,10,20,35,50]
 
 
+@pytest.mark.real_limits   # 12-03 BOSS 第 1 级页面操作的真实值 60／350
 def test_level_table_is_the_design_table_verbatim():
-    # 12-02 设计 6.2：整张表原样，只有猎聘一项。
-    assert list(outreach_level.LEVELS)==['liepin']
+    # 12-02 设计 6.2：猎聘整张表原样；12-03 管理员：BOSS 首聊提到每天 20，分级快升 8 → 12 → 20。
+    assert sorted(outreach_level.LEVELS)==['boss','liepin']
     assert [tuple(l) for l in outreach_level.LEVELS['liepin']]==[
         (5,2,24,3,900,40,250,6),(10,3,30,3,900,50,300,6),(20,5,60,4,720,80,450,8),(35,8,105,6,600,110,600,10),(50,11,150,6,480,140,750,12)]
+    assert [tuple(l) for l in outreach_level.LEVELS['boss']]==[(8,2,24,3,900,60,350,6),(12,3,36,3,900,60,350,6),(20,5,60,4,720,80,450,8)]
+
+
+@pytest.mark.real_limits   # 看真实的每批审阅份数区间（conftest 默认把它钉成上限）
+def test_boss_level_one_is_exactly_the_old_fixed_limits(db):
+    # 12-03：BOSS 第 1 级的首聊各项与分级之前的固定上限一字不差（每天 8、每小时 2、看资料 24、每批 1–3 份、间隔约 15 分钟、整页跳转 6）；页面操作当天另提到 60／350。
+    from cloakup import autopilot, job_quota
+    from cloakup.config import PacingConfig
+    lv=outreach_level.limits(db,'boss');assert outreach_level.current(db,'boss')==1 and db.puts==0
+    assert (lv.daily,lv.hourly,lv.views)==(job_quota.ACCOUNT_DAILY_CAP,job_quota.HOURLY_CAP_MAX,job_quota.PROFILE_VIEW_CAP)
+    assert (1,lv.batch_reviews)==autopilot.FIRST_CONTACT_REVIEWS_PER_BATCH and lv.batch_gap==autopilot.OUTREACH_BATCH_GAP
+    # 12-03 管理员（回复积压）：BOSS 页面操作每小时 40 → 60、每天 250 → 350（与 L2 相同）；整页跳转仍是每小时 6。
+    cfg=PacingConfig();assert (lv.actions_hour,lv.actions_day,lv.navigations_hour)==(60,350,cfg.max_navigations_per_hour)
+
+
+def test_boss_top_level_is_the_platform_quota_of_twenty(db):
+    assert outreach_level.LEVELS['boss'][-1].daily==20 and outreach_level.LEVELS['boss'][-1]==outreach_level.LEVELS['liepin'][2]
+    db.put('outreach_level','boss',{'level':3,'locked':False,'since_day':'2026-12-05','last_evaluated_day':'2026-12-05','history':[]})
+    assert outreach_level.evaluate(db,'boss','2026-12-08',_facts())=={'from':3,'to':3,'reason':'clean_day'}   # 到顶不再升
+    with pytest.raises(ValueError,match='级别只能在 1 到 3 之间，且不能调高'):outreach_level.set_level(db,'boss',4,None)
+
+
+def test_boss_clean_days_promote_8_12_20(db):
+    seen=[outreach_level.limits(db,'boss').daily]
+    for day in ('2026-12-04','2026-12-05'):outreach_level.evaluate(db,'boss',day,_facts());seen.append(outreach_level.limits(db,'boss').daily)
+    assert seen==[8,12,20]
+    outreach_level.reset(db,'boss','platform_risk');assert outreach_level.limits(db,'boss').daily==8
 
 
 def test_limits_follow_the_stored_level(db):
@@ -139,7 +166,8 @@ def test_admin_can_only_lower_or_lock(db,logs):
 
 
 def test_platform_without_table_cannot_be_changed(db):
-    for call in (lambda:outreach_level.evaluate(db,'boss','2026-12-03',_facts()),lambda:outreach_level.reset(db,'boss','x'),lambda:outreach_level.set_level(db,'boss',1,None)):
+    assert outreach_level.current(db,'other') is None and outreach_level.limits(db,'other') is None
+    for call in (lambda:outreach_level.evaluate(db,'other','2026-12-03',_facts()),lambda:outreach_level.reset(db,'other','x'),lambda:outreach_level.set_level(db,'other',1,None)):
         with pytest.raises(ValueError):call()
     assert db.puts==0
 
@@ -297,4 +325,16 @@ def test_pending_day_is_the_last_active_day_not_yet_evaluated(db):
     assert outreach_level.pending_day(db,'liepin','2026-12-07')=='2026-12-03'   # 隔了周末也评上一个有执行的那天
     outreach_level.evaluate(db,'liepin','2026-12-03',_facts())
     assert outreach_level.pending_day(db,'liepin','2026-12-07') is None
-    with pytest.raises(ValueError):outreach_level.pending_day(db,'boss','2026-12-07')
+    with pytest.raises(ValueError):outreach_level.pending_day(db,'other','2026-12-07')
+
+
+def test_admin_can_raise_only_with_the_explicit_flag_12_03(db, logs):
+    # 12-03 管理员：“全部要提升，以平台的额度为上限，一步到位”。不带调高标记照旧只能调低；带上 raise_ 可以直接调到任意一级（不超过表），记 admin_raise。
+    with pytest.raises(ValueError):outreach_level.set_level(db, 'boss', 3, None)
+    doc = outreach_level.set_level(db, 'boss', 3, None, raise_=True)
+    assert doc['level'] == 3 and outreach_level.limits(db, 'boss').daily == 20 and doc['history'][-1]['reason'] == 'admin_raise'
+    assert outreach_level.set_level(db, 'liepin', 5, None, raise_=True)['level'] == 5 and outreach_level.limits(db, 'liepin').daily == 50
+    with pytest.raises(ValueError, match='级别只能在 1 到 3 之间'):outreach_level.set_level(db, 'boss', 4, None, raise_=True)
+    assert any(f.get('reason') == 'admin_raise' and f.get('to_level') == 3 for c, f in logs)
+    # 风险提示照样退回第 1 级。
+    outreach_level.reset(db, 'boss', 'platform_risk');assert outreach_level.current(db, 'boss') == 1
