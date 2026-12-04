@@ -2936,6 +2936,12 @@ def make_server(manager: Workbench, port: int = 8765):
 
 def serve(root: Path, port: int = 8765):
     manager = Workbench(root)
+    # 12-04 管理员：新机器第一次启动时自动带上随代码分发的默认方案（库里已有场景模板就不动）；失败只记日志，不挡启动。
+    try:
+        from . import scheme_package
+        scheme_package.seed_default(manager.db)
+    except Exception:
+        logging.getLogger("cloakup.web").exception("默认方案自动导入失败，可以稍后用 scripts/import_scheme.py 手动导入")
     try:
         server = make_server(manager, port)
     except Exception:

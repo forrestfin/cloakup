@@ -13,7 +13,7 @@ def test_sigbreak_stops_like_sigterm(monkeypatch, tmp_path):
     monkeypatch.setattr(signal, "signal", fake_signal)
     closed = []
     class FakeManager:
-        def __init__(self, root): pass
+        def __init__(self, root): self.db = None
         def close(self): closed.append(1)
     class FakeServer:
         server_port = 8765
@@ -21,6 +21,8 @@ def test_sigbreak_stops_like_sigterm(monkeypatch, tmp_path):
         def server_close(self): pass
     monkeypatch.setattr(workbench, "Workbench", FakeManager)
     monkeypatch.setattr(workbench, "make_server", lambda manager, port: FakeServer())
+    from cloakup import scheme_package
+    monkeypatch.setattr(scheme_package, "seed_default", lambda db: None)
     workbench.serve(tmp_path, 0)
     registered = {signum: handler for signum, handler in calls[:2]}
     assert set(registered) == {signal.SIGTERM, 21}

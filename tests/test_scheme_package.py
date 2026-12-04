@@ -116,3 +116,58 @@ def test_scripts_round_trip_and_refuse_a_damaged_bundle(tmp_path):
     bundle.write_bytes(bundle.read_bytes() + b' ')
     bad = run('import_scheme.py', str(bundle), '--root', str(tmp_path / 'new'), db=tmp_path / 'new')
     assert bad.returncode != 0 and 'sha256' in bad.stderr
+
+
+def test_seed_default_fills_only_an_empty_machine(tmp_path):
+    # 12-04 管理员选定：调好的方案随代码仓库分发，新机器第一次启动（库里还没有任何场景模板）时自动带上；已有模板的机器（如 Mac）不动。
+    import json
+    db, boss, liepin = _source(tmp_path / 'old');path = tmp_path / 'default.json'
+    path.write_text(json.dumps(S.export_scheme(db), ensure_ascii=False), encoding='utf-8')
+    new = Database(tmp_path / 'new')
+    report = S.seed_default(new, path, now=NOW)
+    assert sorted(r['action'] for r in report) == ['created', 'created'] and new.get('scenario_template', boss['id'])['policy'] == boss['policy']
+    assert S.seed_default(new, path, now=NOW) is None  # 已有模板：不再导
+    assert S.seed_default(db, path, now=NOW) is None and db.get('scenario_template', boss['id'])['revision'] == 3
+    assert S.seed_default(Database(tmp_path / 'empty'), tmp_path / 'missing.json', now=NOW) is None
+
+
+def test_shipped_default_scheme_has_boss_and_liepin_templates():
+    import json
+    bundle = json.loads(S.DEFAULT_SCHEME.read_text(encoding='utf-8'))
+    S._check(bundle)
+    engines = {d['payload']['engine'] for d in bundle['documents'] if d['kind'] == 'scenario_template'}
+    assert engines == {'boss_sourcing', 'liepin_sourcing'}
+    assert {d['kind'] for d in bundle['documents']} == {'scenario_template', 'scenario_test_context'}
+
+
+def test_serve_seeds_the_default_scheme_on_a_fresh_machine(monkeypatch, tmp_path):
+    from cloakup import workbench
+    seeded = []
+    class FakeManager:
+        def __init__(self, root): self.db = 'db-of-' + str(root)
+        def close(self): pass
+    class FakeServer:
+        server_port = 8765
+        def serve_forever(self): raise KeyboardInterrupt()
+        def server_close(self): pass
+    monkeypatch.setattr(workbench, 'Workbench', FakeManager)
+    monkeypatch.setattr(workbench, 'make_server', lambda manager, port: FakeServer())
+    monkeypatch.setattr(S, 'seed_default', lambda db, *a, **k: seeded.append(db))
+    workbench.serve(tmp_path, 0)
+    assert seeded == ['db-of-' + str(tmp_path)]
+
+
+def test_import_default_flag_updates_an_existing_machine(tmp_path):
+    # 已有机器更新默认方案：import_scheme.py --default --overwrite（仓库里的默认方案由 git 保证完整，不要 .sha256）。
+    import os, subprocess, sys
+    from pathlib import Path
+    repo = Path(__file__).resolve().parents[1]
+    (tmp_path / 'data').mkdir()
+    env = {**os.environ, 'DATABASE_URL': 'sqlite:///' + str(tmp_path / 'data' / 'cloakup.db')}
+    run = lambda *args: subprocess.run([sys.executable, str(repo / 'scripts' / 'import_scheme.py'), *args, '--root', str(tmp_path)], capture_output=True, text=True, env=env)
+    first = run('--default')
+    assert first.returncode == 0 and first.stdout.count('已新建') == 3
+    again = run('--default', '--overwrite')
+    assert again.returncode == 0 and again.stdout.count('已替换进已有模板') == 3
+    both = run('x.json', '--default')
+    assert both.returncode != 0 and '二选一' in both.stderr

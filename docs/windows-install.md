@@ -3,8 +3,8 @@
 本手册带你从一台**全新的 Windows 电脑**开始，一步步装到工作台能自己开机运行、能远程查看和维护为止。每一步都写了“怎么做”和“✅ 怎么确认做对了”，按顺序照做即可。
 
 - 适用：无人值守的 Windows 专用机，**不能虚拟化**（没有 Docker Desktop、WSL2、Hyper-V），工作台直接装在系统上运行。
-- **分发方式**（2026-12-04 管理员决定）：每台新机器都用**新的 BOSS／猎聘账号和新的岗位**，岗位信息不迁移。跨机器复用的只有**方案包**：场景模板（如“BOSS · 候选人寻访”“猎聘 · 脱敏寻访”的通用策略、话术模板、规划提示词、通用执行参数）和它们的测试事实。
-- 主线：第 1–8 章装好机器 → 第 9 章导入方案包、登录新账号、建岗位和任务、应用方案、上线。
+- **分发方式**（2026-12-04 管理员决定）：每台新机器都用**新的 BOSS／猎聘账号和新的岗位**，岗位信息不迁移。跨机器复用的只有**方案**：场景模板（如“BOSS · 候选人寻访”“猎聘 · 脱敏寻访”的通用策略、话术模板、规划提示词、通用执行参数）和它们的测试事实，随代码仓库分发，新机器第一次启动自动带上。
+- 主线：第 1–8 章装好机器 → 第 9 章确认方案已自动带上、登录新账号、建岗位和任务、应用方案、上线。
 - 附录 A 是一次性把 Mac 上现有账号的整套配置原样搬过来的做法，附录 B 是它的回滚；新机器分发用不到。
 - 设计背景见 `docs/superpowers/specs/2026-12-03-windows-native-migration-design.md`。
 - `docs/windows-deployment.md` 是 Docker Desktop + WSL2 的旧指引，专用机不能虚拟化，**不适用**。
@@ -22,7 +22,7 @@
 6. 开机自启：任务计划程序
 7. 每晚备份
 8. 首次启动与验收
-9. 导入方案包、建岗位和任务、上线
+9. 方案、建岗位和任务、上线
 10. 日常运维
 11. 常见问题
 12. 速查表
@@ -57,7 +57,7 @@
 - [ ] **私有代码仓库**的访问方式（建议给这台机器配一个只读的部署密钥）和线上用的分支名。
 - [ ] **CloakBrowser 许可**：向 CloakBrowser 确认许可是否绑定机器、能同时用几个浏览器（每台机器两个：BOSS、猎聘）；不够的话先办好，否则浏览器起不来。
 - [ ] **这台机器要用的 BOSS／猎聘新账号**（扫码登录用的手机在手边），以及要上线的岗位资料（问候语、已确认事实、FAQ、必须项）。
-- [ ] **方案包**：从已经调好方案的机器导出的 `cloakup-scheme-<时间>.json` 和同名 `.sha256`（导出方法见 §9.2）。
+- 方案不用另外准备：调好的场景模板随代码仓库分发（`cloakup\schemes\default.json`），新机器第一次启动自动带上（§9.1）。
 - [ ] **模型网关凭据**：网关地址、令牌（或 API Key）、模型名。
 - [ ] **飞书凭据**（可选）：`LARK_APP_ID`、`LARK_APP_SECRET`，用于待办提醒。
 - [ ] **备份盘**：另一块硬盘或网络盘，每晚备份用（§7）。
@@ -360,7 +360,7 @@ mkdir D:\cloakup\data\docker
 
 ## 8. 首次启动与验收
 
-这一章只验证机器本身，先不登录平台账号（登录放在 §9）。
+这一章只验证机器本身，先不登录平台账号（登录放在 §9）。第一次启动时工作台会自动导入随代码分发的默认方案（§9.1）。
 
 ### 8.1 跑单元测试
 
@@ -406,36 +406,26 @@ curl.exe http://127.0.0.1:8766/api/health
 
 ---
 
-## 9. 导入方案包、建岗位和任务、上线
+## 9. 方案、建岗位和任务、上线
 
 以下都在工作台里做：开 SSH 隧道（§3），在自己电脑的浏览器打开 `http://127.0.0.1:8766`。工作台已经在 §8 启动过，没在运行就 `schtasks /Run /TN cloakup-workbench`。菜单与按钮的完整对照见 `docs/workbench-map.md`。
 
-### 9.1 先导入方案包（建任务之前做）
+### 9.1 方案：第一次启动时自动带上
 
-方案包要在**建任务之前**导入：建任务时，如果库里还没有同一“网站 + 场景”的模板，工作台会按默认设置自动生成一份，之后导入的同场景方案默认会被跳过（要替换得加 `--overwrite`）。
+调好的场景模板（“BOSS · 候选人寻访”“猎聘 · 脱敏寻访”的目标、沟通策略、问候语模板、规划提示词和通用执行参数）随代码仓库分发，放在 `cloakup\schemes\default.json`。工作台**第一次启动时，如果库里还没有任何场景模板，会自动导入它**（§8 启动时已经完成），不用手动操作。
 
-- [ ] 把方案包两个文件（`cloakup-scheme-<时间>.json` 和 `.sha256`）拷到 `D:\cloakup\data\scheme\`（U 盘或 `scp`）。
-- [ ] 导入（`cloakup` 的 cmd，先运行 §0 的三行；工作台开着也可以导）：
-  ```bat
-  .venv\Scripts\python.exe scripts\import_scheme.py data\scheme\cloakup-scheme-<时间>.json
-  ```
-  ✅ 每个模板一行，显示“已新建”。显示“已有同场景模板，未改动”的，说明这台机器上已经有同场景模板（比如先建了任务）；确认要用方案包里的替换它，就加 `--overwrite` 再运行一次（会保留旧版本记录）。`.sha256` 对不上会拒绝，什么都不写。
 - [ ] 工作台“高级 → 场景模板”。
-  ✅ 能看到方案包里的模板（如“BOSS · 候选人寻访”“猎聘 · 脱敏寻访”）。
-
-### 9.2 方案包从哪来（在调好方案的机器上导出）
-
-- 在 Windows 机器上（`cloakup` 的 cmd，先运行 §0 的三行；只读数据库，不影响运行）：
+  ✅ 能看到“BOSS · 候选人寻访”和“猎聘 · 脱敏寻访”。
+- 没看到（比如第一次启动前就建过任务，工作台已按默认设置生成了模板）：手动导入并替换（`cloakup` 的 cmd，先运行 §0 的三行）：
   ```bat
-  .venv\Scripts\python.exe scripts\export_scheme.py data\scheme
+  .venv\Scripts\python.exe scripts\import_scheme.py --default --overwrite
   ```
-- 在 Mac（Docker）上：
-  ```bash
-  cd <Mac 上的仓库目录>
-  mkdir -p data/scheme
-  docker compose run --rm --no-deps -T --entrypoint sh -v "$PWD:/src:ro" -v "$PWD/data/scheme:/out" app -c 'export DATABASE_URL="postgresql+psycopg://cloakup:$(cat /run/secrets/postgres_password)@db:5432/cloakup"; python /src/scripts/export_scheme.py /out --root /data'
-  ```
-- ✅ 得到 `cloakup-scheme-<时间>.json` 和同名 `.sha256`，屏幕上列出导出的模板。方案包只有场景模板和测试事实，不含岗位、任务、账号、候选人和授权记录，可以发给任何一台新机器。
+  ✅ 每个模板一行，显示“已新建”或“已替换进已有模板”。
+
+### 9.2 方案从哪来、怎么更新
+
+- 默认方案由维护方在调好方案的机器上导出、提交到代码仓库（§9.7）。仓库是公开的，方案内容随之公开（2026-12-04 管理员确认）；里面只有通用策略和话术模板，没有岗位、账号或候选人信息。
+- 也可以不经过仓库，单独传一份方案包：在源机器上 `.venv\Scripts\python.exe scripts\export_scheme.py data\scheme` 导出（得到 `cloakup-scheme-<时间>.json` 和 `.sha256`），拷到这台机器后 `.venv\Scripts\python.exe scripts\import_scheme.py data\scheme\cloakup-scheme-<时间>.json [--overwrite]` 导入。
 
 ### 9.3 登录这台机器的新账号
 
@@ -451,7 +441,7 @@ curl.exe http://127.0.0.1:8766/api/health
 
 ### 9.5 把方案应用到任务（自动验收并发布）
 
-- [ ] 菜单“高级 → 场景模板”，选中方案包导入的模板 → “应用到任务”，勾选刚建的任务。只能应用到同一“网站 + 场景”的任务；任务必须是暂停的。
+- [ ] 菜单“高级 → 场景模板”，选中“BOSS · 候选人寻访”或“猎聘 · 脱敏寻访” → “应用到任务”，勾选刚建的任务。只能应用到同一“网站 + 场景”的任务；任务必须是暂停的。
 - [ ] 系统会对每个任务自动起草 → 隔离验收 → 通过后发布，并记下任务用的是哪一版方案。
   ✅ 应用记录里每个任务显示“已应用”。验收没通过的，任务保持原样，按报告修改后再应用。
 - [ ] 在任务页右上角点“继续”，开始运行。
@@ -468,7 +458,14 @@ curl.exe http://127.0.0.1:8766/api/health
 
 ### 9.7 以后更新方案
 
-调好方案的机器重新导出方案包（§9.2），在各台机器上用 `--overwrite` 导入，再到“高级 → 场景模板”把新版本应用到任务（同样会自动验收、发布；应用前先暂停任务）。
+1. 维护方在调好方案的机器上写出新的默认方案，提交并推送：
+   - Windows：`.venv\Scripts\python.exe scripts\export_scheme.py --default`
+   - Mac（Docker）：`docker compose run --rm --no-deps -T --entrypoint sh -v "$PWD:/src" app -c 'export DATABASE_URL="postgresql+psycopg://cloakup:$(cat /run/secrets/postgres_password)@db:5432/cloakup"; cd /src && python scripts/export_scheme.py --default --root /data'`
+2. 之后新装的机器自动带上新方案。
+3. 已经在运行的机器：先更新代码（§10.2），再导入并替换，最后到“高级 → 场景模板”把新版本应用到任务（应用前先暂停任务；会自动验收、发布）：
+   ```bat
+   .venv\Scripts\python.exe scripts\import_scheme.py --default --overwrite
+   ```
 
 ---
 
@@ -564,7 +561,7 @@ cd /d D:\cloakup
 | 启动器标记 | `data\launcher\running`（在运行）、`stop`（停止请求）、`halted.json`（停止自动重启） |
 | 停止／启动 | `type nul > data\launcher\stop`／`schtasks /Run /TN cloakup-workbench` |
 | 更新 | `.venv\Scripts\python.exe scripts\windows_up.py` |
-| 方案包 | 导出 `scripts\export_scheme.py <目录>`／导入 `scripts\import_scheme.py <包> [--overwrite]`，再到“高级 → 场景模板”应用到任务 |
+| 方案 | 默认方案 `cloakup\schemes\default.json`，第一次启动自动导入；手动：`scripts\import_scheme.py --default [--overwrite]`；更新：`scripts\export_scheme.py --default` 后提交推送 |
 | 一次性整套迁移 | 附录 A：`scripts/export_config.py`（Mac）／`scripts\import_config.py`（Windows，空库） |
 
 ---

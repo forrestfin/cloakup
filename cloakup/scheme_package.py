@@ -8,12 +8,16 @@
 那份模板（保留它的 id，修订号加 1，留历史版本）。导入后还要在新机器上把模板应用到任务（会做隔离验收）才对任务生效。
 """
 import copy
+import json
 import time
+from pathlib import Path
 
 from .scenario_workspace import DEFAULT_TEST_FACTS, same_scenario, template_engine
 
 FORMAT = 'cloakup-scheme/1'
 KINDS = ('scenario_template', 'scenario_test_context')
+# 12-04 管理员选定：调好的方案随代码仓库分发（仓库公开，方案内容随之公开，管理员已确认），新机器第一次启动时自动带上。
+DEFAULT_SCHEME = Path(__file__).with_name('schemes') / 'default.json'
 
 
 def export_scheme(db) -> dict:
@@ -69,4 +73,13 @@ def import_scheme(db, bundle: dict, *, overwrite: bool = False, now: float) -> l
             db.put('scenario_template', existing['id'], record, expected=existing['revision'], history=True)
             _write_context(db, existing['id'], contexts.get(incoming['id']))
             report.append({**row, 'action': 'replaced', 'existing_id': existing['id']})
+    return report
+
+
+def seed_default(db, path: Path = DEFAULT_SCHEME, *, now: float | None = None) -> list[dict] | None:
+    """新机器第一次启动：库里还没有任何场景模板时，导入随代码分发的默认方案包。已有模板（老机器、已经导入过或建过任务）就什么都不做，返回 None。"""
+    if db.list('scenario_template') or not Path(path).exists():return None
+    report = import_scheme(db, json.loads(Path(path).read_text(encoding='utf-8')), now=time.time() if now is None else now)
+    from .logbook import log
+    log('state', type='scheme_seed', actor='system', reason='default_scheme_first_start', created=[r['id'] for r in report if r['action'] == 'created'])
     return report

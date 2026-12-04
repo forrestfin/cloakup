@@ -30,7 +30,7 @@
 
 目前线上仍是 Mac + Docker（见下一节）。切换到 Windows 专用机之后，线上运行在一台无人值守、不能虚拟化的 Windows 专用机上：PostgreSQL 17、工作台和两个有头浏览器（BOSS、猎聘并排在同一块桌面上）都直接装在 Windows 上，由任务计划程序 `cloakup-workbench` 在 `cloakup` 用户登录时运行启动器 `scripts/windows_run.py`；更新用 `scripts/windows_up.py`。工作台只监听 `127.0.0.1:8766`，远程经 SSH 隧道（`ssh -L 8766:127.0.0.1:8766 cloakup@<机器地址>`）访问。
 
-从零安装、导入方案包上线（每台机器新账号 + 新岗位，只分发方案包）、日常运维的逐步操作见安装手册 `docs/windows-install.md`；设计见 `docs/superpowers/specs/2026-12-03-windows-native-migration-design.md`。`docs/windows-deployment.md` 是 Docker Desktop + WSL2 的旧指引，不适用于专用机。
+从零安装、上线（每台机器新账号 + 新岗位；调好的场景模板随仓库分发在 `cloakup/schemes/default.json`，第一次启动自动带上）、日常运维的逐步操作见安装手册 `docs/windows-install.md`；设计见 `docs/superpowers/specs/2026-12-03-windows-native-migration-design.md`。`docs/windows-deployment.md` 是 Docker Desktop + WSL2 的旧指引，不适用于专用机。
 
 ## 启动（Docker，目前的线上方式）
 
