@@ -28,6 +28,7 @@ DEFAULT_POLICY={
          'risks':['缺少岗位事实时不编造','页面或身份未核验时不执行业务动作','任务参数与权限由程序约束']}}
 DEFAULT_TEST_FACTS={'role':'示例岗位','location':'工作地点待确认','duties':'负责人才寻访、沟通与交付','requirements':'具有相关工作经验，具体要求以测试事实为准','compensation':'薪酬结构需进一步确认，不承诺具体金额','faq':''}
 FACT_FIELDS=set(DEFAULT_TEST_FACTS)
+SAFE_POINT_WAIT=900  # 一键应用暂停任务后最多等这么久（秒）让执行器到安全点
 
 
 def website_key(website):
@@ -49,9 +50,38 @@ def template_engine(template):
 def same_scenario(template,engine,scenario):return template_engine(template)==engine and template['scenario']==scenario
 
 
+def task_fits(template,task)->bool:
+ """任务与方案同一网站 + 场景（ScenarioWorkspace.compatible 的同一规则，供不带工作台的地方用）。"""
+ from .scenarios import scenario_for_host
+ cfg=task.get('config') or {};site=scenario_for_host(urlparse(cfg.get('website') or '').hostname)
+ return bool(site) and site['engine']==cfg.get('engine') and same_scenario(template,cfg.get('engine'),cfg.get('scenario'))
+
+
+def pending_apply(db)->dict[str,list[str]]:
+ """12-04 管理员“以仓库为准”：每份方案下还没用上当前版本的任务（没应用过，或应用的是旧版本）。{模板 id: [任务 id]}"""
+ bindings={b['id']:b for b in db.list('scenario_binding')};tasks=db.list('task');result={}
+ for template in db.list('scenario_template'):
+  current=digest(template['policy'])
+  ids=sorted(t['id'] for t in tasks if task_fits(template,t) and (bindings.get(t['id']) or {}).get('policy_hash')!=current)
+  if ids:result[template['id']]=ids
+ return result
+
+
+def scenario_choices(db,engine)->list[str]:
+ """寻访任务“业务场景”可选的值（12-04 管理员：一个网站 + 场景就是一份独立的方案）：该网站已登记的默认场景，加上已有方案的场景。"""
+ from .scenarios import scenario_for_engine
+ default=scenario_for_engine(engine).get('default_scenario') or ''
+ existing=sorted({t['scenario'] for t in db.list('scenario_template') if template_engine(t)==engine})
+ return ([default] if default else [])+[x for x in existing if x!=default]
+
+
 class ScenarioWorkspace:
  def __init__(self,manager):
   self.m=manager;self.db=manager.db;self.workers={};self.locks={}
+  for record in self.db.list('scheme_apply_all'):
+   if record['status'] in ('waiting','applying'):
+    record.update(status='interrupted',finished_at=time.time(),error='服务重启中断一键应用；被暂停的任务保持暂停，请确认后在任务页恢复或重新应用')
+    self.db.put('scheme_apply_all',record['id'],record)
   for record in self.db.list('scenario_apply'):
    if record['status'] in ('queued','validating','applying'):
     record.update(status='interrupted',finished_at=time.time(),error='服务重启中断应用；已应用任务以各任务记录为准，未应用任务保留原配置')
@@ -99,6 +129,8 @@ class ScenarioWorkspace:
    try:self.db.get('scenario_template',ident);continue
    except FileNotFoundError:pass
    if any(same_scenario(t,spec['engine'],task['config']['scenario']) for t in self.db.list('scenario_template')):continue
+   # 12-04：这个网站已有方案时不再按任务另建一份（任务场景须从已有场景中选，见 platform.TaskStore.save）
+   if any(template_engine(t)==spec['engine'] for t in self.db.list('scenario_template')):continue
    policy=copy.deepcopy(DEFAULT_POLICY)
    for key in COMMON_KEYS:
     if key in task['config'].get('execution',{}):policy['execution'][key]=copy.deepcopy(task['config']['execution'][key])
@@ -109,14 +141,21 @@ class ScenarioWorkspace:
 
  def catalog(self):
   from .scenarios import SCENARIOS
+  from .scheme_package import is_follower  # 方案包模块依赖本模块，放在函数里导入
   self.bootstrap()
   sessions=[{k:v for k,v in s.items() if k not in ('traces',)} for s in self.db.list('scenario_session')]
   # 已登记但还没建立模板的场景也要出现在前端，不能只显示已经保存的模板。
   available=[{'engine':s['engine'],'label':s['label'],'website':s['default_website'],'scenario':s['default_scenario'],'platform':s['platform'],'page_adapter':s['page_adapter'],'hosts':list(s['hosts'])} for s in SCENARIOS.values() if s['kind']=='sourcing']
   return {'templates':self.db.list('scenario_template'),'available':available,'sessions':sessions,'test_contexts':self.db.list('scenario_test_context'),
-   'versions':self.db.list('scenario_version'),'applications':self.db.list('scenario_apply')[:30],'bindings':self.db.list('scenario_binding')}
+   'versions':self.db.list('scenario_version'),'applications':self.db.list('scenario_apply')[:30],'bindings':self.db.list('scenario_binding'),'repo_managed':is_follower(),
+   'pending_apply':pending_apply(self.db),'apply_all':self.db.list('scheme_apply_all')}
+
+ def _repo_guard(self):
+  from .scheme_package import REPO_MANAGED_TEXT,is_follower
+  if is_follower():raise ValueError(REPO_MANAGED_TEXT)
 
  def create(self,body):
+  self._repo_guard()
   from .scenarios import scenario_for_host
   website=body.get('website','https://www.zhipin.com')
   spec=scenario_for_host(urlparse(website).hostname)
@@ -134,6 +173,7 @@ class ScenarioWorkspace:
   return record
 
  def save(self,ident,body):
+  self._repo_guard()
   current=self.db.get('scenario_template',ident)
   if current['revision']!=body.get('expected_revision'):raise ValueError('通用方案已被其他操作修改，本地输入已保留，请重新载入后比较')
   policy=self.checked_policy(body.get('policy'))
@@ -143,6 +183,7 @@ class ScenarioWorkspace:
   return current
 
  def test_context(self,ident,body):
+  self._repo_guard()
   self.db.get('scenario_template',ident);current=self.db.get('scenario_test_context',ident)
   if body.get('expected_revision')!=current['revision']:raise ValueError('测试事实已变化，请刷新后重试')
   facts=body.get('facts')
@@ -224,10 +265,7 @@ class ScenarioWorkspace:
   self._append(session,text,reply,template['revision'],{'outcome':outcome,'policy_revision':template['revision'],'facts_revision':session['facts_revision'],'real_writes':0},explanation)
   return {'session':session,'template':template,'simulation':True,'real_writes':0}
 
- def compatible(self,template,task):
-  from .scenarios import scenario_for_host
-  cfg=task['config'];site=scenario_for_host(urlparse(cfg.get('website') or '').hostname)
-  return bool(site) and site['engine']==cfg['engine'] and same_scenario(template,cfg['engine'],cfg['scenario'])
+ def compatible(self,template,task):return task_fits(template,task)
 
  def compose(self,template,task):
   bundle=copy.deepcopy(self.db.get('agent_bundle',self.m.agent_workspace.bootstrap(task['id'])['version_id'])['bundle']);p=template['policy']
@@ -237,7 +275,8 @@ class ScenarioWorkspace:
   # Existing job business preferences are immutable under a generic template apply.
   return bundle
 
- def apply(self,ident,body):
+ def apply(self,ident,body,*,scenario_override=None):
+  # scenario_override：合并方案时把任务的业务场景改成目标方案的场景，随草案一起验收、发布（已发布的任务不能直接改配置）
   template=self.db.get('scenario_template',ident);ids=body.get('task_ids')
   if body.get('expected_revision')!=template['revision']:raise ValueError('方案已变化，请确认最新内容后应用')
   if not isinstance(ids,list) or not ids or len(ids)>20 or len(ids)!=len(set(ids)):raise ValueError('请选择1至20个不同任务')
@@ -246,21 +285,131 @@ class ScenarioWorkspace:
   members={m['id']:m for m in self.m.account_execution.members()};owner=busy_on(self.m,platform_for(template_engine(template)))  # 只看模板平台的执行器
   for tid in ids:
    task=self.m.definitions.get(tid)
+   if scenario_override:task={**task,'config':{**task['config'],'scenario':scenario_override}}
    if not self.compatible(template,task):raise ValueError('只能应用到同一网站与场景的任务')
    if members.get(tid,{}).get('status')=='running' or owner and (owner.get('active_case_id') in task['config']['case_ids'] or owner.get('task_id')==tid):raise ValueError('请先暂停所选任务并等待安全点，应用不会自动启动')
    self.compose(template,task)
   if any(set(ids)&set(j['task_ids']) and j['status'] in ('queued','validating','applying') for j in self.db.list('scenario_apply')):raise ValueError('所选任务已有应用操作正在进行')
-  job={'id':uuid.uuid4().hex,'template_id':ident,'template_revision':template['revision'],'policy_hash':digest(template['policy']),'policy':copy.deepcopy(template['policy']),'task_ids':ids,'status':'queued','results':[],'created_at':time.time(),'configuration_scope':'common_policy_only'}
+  job={'scenario_override':scenario_override,'id':uuid.uuid4().hex,'template_id':ident,'template_revision':template['revision'],'policy_hash':digest(template['policy']),'policy':copy.deepcopy(template['policy']),'task_ids':ids,'status':'queued','results':[],'created_at':time.time(),'configuration_scope':'common_policy_only'}
   self.db.put('scenario_apply',job['id'],job)
   self.workers[job['id']]=asyncio.create_task(self._apply(job['id']))
   return job
+
+ def apply_all(self,ident,body):
+  """12-04：一键把方案应用到所有待更新的任务。先暂停其中运行中的任务（管理员操作），后台等安全点、隔离验收、发布，再恢复原来在运行的任务。"""
+  template=self.db.get('scenario_template',ident)
+  if body.get('expected_revision')!=template['revision']:raise ValueError('方案已变化，请确认最新内容后应用')
+  ids=pending_apply(self.db).get(ident) or []
+  if not ids:raise ValueError('没有待应用这份方案的任务')
+  if any(r.get('status') in ('waiting','applying') for r in self.db.list('scheme_apply_all') if r['id']==ident):raise ValueError('这份方案已有一键应用正在进行')
+  from .logbook import log
+  members={m['id']:m for m in self.m.account_execution.members()};running=[tid for tid in ids if members.get(tid,{}).get('status')=='running']
+  for tid in running:self.m.account_execution.set_task(tid,members[tid]['case_ids'],'paused',actor='admin',reason='scheme_apply')
+  log('state',type='scheme_apply_all',step='paused',template_id=ident,task_ids=ids,paused=running,actor='admin',reason='scheme_apply')
+  record={'id':ident,'status':'waiting','task_ids':ids,'paused':running,'template_revision':template['revision'],'started_at':time.time()}
+  self.db.put('scheme_apply_all',ident,record)
+  self.workers['all:'+ident]=asyncio.create_task(self._apply_all(ident,template['revision'],ids,running))
+  return record
+
+ async def _apply_all(self,ident,revision,ids,running):
+  from .logbook import log
+  from .pacing import jitter
+  record=self.db.get('scheme_apply_all',ident)
+  try:
+   deadline=time.time()+SAFE_POINT_WAIT
+   while True:
+    try:job=self.apply(ident,{'expected_revision':revision,'task_ids':ids});break
+    except ValueError as exc:
+     # 刚暂停的任务要等执行器到安全点；有上限、带抖动地等，等不到就放弃并恢复
+     if '暂停' not in str(exc) or time.time()>deadline:raise
+     await asyncio.sleep(jitter(10))
+   record.update(status='applying',apply_job=job['id']);self.db.put('scheme_apply_all',ident,record)
+   await self.workers[job['id']]
+   done=self.db.get('scenario_apply',job['id']);record.update(status=done['status'],error=done.get('error'))
+  except asyncio.CancelledError:record.update(status='interrupted',error='一键应用被中断');raise
+  except Exception as exc:record.update(status='failed',error=str(exc) if isinstance(exc,ValueError) else '一键应用没有完成，请查看日志')
+  finally:
+   resumed=[]
+   for tid in running:
+    # 通过的按新方案恢复；没通过的按原版本恢复（生效配置没变），待办会继续提示还没用上新方案
+    try:await self.m.start_account_task(tid,actor='system',reason='scheme_applied');resumed.append(tid)
+    except Exception as exc:record.setdefault('resume_errors',{})[tid]=str(exc)[:200]
+   record.update(resumed=resumed,finished_at=time.time());self.db.put('scheme_apply_all',ident,record)
+   log('state',type='scheme_apply_all',step='finished',template_id=ident,status=record['status'],resumed=resumed,actor='system',reason='scheme_apply')
+
+ def merge_preview(self,source_id,target_id)->dict:
+  """合并前的预览（只读）：哪些任务会改到目标场景、目标方案哪些部分会换成来源方案的内容。"""
+  source=self.db.get('scenario_template',source_id);target=self.db.get('scenario_template',target_id)
+  if source_id==target_id or template_engine(source)!=template_engine(target):raise ValueError('只能合并同一网站的两份方案')
+  members={m['id']:m for m in self.m.account_execution.members()}
+  tasks=[{'id':t['id'],'name':t['config'].get('name'),'status':members.get(t['id'],{}).get('status')} for t in self.db.list('task') if task_fits(source,t)]
+  labels={'goal':'目标','instructions':'沟通策略','greeting_template':'问候语模板','planning_prompt':'规划提示词','conversation_prompt':'对话提示词','execution':'通用执行参数','plan':'通用计划'}
+  return {'source_id':source_id,'source_scenario':source['scenario'],'source_revision':source['revision'],'target_id':target_id,'target_scenario':target['scenario'],
+          'target_revision':target['revision'],'tasks':tasks,'changed':[labels[k] for k in labels if source['policy'].get(k)!=target['policy'].get(k)],
+          'steps':['暂停其中运行中的任务、等执行器到安全点','目标方案换成来源方案的内容（留历史版本）',
+                   '用目标方案为这些任务起草（业务场景改成“'+target['scenario']+'”）、隔离验收，通过后发布','删除来源方案',
+                   '恢复原来在运行的任务；验收没通过时任务配置不变、按原版本恢复，来源方案保留']}
+
+ def merge(self,source_id,body):
+  """12-04 管理员：一个网站 + 场景一份方案。把来源方案合并进目标方案（目标取来源的内容），任务改到目标场景并验收发布，再删来源方案。"""
+  target_id=body.get('target_id');preview=self.merge_preview(source_id,target_id)
+  if body.get('expected_revision')!=preview['source_revision'] or body.get('target_revision')!=preview['target_revision']:raise ValueError('方案已变化，请重新预览后再合并')
+  if any(r.get('status') in ('waiting','merging') for r in self.db.list('scheme_merge') if r['id']==source_id):raise ValueError('这份方案已有合并正在进行')
+  from .logbook import log
+  ids=[t['id'] for t in preview['tasks']];running=[t['id'] for t in preview['tasks'] if t['status']=='running']
+  members={m['id']:m for m in self.m.account_execution.members()}
+  for tid in running:self.m.account_execution.set_task(tid,members[tid]['case_ids'],'paused',actor='admin',reason='scheme_merge')
+  log('state',type='scheme_merge',step='paused',source_id=source_id,target_id=target_id,task_ids=ids,paused=running,actor='admin',reason='scheme_merge')
+  record={'id':source_id,'target_id':target_id,'status':'waiting','task_ids':ids,'paused':running,'started_at':time.time()}
+  self.db.put('scheme_merge',source_id,record)
+  self.workers['merge:'+source_id]=asyncio.create_task(self._merge(source_id,target_id,ids,running))
+  return record
+
+ async def _merge(self,source_id,target_id,ids,running):
+  from .logbook import log
+  from .pacing import jitter
+  from .agent_workspace import platform_for
+  from .sourcing_platform import busy_on
+  record=self.db.get('scheme_merge',source_id)
+  try:
+   source=self.db.get('scenario_template',source_id);deadline=time.time()+SAFE_POINT_WAIT
+   while True:
+    owner=busy_on(self.m,platform_for(template_engine(source)))
+    tasks=[self.m.definitions.get(tid) for tid in ids]
+    if not owner or not any(owner.get('active_case_id') in t['config'].get('case_ids',[]) or owner.get('task_id')==t['id'] for t in tasks):break
+    if time.time()>deadline:raise ValueError('等了 '+str(SAFE_POINT_WAIT//60)+' 分钟执行器仍在处理这些任务，没有合并')
+    await asyncio.sleep(jitter(10))
+   record['status']='merging';self.db.put('scheme_merge',source_id,record)
+   target=self.db.get('scenario_template',target_id)
+   if target['policy']!=source['policy']:
+    target.update(policy=copy.deepcopy(source['policy']),revision=target['revision']+1,updated_at=time.time())
+    self.db.put('scenario_template',target_id,target,expected=target['revision']-1,history=True)
+   if ids:
+    job=self.apply(target_id,{'expected_revision':target['revision'],'task_ids':ids},scenario_override=target['scenario']);await self.workers[job['id']]
+    done=self.db.get('scenario_apply',job['id'])
+    if done['status']!='applied':raise ValueError('目标方案隔离验收没有通过：'+str(done.get('error') or done['status']))
+   self.db.delete('scenario_template',source_id);self.db.delete('scenario_test_context',source_id)
+   record['status']='merged'
+  except asyncio.CancelledError:record.update(status='interrupted',error='合并被中断');raise
+  except Exception as exc:
+   # 没通过时任务配置没变（场景随草案发布，没发布就没改），来源方案保留；目标方案已换成来源内容，按原版本恢复任务
+   record.update(status='failed',error=str(exc) if isinstance(exc,ValueError) else '合并没有完成，请查看日志')
+  finally:
+   resumed=[]
+   for tid in running:
+    try:await self.m.start_account_task(tid,actor='system',reason='scheme_merged');resumed.append(tid)
+    except Exception as exc:record.setdefault('resume_errors',{})[tid]=str(exc)[:200]
+   record.update(resumed=resumed,finished_at=time.time());self.db.put('scheme_merge',source_id,record)
+   log('state',type='scheme_merge',step='finished',source_id=source_id,target_id=target_id,status=record['status'],resumed=resumed,actor='system',reason='scheme_merge')
 
  async def _apply(self,ident):
   job=self.db.get('scenario_apply',ident);template={**self.db.get('scenario_template',job['template_id']),'policy':job['policy']};prepared=[]
   try:
    job['status']='validating';self.db.put('scenario_apply',ident,job)
    for tid in job['task_ids']:
-    task=self.m.definitions.get(tid);draft=self.m.agent_workspace.draft(tid,{'bundle':self.compose(template,task)});test=self.m.agent_workspace.start_test(tid,{'draft_id':draft['id'],'mode':'validate'})
+    task=self.m.definitions.get(tid);bundle=self.compose(template,task)
+    if job.get('scenario_override'):bundle['config']['scenario']=job['scenario_override']
+    draft=self.m.agent_workspace.draft(tid,{'bundle':bundle});test=self.m.agent_workspace.start_test(tid,{'draft_id':draft['id'],'mode':'validate'})
     row={'task_id':tid,'status':'validating','test_id':test['id']};job['results'].append(row);self.db.put('scenario_apply',ident,job)
     await self.m.agent_workspace.workers[test['id']]
     result=self.db.get('agent_test',test['id']);row.update(status='validated' if result['status']=='passed' else 'failed',summary={'passed':sum(bool(r.get('passed')) for r in result.get('result',{}).get('outcomes',[])),'total':len(result.get('result',{}).get('outcomes',[]))});self.db.put('scenario_apply',ident,job)

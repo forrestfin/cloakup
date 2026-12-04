@@ -130,3 +130,21 @@ async def test_agent_cannot_reintroduce_task_level_job_keywords(jobs,monkeypatch
  monkeypatch.setattr(aw,'get_harness',lambda *args:Engine())
  with pytest.raises(ValueError,match='职业关键词属于岗位'):await lab.chat(t['id'],session['id'],{'expected_revision':1,'message':'解释岗位配置'})
  assert m.db.get('agent_draft',d['id'])==d
+
+
+def test_search_preset_stays_local_and_survives_saves_and_release_loads(jobs):
+ # 12-04 管理员：岗位页“猎聘搜索条件”（job_sourcing.search_preset）只存在本机岗位上，不进寻访配置与发布快照（不改发布签名、不走隔离验收）；
+ # 保存岗位配置、按生效版本加载岗位（CaseStore.load 用快照里的 sourcing 覆盖）都不能把它冲掉。
+ lab,m,t,a,b=jobs
+ preset={'fixed':{'years':[7,50]},'note':'优先猎头公司出身'}
+ assert js.PRESET in js.LOCAL_KEYS and js.DRAFTS in js.LOCAL_KEYS
+ profile={**a['job_sourcing'],js.PRESET:preset}
+ assert js.PRESET not in checked(profile,a)
+ case={'job':{'label':'研发岗位'},'job_sourcing':{js.PRESET:preset}}
+ js.apply(case,{'greeting':'您好','outreach_terms':[],'recommend_filters':[],'must_haves':[]})
+ assert case['job_sourcing'][js.PRESET]==preset
+ live=m.cases.load(a['id']);live['job_sourcing'][js.PRESET]=preset;m.cases.save(live)
+ d=lab.draft(t['id'],{})
+ assert all(js.PRESET not in (s.get('sourcing') or {}) for s in d['bundle']['sources'])
+ test=passing_test(lab,d);lab.publish(t['id'],{'draft_id':d['id'],'expected_revision':d['revision'],'test_id':test['id']})
+ assert m.cases.load(a['id'])['job_sourcing'][js.PRESET]==preset and js.PRESET not in m.cases.load(b['id'])['job_sourcing']

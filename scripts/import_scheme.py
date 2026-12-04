@@ -20,7 +20,7 @@ from cloakup import logbook  # noqa: E402
 from cloakup.scheme_package import DEFAULT_SCHEME, import_scheme  # noqa: E402
 from cloakup.storage import Database  # noqa: E402
 
-ACTIONS = {'created': '已新建', 'skipped': '已有同场景模板，未改动（要替换请加 --overwrite）', 'replaced': '已替换进已有模板'}
+ACTIONS = {'unchanged': '已是最新，未改动', 'created': '已新建', 'skipped': '已有同场景模板，未改动（要替换请加 --overwrite）', 'replaced': '已替换进已有模板'}
 
 
 def main() -> int:

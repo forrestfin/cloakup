@@ -498,3 +498,25 @@ def test_liepin_task_limit_goes_up_to_the_top_level_and_boss_to_20(setup):
     assert jq.task_target(task['id'],50,day_key(),**jq.cap_kw(s.m.db,'liepin'))==outreach_level.LEVELS['liepin'][0].daily==5
     with pytest.raises(ValueError,match='每日首聊总额须为0至20的整数'):jc.request(s.m,s.task['id'],{'action':'limit','limit':21})
     assert jc.request(s.m,s.task['id'],{'action':'limit','limit':20})['status'] in ('applied','pending')
+
+
+async def test_search_preset_change_needs_no_validation_and_applies_at_the_safe_point_12_04(setup):
+    # 12-04 管理员：岗位页“猎聘搜索条件”。保存＝岗位变更“更新搜索条件”：不跑隔离验收、不改发布版本，执行器在跑就等它的安全点换上，没在跑立即生效；
+    # 只写岗位 job_sourcing.search_preset，下一批定搜索条件时用上。只有猎聘任务能设（BOSS 不走搜索）。
+    from cloakup import job_sourcing
+    s=setup;task,case=_liepin_released(s);tests=len(s.m.db.list('agent_test'));release=s.m.db.get('agent_release',task['id'])['version_id']
+    preset={'fixed':{'years':[7,50]},'note':'优先猎头公司出身'}
+    for body,match in [({'action':'search_preset','case_id':case['id'],'search_preset':{'fixed':{'age':[20,30]}}},'固定条件只能是'),
+                       ({'action':'search_preset','case_id':s.b['id'],'search_preset':preset},'岗位不在任务中')]:
+        with pytest.raises(ValueError,match=match):jc.request(s.m,task['id'],body)
+    with pytest.raises(ValueError,match='只有猎聘'):jc.request(s.m,s.task['id'],{'action':'search_preset','case_id':s.a['id'],'search_preset':preset})
+    s.busy['job']={'id':'run','mode':'liepin_autopilot'}
+    record=jc.request(s.m,task['id'],{'action':'search_preset','case_id':case['id'],'search_preset':preset})
+    assert record['status']=='pending' and 'test_id' not in record and len(s.m.db.list('agent_test'))==tests
+    assert jc.apply_pending(s.m,platform='liepin')[0]['status']=='applied'
+    assert s.m.cases.load(case['id'])['job_sourcing'][job_sourcing.PRESET]==preset
+    assert s.m.db.get('agent_release',task['id'])['version_id']==release and jc.describe(s.m,record).startswith('更新搜索条件')
+    # 清空：保存空条件后岗位上不再有预设
+    s.busy['job']=None
+    assert jc.request(s.m,task['id'],{'action':'search_preset','case_id':case['id'],'search_preset':{'fixed':{},'note':''}})['status']=='applied'
+    assert job_sourcing.PRESET not in s.m.cases.load(case['id'])['job_sourcing']

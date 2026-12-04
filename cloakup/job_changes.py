@@ -19,7 +19,7 @@ from .sourcing import TERMINAL
 from .sourcing_platform import busy_on
 
 KIND='job_change'
-ACTIONS={'add':'加入岗位','withdraw':'撤下岗位','resume':'恢复首聊','remove':'移除岗位','weights':'调整岗位权重','limit':'调整每日首聊总额','must_haves':'更新必须项'}
+ACTIONS={'add':'加入岗位','withdraw':'撤下岗位','resume':'恢复首聊','remove':'移除岗位','weights':'调整岗位权重','limit':'调整每日首聊总额','must_haves':'更新必须项','search_preset':'更新搜索条件'}
 OPEN=('testing','pending')
 UNCONFIGURED='请先确认该岗位的问候语、事实和寻访条件'
 
@@ -83,7 +83,12 @@ def request(manager,task_id,body):
     if action=='add':
         payload={'weight':_weight(body.get('weight',1))}
         case=_check_addable(manager,task_id,members,cid)
-    elif action in ('withdraw','resume','remove','must_haves') and not member:raise ValueError('岗位不在任务中')
+    elif action in ('withdraw','resume','remove','must_haves','search_preset') and not member:raise ValueError('岗位不在任务中')
+    elif action=='search_preset':
+        # 12-04 管理员：岗位页“猎聘搜索条件”。只影响找到哪些人（初筛仍按必须项），不进发布快照、不验收，安全点换上。
+        if _platform(manager,task_id)!='liepin':raise ValueError('只有猎聘岗位可以设搜索条件')
+        from .liepin_search_plan import checked_preset
+        payload={'search_preset':checked_preset(body.get('search_preset'))}
     elif action=='must_haves':
         from .job_sourcing import checked_must_haves
         payload={'must_haves':checked_must_haves(body.get('must_haves'))}
@@ -170,6 +175,22 @@ def _apply_exempt_must_haves(manager,record):
     return record
 
 
+def _apply_search_preset(manager,record):
+    """12-04：只写本机岗位的 job_sourcing.search_preset（空条件即清除），不碰发布版本与任务绑定。"""
+    from .job_sourcing import PRESET
+    from .logbook import log
+    if record['case_id'] not in (manager.definitions.get(record['task_id'])['config'].get('case_ids') or []):raise ValueError('岗位不在任务中，搜索条件未生效')
+    case=manager.cases.load(record['case_id']);preset=record['payload']['search_preset']
+    profile=copy.deepcopy(case.get('job_sourcing') or {})
+    if preset['fixed'] or preset['note']:profile[PRESET]=copy.deepcopy(preset)
+    else:profile.pop(PRESET,None)
+    case['job_sourcing']=profile;manager.cases.save(case)
+    manager.cases.audit(manager.cases.load(record['case_id']),'search_preset_applied',fixed=sorted(preset['fixed']),note=bool(preset['note']))
+    record={**record,'status':'applied','applied_at':time.time()};manager.db.put(KIND,record['id'],record)
+    log('state',type='job_change',task_id=record['task_id'],case_id=record['case_id'],action='search_preset',step='applied',actor='admin',reason='job_change:search_preset')
+    return record
+
+
 def _platform(manager,task_id):
     from .agent_workspace import task_platform
     return task_platform(manager.db,task_id)
@@ -236,6 +257,7 @@ def apply(manager,record):
     from .autonomy import day_key
     from .task_policy import overlay
     if record.get('release_exempt'):return _apply_exempt_must_haves(manager,record)
+    if record['action']=='search_preset':return _apply_search_preset(manager,record)
     db=manager.db;now=time.time();task_id=record['task_id'];action=record['action'];cid=record.get('case_id')
     release,base=_current(manager,task_id);task=manager.definitions.get(task_id)
     bundle=copy.deepcopy(base['bundle']);cfg=bundle['config'];members=job_members.normalize(copy.deepcopy(cfg))

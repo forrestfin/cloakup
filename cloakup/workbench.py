@@ -1447,7 +1447,7 @@ class Workbench:
             "ui_version": str((ASSETS / "app.js").stat().st_mtime_ns),
             "definitions": self.definitions.list(), "readiness": self.latest_readiness(), "executor_checks": executor_checks, "database": self.db.backend, "runtime": "docker" if Path("/.dockerenv").exists() else "local",
             "capabilities": {"boss_first_contact": True, "boss_recommend": True, "boss_autopilot": True},
-            "cases": [{**c,**state_audit(c),"editable_config":view_config(c),"anonymous_draft":draft_anonymous_job(c),"config_locked_by":locks.get(c['id']),"jd_review":jd_review(c),"screening_stats":screening_stats(c,week)} for c in raw], "recipes": self.recipes(), "runs": [{"created":0,"params":{},"mode":"login","task":"历史浏览器恢复记录",**j,**state_run_events(j),"can_recover_login":can_recover_login(j)} for j in sorted(self.jobs.values(), key=lambda j: j.get("created",0), reverse=True)],
+            "cases": [{**c,**state_audit(c),"editable_config":view_config(c),"anonymous_draft":draft_anonymous_job(c),"config_locked_by":locks.get(c['id']),"jd_review":jd_review(c),"screening_stats":screening_stats(c,week),**({"search_recent":__import__('cloakup.liepin_search_plan',fromlist=['x']).recent_searches(c)} if c.get('platform')=='liepin' else {})} for c in raw], "recipes": self.recipes(), "runs": [{"created":0,"params":{},"mode":"login","task":"历史浏览器恢复记录",**j,**state_run_events(j),"can_recover_login":can_recover_login(j)} for j in sorted(self.jobs.values(), key=lambda j: j.get("created",0), reverse=True)],
             "busy": self.busy()["id"] if self.busy() else None})
 
     def today_view(self,cases):
@@ -2797,12 +2797,13 @@ def make_server(manager: Workbench, port: int = 8765):
                     result={'status':'queued','detail':'将在本任务下一允许周期只读复核，不立即发送消息或重复保存'}
                 elif self.path=='/api/scenarios':
                     result=manager.scenario_workspace.create(body)
-                elif re.fullmatch(r'/api/scenarios/[a-f0-9]{32}/(save|context|session|chat|apply)',self.path):
+                elif re.fullmatch(r'/api/scenarios/[a-f0-9]{32}/(save|context|session|chat|apply|apply_all|merge_preview|merge)',self.path):
                     ident=self.path.split('/')[3];action=self.path.split('/')[-1]
                     async def scenario_action():
                         lab=manager.scenario_workspace
                         if action=='chat':return await lab.chat(ident,body)
-                        return {'save':lab.save,'context':lab.test_context,'session':lab.session,'apply':lab.apply}[action](ident,body)
+                        return {'save':lab.save,'context':lab.test_context,'session':lab.session,'apply':lab.apply,'apply_all':lab.apply_all,'merge':lab.merge,
+                                'merge_preview':lambda i,b:lab.merge_preview(i,b.get('target_id'))}[action](ident,body)
                     result=manager.call(scenario_action(),timeout=180)
                 elif re.fullmatch(r'/api/tasks/[a-f0-9]{32}/agent-workspace/todo-answer',self.path):
                     from .faq_answers import submit as submit_faq_answer
@@ -2936,10 +2937,10 @@ def make_server(manager: Workbench, port: int = 8765):
 
 def serve(root: Path, port: int = 8765):
     manager = Workbench(root)
-    # 12-04 管理员：新机器第一次启动时自动带上随代码分发的默认方案（库里已有场景模板就不动）；失败只记日志，不挡启动。
+    # 12-04 管理员“以仓库为准”：跟随仓库的机器每次启动把方案同步成仓库版本；方案机器只在没有方案时带上默认方案。失败只记日志，不挡启动。
     try:
         from . import scheme_package
-        scheme_package.seed_default(manager.db)
+        scheme_package.on_start(manager.db)
     except Exception:
         logging.getLogger("cloakup.web").exception("默认方案自动导入失败，可以稍后用 scripts/import_scheme.py 手动导入")
     try:

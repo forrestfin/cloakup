@@ -276,3 +276,93 @@ setTimeout(()=>{
 '''
  run=subprocess.run([node,'-e',harness],capture_output=True,text=True,timeout=30)
  assert run.returncode==0,run.stderr
+
+
+def _passing(s,lab,monkeypatch):
+ def start(tid,body):
+  d=s.db.get('agent_draft',body['draft_id']);r=passing_test(lab,d);r['id']=uuid.uuid4().hex;s.db.put('agent_test',r['id'],r)
+  lab.workers[r['id']]=asyncio.create_task(asyncio.sleep(0));return r
+ monkeypatch.setattr(lab,'start_test',start)
+
+async def test_pending_apply_lists_unbound_and_outdated_tasks(scene,monkeypatch):
+ # 12-04 管理员“以仓库为准”：方案更新后（或任务还没用上方案）列为待应用；应用后清空；方案再变又待应用。
+ from cloakup.scenario_workspace import pending_apply
+ s,lab,m,t,c=scene;template=s.catalog()['templates'][0];_passing(s,lab,monkeypatch)
+ assert pending_apply(s.db)=={template['id']:[t['id']]}
+ job=s.apply(template['id'],{'expected_revision':1,'task_ids':[t['id']]});await s.workers[job['id']]
+ assert pending_apply(s.db)=={}
+ policy=copy.deepcopy(template['policy']);policy['instructions']='新的沟通策略，先回复再邀请简历'
+ s.save(template['id'],{'expected_revision':1,'policy':policy})
+ assert pending_apply(s.db)=={template['id']:[t['id']]}
+
+async def test_apply_all_pauses_applies_and_resumes_running_tasks(scene,monkeypatch):
+ # 一键应用：先暂停运行中的任务、等安全点，隔离验收通过后发布，再恢复原来在运行的任务；全程记日志。
+ s,lab,m,t,c=scene;template=s.catalog()['templates'][0];_passing(s,lab,monkeypatch)
+ m.account_execution.set_task(t['id'],[c['id']],'running');resumed=[];logs=[]
+ async def start_account_task(tid,actor=None,reason=None):resumed.append((tid,actor,reason));m.account_execution.set_task(tid,[c['id']],'running')
+ m.start_account_task=start_account_task
+ monkeypatch.setattr('cloakup.logbook.log',lambda category,**f:logs.append(f))
+ record=s.apply_all(template['id'],{'expected_revision':1})
+ assert record['paused']==[t['id']] and m.account_execution.members()[0]['history'][-1]['reason']=='scheme_apply'
+ await s.workers['all:'+template['id']]
+ assert s.db.get('scenario_binding',t['id'])['template_id']==template['id']
+ assert resumed==[(t['id'],'system','scheme_applied')]
+ done=s.db.get('scheme_apply_all',template['id']);assert done['status']=='applied' and done['resumed']==[t['id']]
+ assert any(f.get('type')=='scheme_apply_all' and f.get('actor') and f.get('reason') for f in logs)
+
+async def test_apply_all_failure_resumes_on_the_old_version(scene,monkeypatch):
+ s,lab,m,t,c=scene;template=s.catalog()['templates'][0]
+ def failing(tid,body):
+  r={'id':uuid.uuid4().hex,'status':'failed','result':{'outcomes':[]}};s.db.put('agent_test',r['id'],r);lab.workers[r['id']]=asyncio.create_task(asyncio.sleep(0));return r
+ monkeypatch.setattr(lab,'start_test',failing)
+ m.account_execution.set_task(t['id'],[c['id']],'running');resumed=[]
+ async def start_account_task(tid,actor=None,reason=None):resumed.append(tid)
+ m.start_account_task=start_account_task
+ s.apply_all(template['id'],{'expected_revision':1});await s.workers['all:'+template['id']]
+ assert s.db.get('scheme_apply_all',template['id'])['status']=='failed' and resumed==[t['id']] and not s.catalog()['bindings']
+ with pytest.raises(ValueError,match='没有待应用'):
+  _passing(s,lab,monkeypatch);job=s.apply(template['id'],{'expected_revision':1,'task_ids':[t['id']]})
+  await s.workers[job['id']];s.apply_all(template['id'],{'expected_revision':1})
+
+async def test_pending_apply_todo_opens_and_closes(scene,monkeypatch):
+ from cloakup.attention import AttentionStore
+ s,lab,m,t,c=scene;template=s.catalog()['templates'][0];_passing(s,lab,monkeypatch)
+ todo=[x for x in AttentionStore(s.db).reconcile([],[c]) if x['kind']=='scheme_pending_apply']
+ assert len(todo)==1 and '1 个任务待应用' in todo[0]['title'] and '应用到全部待更新任务' in todo[0]['detail']
+ job=s.apply(template['id'],{'expected_revision':1,'task_ids':[t['id']]});await s.workers[job['id']]
+ assert not [x for x in AttentionStore(s.db).reconcile([],[c]) if x['kind']=='scheme_pending_apply' and x.get('status','open')=='open']
+
+
+def _second_template(s,scenario='候选人寻访与跟进'):
+ ident='9'*32;now=1.0
+ s.db.put('scenario_template',ident,{'id':ident,'name':'BOSS · 候选人寻访','website':'https://www.zhipin.com','scenario':scenario,'engine':'boss_sourcing','revision':1,
+          'policy':copy.deepcopy(DEFAULT_POLICY),'created_at':now,'updated_at':now,'origin':'administrator'})
+ s.db.put('scenario_test_context',ident,{'id':ident,'revision':1,'facts':{'role':'示例岗位','location':'','duties':'','requirements':'','compensation':'','faq':''}})
+ return s.db.get('scenario_template',ident)
+
+async def test_merge_moves_tasks_to_one_scheme_and_removes_the_other(scene,monkeypatch):
+ # 12-04 管理员：一个网站 + 场景一份方案。同网站两份方案合并：目标方案换成来源方案的内容（留历史），任务改到目标场景，
+ # 隔离验收通过后发布到目标方案，再删掉来源方案；原来在运行的任务恢复。先给预览，确认后再做。
+ s,lab,m,t,c=scene;source=s.catalog()['templates'][0];target=_second_template(s);_passing(s,lab,monkeypatch)
+ policy=copy.deepcopy(source['policy']);policy['instructions']='第三版沟通策略，先回复再邀请简历';source=s.save(source['id'],{'expected_revision':1,'policy':policy})
+ preview=s.merge_preview(source['id'],target['id'])
+ assert preview['tasks']==[{'id':t['id'],'name':t['config']['name'],'status':'paused'}] and '沟通策略' in preview['changed'] and preview['target_scenario']=='候选人寻访与跟进'
+ m.account_execution.set_task(t['id'],[c['id']],'running');resumed=[]
+ async def start_account_task(tid,actor=None,reason=None):resumed.append(tid)
+ m.start_account_task=start_account_task
+ s.merge(source['id'],{'target_id':target['id'],'expected_revision':source['revision'],'target_revision':1});await s.workers['merge:'+source['id']]
+ assert s.db.get('scheme_merge',source['id'])['status']=='merged',s.db.get('scheme_merge',source['id'])
+ merged=s.db.get('scenario_template',target['id']);assert merged['policy']==source['policy'] and merged['revision']==2
+ assert m.definitions.get(t['id'])['config']['scenario']=='候选人寻访与跟进' and s.db.get('scenario_binding',t['id'])['template_id']==target['id']
+ assert [x['id'] for x in s.db.list('scenario_template')]==[target['id']] and resumed==[t['id']]
+
+async def test_failed_merge_puts_tasks_back(scene,monkeypatch):
+ s,lab,m,t,c=scene;source=s.catalog()['templates'][0];target=_second_template(s)
+ def failing(tid,body):
+  r={'id':uuid.uuid4().hex,'status':'failed','result':{'outcomes':[]}};s.db.put('agent_test',r['id'],r);lab.workers[r['id']]=asyncio.create_task(asyncio.sleep(0));return r
+ monkeypatch.setattr(lab,'start_test',failing)
+ m.start_account_task=lambda *a,**k:asyncio.sleep(0)
+ s.merge(source['id'],{'target_id':target['id'],'expected_revision':1,'target_revision':1});await s.workers['merge:'+source['id']]
+ assert s.db.get('scheme_merge',source['id'])['status']=='failed',s.db.get('scheme_merge',source['id'])
+ assert m.definitions.get(t['id'])['config']['scenario']==t['config']['scenario'],json.dumps(s.db.get('scheme_merge',source['id']),ensure_ascii=False)
+ assert {x['id'] for x in s.db.list('scenario_template')}=={source['id'],target['id']}

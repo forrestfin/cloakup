@@ -134,7 +134,9 @@ class CaseStore:
                 if snapshot:
                     case.update(anonymous_job=copy.deepcopy(snapshot['anonymous_job']),confirmed_facts=copy.deepcopy(snapshot['facts']),faq=copy.deepcopy(snapshot['faq']),
                                 conversation_prompt=bundle['conversation_prompt'],agent_release_id=release['version_id'])
-                    if 'sourcing' in snapshot:case['job_sourcing']=copy.deepcopy(snapshot['sourcing'])
+                    if 'sourcing' in snapshot:
+                        from .job_sourcing import local as local_sourcing
+                        case['job_sourcing']={**copy.deepcopy(snapshot['sourcing']),**local_sourcing(case.get('job_sourcing'),('search_preset',))}  # 12-04：本机岗位上的搜索条件不被快照冲掉
                     overlay(case,task)
             except FileNotFoundError:pass
         return case

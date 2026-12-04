@@ -118,7 +118,7 @@ def label_platform_todos(desired,members,cases,runs,errands):
         if isinstance(item.get('detail'),str):item['detail']=item['detail'].replace('BOSS',label)
 
 
-AUTO_CLOSE_ONLY=('schedule_never_runs','launcher_halted','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift',
+AUTO_CLOSE_ONLY=('schedule_never_runs','launcher_halted','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift',
                  # 12-02 猎聘第 3b 批 Task 5：招呼语含联系方式的待办只随岗位话术改好关闭。fix round 1：代点待办、开聊弹窗对不上的待办可以写说明手动关闭
                  # （分别是决定不联系这一位、让下一批在页面上重新核对；执行器在安全点照此处理记录）。
                  'liepin_greeting_contact')
@@ -900,6 +900,28 @@ class AttentionStore:
             add('launcher_halted:'+str(at),'launcher_halted','工作台多次意外退出，启动器已停止自动重启',
                 '工作台 1 小时内意外退出 '+str(info.get('restarts','多'))+' 次（最近一次退出码 '+str(info.get('last_exit','未知'))+'），启动器已停止自动重启，期间没有操作网站。'
                 '请查看 data/logs/error-'+day+'.jsonl（以及同日的 data/logs/workbench-console-'+day+'.log）找到原因，处理后在任务计划程序里手动运行 cloakup-workbench；重新运行后工作台连续正常运行约 10 分钟，此待办自动关闭。')
+        # 12-04 管理员“以仓库为准”：方案更新（或任务还没用上方案）后提醒管理员核对原文并一键应用；全部用上后自动关闭。
+        # 方案里有发给候选人的话术和提示词，按约束 6 和“新话术先给管理员确认”，不由系统自动应用。
+        from .scenario_workspace import pending_apply
+        policy_labels={'goal':'目标','instructions':'沟通策略','greeting_template':'问候语模板','planning_prompt':'规划提示词','conversation_prompt':'对话提示词','execution':'通用执行参数','plan':'通用计划'}
+        task_names={t['id']:t['config'].get('name') or t['id'] for t in self.db.list('task')}
+        for template_id,task_ids in pending_apply(self.db).items():
+            try:template=self.db.get('scenario_template',template_id)
+            except FileNotFoundError:continue
+            changed=set();unbound=[]
+            for tid in task_ids:
+                try:old=self.db.get('scenario_version',self.db.get('scenario_binding',tid)['version_id'])['policy']
+                except (FileNotFoundError,KeyError):unbound.append(tid);continue
+                changed|={k for k in policy_labels if old.get(k)!=template['policy'].get(k)}
+            last=next((r for r in self.db.list('scheme_apply_all') if r['id']==template_id),None)
+            note=('上次一键应用没有完成（'+str(last.get('error') or last['status'])+'），任务已按原版本恢复或保持暂停。') if last and last.get('status') in ('failed','partial','interrupted') else ''
+            add('scheme_pending_apply:'+template_id+':'+str(template['revision']),'scheme_pending_apply',
+                str(template.get('name') or '场景方案')+'方案有更新，'+str(len(task_ids))+' 个任务待应用',
+                '待应用的任务：'+'、'.join(str(task_names.get(t,t)) for t in task_ids)+'。'
+                +('这次方案改了：'+'、'.join(policy_labels[k] for k in policy_labels if k in changed)+'。' if changed else '')
+                +('其中 '+str(len(unbound))+' 个任务还没用上这份方案。' if unbound else '')+note
+                +'这些内容会影响发给候选人的话术，系统不会自动应用。请在“高级 → 场景模板”打开这份方案核对原文，然后点“应用到全部待更新任务”：'
+                '系统会先暂停其中运行中的任务、等安全点，隔离验收通过后发布并恢复运行；没通过的保持原版本。全部任务用上新方案后这条待办自动关闭。')
         label_platform_todos(desired,members,cases,runs,errands)
         for item in desired.values():
             if item['kind']=='question':

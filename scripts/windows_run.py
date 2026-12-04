@@ -55,6 +55,7 @@ def load_env(root: Path) -> dict[str, str]:
     values = {**_read_env_file(folder / 'runtime.env'), **_read_env_file(folder / 'lark.env')}
     password = folder / 'postgres-password'
     if not password.exists():raise SystemExit('找不到 ' + str(password) + '：没有数据库密码，工作台无法连接本机 Postgres。请先按迁移文档建好数据库并放入密码文件，再运行启动器。')
+    values.setdefault('CLOAKUP_SCHEME_SOURCE', '0')  # 12-04：Windows 机器默认跟随仓库里的方案；调方案的那台在 runtime.env 写 CLOAKUP_SCHEME_SOURCE=1
     values['DATABASE_URL'] = 'postgresql+psycopg://cloakup:' + quote(password.read_text(encoding='utf-8').strip(), safe='') + '@127.0.0.1:5432/cloakup'
     values.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8', CLOAKUP_BIND_HOST='127.0.0.1', CLOAKUP_PUBLIC_PORT=PORT, CLOAKUP_NOVNC_ROOT=str(root / 'vendor' / 'novnc'))
     vnc = values.get('CLOAKUP_VNC_PORT') or '5900'

@@ -617,7 +617,7 @@ class AgentWorkspace:
             cid=item['case_id'];case=self.m.cases.load(cid)
             if any(m['status']=='sending' for p in case['candidates'].values() for m in p.get('outbox',[])):raise ValueError('该岗位仍有消息发送中，未发布')
             case.update(anonymous_job=copy.deepcopy(item['anonymous_job']),confirmed_facts=copy.deepcopy(item['facts']),faq=copy.deepcopy(item['faq']),conversation_prompt=bundle['conversation_prompt'],
-                        config_revision=case.get('config_revision',0)+1,agent_release_id=version_id,job_sourcing=copy.deepcopy(item['sourcing']))
+                        config_revision=case.get('config_revision',0)+1,agent_release_id=version_id,job_sourcing={**copy.deepcopy(item['sourcing']),**__import__('cloakup.job_sourcing',fromlist=['local']).local(case.get('job_sourcing'),('search_preset',))})  # 12-04：本机岗位上的搜索条件不随发布丢失
             if case['job'].get('snapshot',{}).get('requirements')!=item['job'].get('snapshot',{}).get('requirements'):
                 case.setdefault('source_job_snapshot',copy.deepcopy(case['job']['snapshot']))
                 case['job']['snapshot']['requirements']=item['job']['snapshot']['requirements'];case['job']['revision']+=1

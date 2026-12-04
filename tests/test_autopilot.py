@@ -782,3 +782,17 @@ def test_read_only_round_opens_only_what_it_must_verify_12_03():
     assert not ap._read_only_skip(['来信待处理'], True, writes_enabled=False)
     import inspect
     assert "if _read_only_skip(reasons,job['params'].get('read_only'),P.writes_enabled,recovery=" in inspect.getsource(ap.sync_and_follow)
+
+
+def test_liepin_outreach_speeds_up_without_raising_any_cap_12_04():
+    # 12-04 管理员“猎聘要尽快把招呼打完”（选了推荐的两处）：14:32 一批只抽到 1 个；15:06 一批看的人都不符必须项，等 30 分钟才再开批。
+    # 每天额度 35 个以上的级别（猎聘 L4、L5）每批 2–3 个，不再抽到 1 个；猎聘本批都不合适时约 12 分钟（OUTREACH_BLOCKED_BACKOFF）后换一批再找。
+    # 每小时、每天首聊上限、页面操作预算、批次间隔都不变；BOSS 不变。
+    from cloakup import outreach_level
+    liepin = outreach_level.LEVELS['liepin']
+    assert [ap._batch_range(level) for level in liepin] == [(1, 3), (1, 3), (1, 3), (2, 3), (2, 3)]
+    assert ap._batch_range(None) == (1, 3) and all(ap._batch_range(level) == (1, 3) for level in outreach_level.LEVELS['boss'])
+    assert ap._screened_out_backoff('liepin') == ap.OUTREACH_BLOCKED_BACKOFF == 720 and ap._screened_out_backoff('boss') == 1800
+    import inspect
+    src = inspect.getsource(ap.run_account_executor)
+    assert 'random.randint(*_batch_range(level))' in src and 'wait=_screened_out_backoff(P.platform)' in src

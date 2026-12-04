@@ -5,6 +5,14 @@ from .greeting_policy import render
 KEYS={'greeting','outreach_terms','recommend_filters','must_haves'}
 MUST_HAVE_SOURCES={'jd','client_feedback'}
 DRAFTS='must_have_drafts'
+# 12-04 管理员：岗位页“猎聘搜索条件”（liepin_search_plan.checked_preset），只存在本机岗位上，由岗位变更在安全点换上。
+PRESET='search_preset'
+# 只存在本机岗位上、不进寻访配置与发布快照的键：保存配置、按生效版本加载岗位时都原样保留。
+LOCAL_KEYS=(DRAFTS,PRESET)
+
+def local(value,keys=LOCAL_KEYS):
+ """job_sourcing 里只属于本机岗位的部分（见 LOCAL_KEYS）。按生效版本加载、发布时只带 (PRESET,)：必须项草稿在这两处原来就不保留，不改。"""
+ return {k:copy.deepcopy(value[k]) for k in keys if isinstance(value,dict) and value.get(k)}
 
 def checked_must_haves(items):
  if not isinstance(items,list):raise ValueError('岗位必须项需为列表')
@@ -31,7 +39,7 @@ def checked(value,case):
  from .sourcing_platform import adapter_for
  checked_filters=adapter_for('boss').recommend.checked_filters  # 推荐筛选条件目前只有 BOSS 一套校验
  if isinstance(value,dict) and 'must_haves' not in value:value={**value,'must_haves':[]} # 旧版本已发布配置无必须项
- if isinstance(value,dict) and DRAFTS in value:value={k:v for k,v in value.items() if k!=DRAFTS} # 11-30 Task 4：JD 必须项草稿只在本机岗位里等管理员核对，不进寻访配置与快照
+ if isinstance(value,dict) and set(value)&set(LOCAL_KEYS):value={k:v for k,v in value.items() if k not in LOCAL_KEYS} # 11-30 Task 4：JD 必须项草稿（12-04 起还有搜索条件）只在本机岗位上，不进寻访配置与快照
  if not isinstance(value,dict) or set(value)!=KEYS:raise ValueError('岗位寻访配置需包含首聊、职业关键词与推荐条件')
  result=copy.deepcopy(value)
  result['must_haves']=checked_must_haves(result['must_haves'])
@@ -57,8 +65,8 @@ def resolve(case,legacy=None):
  return checked(raw_profile(case,legacy),case)
 
 def apply(case,value):
- profile=checked(value,case);drafts=(case.get('job_sourcing') or {}).get(DRAFTS)
- case['job_sourcing']={**profile,DRAFTS:drafts} if drafts else profile  # 保存寻访配置不丢未核对的 JD 必须项草稿
+ profile=checked(value,case)
+ case['job_sourcing']={**profile,**local(case.get('job_sourcing'))}  # 保存寻访配置不丢未核对的 JD 必须项草稿、搜索条件
  case['desired_greeting']=render(profile['greeting'],case)
  case['recommend_filters']=copy.deepcopy(profile['recommend_filters'])
  case.setdefault('execution',{})['outreach_terms']=copy.deepcopy(profile['outreach_terms'])

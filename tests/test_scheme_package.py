@@ -90,6 +90,7 @@ def test_import_is_repeatable(tmp_path):
     db, *_ = _source(tmp_path / 'old');bundle = S.export_scheme(db)
     new = Database(tmp_path / 'new');S.import_scheme(new, bundle, now=NOW)
     assert {r['action'] for r in S.import_scheme(new, bundle, now=NOW)} == {'skipped'}
+    assert {r['action'] for r in S.import_scheme(new, bundle, overwrite=True, now=NOW)} == {'unchanged'}
 
 
 def test_import_rejects_foreign_bundles(tmp_path):
@@ -158,7 +159,7 @@ def test_serve_seeds_the_default_scheme_on_a_fresh_machine(monkeypatch, tmp_path
         def server_close(self): pass
     monkeypatch.setattr(workbench, 'Workbench', FakeManager)
     monkeypatch.setattr(workbench, 'make_server', lambda manager, port: FakeServer())
-    monkeypatch.setattr(S, 'seed_default', lambda db, *a, **k: seeded.append(db))
+    monkeypatch.setattr(S, 'on_start', lambda db, *a, **k: seeded.append(db))
     workbench.serve(tmp_path, 0)
     assert seeded == ['db-of-' + str(tmp_path)]
 
@@ -174,6 +175,92 @@ def test_import_default_flag_updates_an_existing_machine(tmp_path):
     first = run('--default')
     assert first.returncode == 0 and first.stdout.count('已新建') == 2
     again = run('--default', '--overwrite')
-    assert again.returncode == 0 and again.stdout.count('已替换进已有模板') == 2
+    assert again.returncode == 0 and again.stdout.count('已是最新') == 2  # 内容没变：不写、不加修订号
     both = run('x.json', '--default')
     assert both.returncode != 0 and '二选一' in both.stderr
+
+
+def test_sourcing_task_must_pick_an_existing_scenario(tmp_path):
+    # 12-04 管理员：一个网站 + 场景就是一份独立的方案。某网站已有方案时，寻访任务的“业务场景”只能选已有的，
+    # 不能随手填新名字（11-30～12-02 猎聘就是这样多出一份模板）；要新增场景只能在“高级 → 场景模板”明确新建。
+    from cloakup.platform import TaskStore
+    from cloakup.scenario_workspace import scenario_choices
+    db = Database(tmp_path)
+    db.put('scenario_template', 'b' * 32, _template('b' * 32, '岗位寻访和获取简历', 'liepin_sourcing', 'https://www.liepin.com', 1, 'x'))
+    assert scenario_choices(db, 'liepin_sourcing') == ['候选人寻访与跟进', '岗位寻访和获取简历']
+    store = TaskStore(db)
+    base = {'name': '猎聘寻访', 'website': 'https://h.liepin.com/', 'engine': 'liepin_sourcing', 'goal': '取得简历', 'case_ids': ['a' * 32]}
+    with pytest.raises(ValueError, match='只能从已有场景中选择'):store.save({'config': {**base, 'scenario': '随手填的新场景'}})
+    t = store.save({'config': {**base, 'scenario': '候选人寻访与跟进'}})
+    assert t['config']['scenario'] == '候选人寻访与跟进'
+
+
+def test_existing_task_keeps_its_legacy_scenario_until_merged(tmp_path):
+    # 旧任务已有的场景名称（合并前的“岗位寻访和获取简历”）原样再保存不拦，免得合并前改不了别的配置。
+    from cloakup.platform import TaskStore
+    db = Database(tmp_path);store = TaskStore(db)
+    base = {'name': '猎聘寻访', 'website': 'https://h.liepin.com/', 'engine': 'liepin_sourcing', 'goal': '取得简历', 'case_ids': ['a' * 32]}
+    t = store.save({'config': {**base, 'scenario': '旧名字'}})  # 库里还没有方案时不限制
+    db.put('scenario_template', 'e' * 32, _template('e' * 32, '候选人寻访与跟进', 'liepin_sourcing', 'https://www.liepin.com', 1, 'x'))
+    again = store.save({'expected_revision': t['revision'], 'config': {**base, 'scenario': '旧名字', 'goal': '改了目标'}}, t['id'])
+    assert again['config']['scenario'] == '旧名字'
+
+
+def test_bootstrap_never_adds_a_second_template_for_a_site(tmp_path):
+    # 某网站已有方案时，工作台不再按任务另建模板（只在这个网站还没有任何方案时，按任务生成第一份）。
+    db = Database(tmp_path)
+    db.put('scenario_template', 'b' * 32, _template('b' * 32, '岗位寻访和获取简历', 'liepin_sourcing', 'https://www.liepin.com', 1, 'x'))
+    task = {'id': 'f' * 32, 'revision': 1, 'config': {'engine': 'liepin_sourcing', 'website': 'https://h.liepin.com/', 'scenario': '另一个名字', 'execution': {}}}
+    ScenarioWorkspace(SimpleNamespace(db=db, definitions=SimpleNamespace(list=lambda: [task]), cases=SimpleNamespace(list=lambda: [])))
+    assert sorted(t['scenario'] for t in db.list('scenario_template') if t['engine'] == 'liepin_sourcing') == ['岗位寻访和获取简历']
+
+
+def _repo_file(tmp_path, db):
+    import json
+    path = tmp_path / 'default.json';path.write_text(json.dumps(S.export_scheme(db), ensure_ascii=False), encoding='utf-8');return path
+
+
+def test_follower_machine_syncs_from_the_repository_on_start(tmp_path, monkeypatch):
+    # 12-04 管理员选“以仓库为准”：非方案机器（Windows 启动器默认 CLOAKUP_SCHEME_SOURCE=0）每次启动都把本机方案同步成仓库里的版本，留历史。
+    monkeypatch.setenv('CLOAKUP_SCHEME_SOURCE', '0')
+    src, boss, liepin = _source(tmp_path / 'src');path = _repo_file(tmp_path, src)
+    local = Database(tmp_path / 'local')
+    old = _template('d' * 32, boss['scenario'], 'boss_sourcing', 'https://www.zhipin.com', 1, '本机旧方案');local.put('scenario_template', old['id'], old)
+    report = {r['id']: r['action'] for r in S.on_start(local, path, now=NOW)}
+    assert report == {boss['id']: 'replaced', liepin['id']: 'created'}
+    assert local.get('scenario_template', 'd' * 32)['policy'] == boss['policy']
+    assert {r['action'] for r in S.on_start(local, path, now=NOW)} == {'unchanged'}  # 再启动：没变就不写、不加修订号
+    assert local.get('scenario_template', 'd' * 32)['revision'] == 2
+
+
+def test_scheme_machine_only_seeds_an_empty_database(tmp_path, monkeypatch):
+    # 方案机器（没设或设为 1，如 Mac 的 Docker）：不被仓库覆盖，只在库里还没有方案时带上默认方案。
+    monkeypatch.delenv('CLOAKUP_SCHEME_SOURCE', raising=False)
+    src, boss, liepin = _source(tmp_path / 'src');path = _repo_file(tmp_path, src)
+    local = Database(tmp_path / 'local')
+    old = _template('d' * 32, boss['scenario'], 'boss_sourcing', 'https://www.zhipin.com', 1, '本机调过的方案');local.put('scenario_template', old['id'], old)
+    assert S.on_start(local, path, now=NOW) is None and local.get('scenario_template', 'd' * 32)['policy']['goal'] == '目标：本机调过的方案'
+
+
+def test_follower_machine_cannot_edit_schemes(tmp_path, monkeypatch):
+    db, boss, liepin = Database(tmp_path), None, None
+    db.put('scenario_template', 'b' * 32, _template('b' * 32, '候选人寻访与跟进', 'liepin_sourcing', 'https://www.liepin.com', 1, 'x'))
+    db.put('scenario_test_context', 'b' * 32, {'id': 'b' * 32, 'revision': 1, 'facts': dict(DEFAULT_TEST_FACTS)})
+    ws = _workspace(db);policy = copy.deepcopy(db.get('scenario_template', 'b' * 32)['policy']);policy['goal'] = '想改'
+    monkeypatch.setenv('CLOAKUP_SCHEME_SOURCE', '0')
+    with pytest.raises(ValueError, match='以代码仓库为准'):ws.save('b' * 32, {'expected_revision': 1, 'policy': policy})
+    with pytest.raises(ValueError, match='以代码仓库为准'):ws.create({'website': 'https://www.zhipin.com', 'scenario': '另一个场景'})
+    with pytest.raises(ValueError, match='以代码仓库为准'):ws.test_context('b' * 32, {'expected_revision': 1, 'facts': dict(DEFAULT_TEST_FACTS)})
+    assert ws.catalog()['repo_managed'] is True
+    monkeypatch.setenv('CLOAKUP_SCHEME_SOURCE', '1')
+    assert ws.save('b' * 32, {'expected_revision': 1, 'policy': policy})['revision'] == 2 and ws.catalog()['repo_managed'] is False
+
+
+def test_windows_launcher_defaults_to_follower(tmp_path):
+    import runpy
+    from pathlib import Path
+    mod = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts' / 'windows_run.py'))
+    (tmp_path / 'data' / 'docker').mkdir(parents=True);(tmp_path / 'data' / 'docker' / 'postgres-password').write_text('pw')
+    assert mod['load_env'](tmp_path)['CLOAKUP_SCHEME_SOURCE'] == '0'
+    (tmp_path / 'data' / 'docker' / 'runtime.env').write_text('CLOAKUP_SCHEME_SOURCE=1\n')
+    assert mod['load_env'](tmp_path)['CLOAKUP_SCHEME_SOURCE'] == '1'

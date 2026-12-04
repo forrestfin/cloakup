@@ -61,6 +61,13 @@ class TaskStore:
                 raise ValueError('寻访场景的网站须与该场景登记的网站一致')
         elif host_spec is not None:
             raise ValueError('该网站已登记为寻访场景，请使用对应的寻访适配器')
+        if spec['kind']=='sourcing':
+            # 12-04 管理员：一个网站 + 场景就是一份独立的方案。该网站已有方案时只能选已有场景，旧任务原有的场景名称原样保存不拦。
+            from .scenario_workspace import scenario_choices,template_engine
+            if any(template_engine(t)==engine for t in self.db.list('scenario_template')):
+                choices=scenario_choices(self.db,engine)
+                if cfg['scenario'] not in choices and not (old and old['config'].get('scenario')==cfg['scenario']):
+                    raise ValueError('业务场景只能从已有场景中选择：'+'、'.join(choices)+'；要新增场景，请在“高级 → 场景模板”里新建')
         # 一个网站 + 一个场景只对应一个任务。寻访场景的新岗位并入已有任务。
         for other in self.db.list('task'):
             if other['id']!=key and self._scope(other)==self._scope({'config':cfg}):

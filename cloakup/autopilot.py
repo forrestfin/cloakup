@@ -2504,6 +2504,17 @@ def _pick_outreach_case(manager,member,ready,drained,day,platform='boss'):
 # 被拦（审阅上限、模型选择暂不联系、全部被初筛筛掉）后该岗位退避 jitter(OUTREACH_BLOCKED_BACKOFF)。数值只能调大（更严）。
 OUTREACH_BATCH_GAP=900
 OUTREACH_BLOCKED_BACKOFF=720
+# 12-04 管理员（“猎聘要尽快把招呼打完”）：每天额度 BATCH_MIN_TWO_FROM_DAILY 个以上的级别（猎聘 L4、L5）每批 2–3 个，不再抽到只发 1 个；
+# 本批审阅的人都不合适时，猎聘约 OUTREACH_BLOCKED_BACKOFF 后换一批再找（每批重新定条件搜索），BOSS 仍约 30 分钟。各项上限不变。
+BATCH_MIN_TWO_FROM_DAILY=35
+
+
+def _batch_range(level):
+    return (2,3) if level is not None and level.daily>=BATCH_MIN_TWO_FROM_DAILY else (1,3)
+
+
+def _screened_out_backoff(platform):
+    return OUTREACH_BLOCKED_BACKOFF if platform=='liepin' else 1800
 
 
 async def _close_detail_quietly(P,session,cause):
@@ -2887,7 +2898,7 @@ async def run_account_executor(manager,job,session):
                 confirmed=0;outcome=None
                 # 每批提交次数在 1～3 次间随机，避免每轮固定连续打招呼 3 次。
                 # 11-28 第二批 C：本小时剩余次数不足时截断，不突破每小时上限。
-                contact_attempts=min(random.randint(1,3),hour_cap-hour_used)
+                contact_attempts=min(random.randint(*_batch_range(level)),hour_cap-hour_used)
                 # Fix round 1：整批共用一个审阅额度（每批最多打开 3 份资料），不是每次提交各 3 份。
                 job['outreach_review_budget']=_review_budget(getattr(manager,'db',None),P.platform)
                 manager.event(job,'step',f'开始主动开聊批次，最多提交 {contact_attempts} 次')
@@ -2946,10 +2957,10 @@ async def run_account_executor(manager,job,session):
                     log('state',type='outreach_exhausted',case_id=cid,task_id=member['id'],actor='executor',reason='profile_view_cap')
                 if outcome=='screened_out':
                     # 本批打开的人都不符合必须项或初筛暂不可用：先让其他岗位开聊，约 30 分钟后再看；不算今天没人可联系，不让出当天额度。
-                    due[cid]=max(due.get(cid,0),time.time()+jitter(1800))
+                    wait=_screened_out_backoff(P.platform);due[cid]=max(due.get(cid,0),time.time()+jitter(wait))
                     from .logbook import log
                     log('state',type='outreach_screened_out',case_id=cid,task_id=member['id'],actor='executor',reason='all_reviewed_rejected_or_unscreened')
-                    manager.event(job,'step','该岗位本批审阅的人不符合必须项或初筛暂不可用，先让其他岗位开聊，约 30 分钟后再看')
+                    manager.event(job,'step',f'该岗位本批审阅的人不符合必须项或初筛暂不可用，先让其他岗位开聊，约 {round(wait/60)} 分钟后再看')
                 if outcome in ('blocked','screened_out','handed_to_admin'):due[cid]=max(due.get(cid,0),time.time()+jitter(OUTREACH_BLOCKED_BACKOFF))
                 before=latest;hour_used,latest=outreach_clock()
                 # 本批有过占位（含送达未知）就算开过一批：下一批先轮到后面的任务。

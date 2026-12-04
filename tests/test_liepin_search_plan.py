@@ -137,3 +137,48 @@ def test_no_industry_words_in_search_code():  # 约束 8；Task 5b 补进 liepin
     for module in (sp, liepin_search):
         source = Path(module.__file__).read_text(encoding='utf-8')
         for word in WORDS_A + WORDS_B: assert word not in source, (module.__name__, word)
+
+
+def test_years_mean_total_work_years_not_the_must_have_experience_12_04():
+    # 12-04 现场：条件一直是“工作年限 5-10 年”，找人页的工作年限是总工龄；最近 10 位被初筛筛掉的全是“某类从业经验 5 年以上”没满足（实际 1.5–4.7 年，
+    # 前面是别的工作），10 年以上工龄的人反而被排除。规则里补上：工作年限是总工龄；必须项要求某类经验满 N 年时，下限要明显高于 N 且不设上限。不写岗位、行业的词（约束 8）。
+    assert '工作年限是总工龄' in sp.SYSTEM and '不设上限' in sp.SYSTEM and '[最少年数, 50]' in sp.SYSTEM
+
+
+# 12-04 管理员：岗位页“猎聘搜索条件”。固定条件由管理员定死、覆盖模型给的同名字段；补充说明脱敏后送给定条件模型参考；
+# 存在岗位的 job_sourcing.search_preset，不进寻访配置与发布快照（不走隔离验收），由岗位变更在安全点换上。年龄、性别永远不提供。
+PRESET = {'fixed': {'years': [7, 50], 'titles': {'scope': 'current', 'words': ['供应商质量工程师']}}, 'note': '优先在甲方工厂任职的人，联系 13812345678'}
+
+
+def test_checked_preset_accepts_only_page_fields_and_short_note():
+    out = sp.checked_preset(PRESET)
+    assert out['fixed'] == PRESET['fixed'] and out['note'] == PRESET['note']
+    assert sp.checked_preset({'fixed': {}, 'note': ''}) == {'fixed': {}, 'note': ''}
+    assert sp.checked_preset(None) == {'fixed': {}, 'note': ''}
+    assert set(sp.PRESET_FIELDS) == {'years', 'education', 'titles', 'keywords', 'active'}
+    for bad in ({'fixed': {'age': [25, 35]}}, {'fixed': {'gender': '男'}}, {'fixed': {'industry': 'x'}}, {'fixed': {'years': '7年'}},
+                {'fixed': {'years': [10, 3]}}, {'fixed': {'titles': {'scope': 'now', 'words': []}}}, {'note': 'x' * 201}, {'fixed': [], 'note': ''}, 'x'):
+        with pytest.raises(ValueError):sp.checked_preset(bad)
+
+
+async def test_fixed_conditions_override_the_model_and_note_reaches_it_redacted():
+    llm, cases = FakeLLM(GOOD), Cases()
+    case = job_case();case['job_sourcing']['search_preset'] = sp.checked_preset(PRESET)
+    out = await sp.plan_search(NS(cases=cases), case, [], llm=llm)
+    assert out == {**GOOD, 'years': [7, 50], 'titles': {'scope': 'current', 'words': ['供应商质量工程师']}}
+    payload = json.loads(llm.calls[0]['content'])
+    assert payload['fixed'] == PRESET['fixed'] and '优先在甲方工厂任职的人' in payload['admin_note'] and '13812345678' not in llm.calls[0]['content']
+    assert 'fixed' in sp.SYSTEM and 'admin_note' in sp.SYSTEM
+    assert cases.audits[0][1]['fixed'] == ['titles', 'years']
+    # 没设搜索条件时载荷不变（不出现空的 fixed、admin_note）
+    llm2 = FakeLLM(GOOD);await sp.plan_search(NS(cases=Cases()), job_case(), [], llm=llm2)
+    assert set(json.loads(llm2.calls[0]['content'])) == {'job', 'facts', 'must_haves', 'history', 'unsupported'}
+
+
+def test_recent_searches_for_the_job_page():
+    # 12-04：岗位页“猎聘搜索条件”的最近效果：最近几次定下的条件（含哪些是管理员固定的）、时间；只取程序自己写的审计，不含候选人信息。
+    audit = [{'kind': 'search_plan', 'at': 10.0 + i, 'details': {'conditions': {**GOOD, 'years': [i, 50]}, 'history': [], **({'fixed': ['years']} if i == 4 else {})}} for i in range(5)]
+    audit.insert(2, {'kind': 'precontact_screening', 'at': 11.5, 'details': {'outcome': 'reject'}})
+    out = sp.recent_searches({'audit': audit})
+    assert [x['at'] for x in out] == [14.0, 13.0, 12.0] and out[0]['fixed'] == ['years'] and out[0]['conditions']['years'] == [4, 50] and out[1]['fixed'] == []
+    assert sp.recent_searches({}) == []
