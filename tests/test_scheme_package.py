@@ -135,8 +135,14 @@ def test_shipped_default_scheme_has_boss_and_liepin_templates():
     import json
     bundle = json.loads(S.DEFAULT_SCHEME.read_text(encoding='utf-8'))
     S._check(bundle)
-    engines = {d['payload']['engine'] for d in bundle['documents'] if d['kind'] == 'scenario_template'}
-    assert engines == {'boss_sourcing', 'liepin_sourcing'}
+    templates = [d['payload'] for d in bundle['documents'] if d['kind'] == 'scenario_template']
+    assert sorted(t['engine'] for t in templates) == ['boss_sourcing', 'liepin_sourcing']
+    # 12-04 管理员：猎聘只留一份，用第 3 版内容覆盖第 2 版，挂在新任务的默认场景名称下，新机器新建的猎聘任务直接配上最新方案。
+    from cloakup.scenarios import SCENARIOS
+    liepin = next(t for t in templates if t['engine'] == 'liepin_sourcing')
+    assert liepin['scenario'] == SCENARIOS['liepin_sourcing']['default_scenario']
+    assert any('不做任何批量操作' in step for step in liepin['policy']['plan']['risks'] + liepin['policy']['plan']['steps'])
+    assert 'kind=jd' in liepin['policy']['conversation_prompt']
     assert {d['kind'] for d in bundle['documents']} == {'scenario_template', 'scenario_test_context'}
 
 
@@ -166,8 +172,8 @@ def test_import_default_flag_updates_an_existing_machine(tmp_path):
     env = {**os.environ, 'DATABASE_URL': 'sqlite:///' + str(tmp_path / 'data' / 'cloakup.db')}
     run = lambda *args: subprocess.run([sys.executable, str(repo / 'scripts' / 'import_scheme.py'), *args, '--root', str(tmp_path)], capture_output=True, text=True, env=env)
     first = run('--default')
-    assert first.returncode == 0 and first.stdout.count('已新建') == 3
+    assert first.returncode == 0 and first.stdout.count('已新建') == 2
     again = run('--default', '--overwrite')
-    assert again.returncode == 0 and again.stdout.count('已替换进已有模板') == 3
+    assert again.returncode == 0 and again.stdout.count('已替换进已有模板') == 2
     both = run('x.json', '--default')
     assert both.returncode != 0 and '二选一' in both.stderr
