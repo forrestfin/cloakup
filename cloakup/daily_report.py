@@ -292,7 +292,7 @@ def _pauses(db, start, end, events, now):
                     break
             quick_pass = False
             # 系统自动重启不是“手动恢复后立刻通过”，不计入。
-            if resumed and resumed_entry.get('reason') != 'auto_restart_after_error':
+            if resumed and resumed_entry.get('reason') not in ('auto_restart_after_error', 'auto_restart_browser_closed'):
                 for event in events:
                     if resumed <= event['at'] <= resumed + QUICK_PASS_SECONDS:
                         found = _classify(event)

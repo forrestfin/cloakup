@@ -50,6 +50,23 @@ def test_two_tasks_join_one_executor_and_pause_does_not_stop_other(tmp_path,monk
  finally:m.close()
 
 
+async def test_browser_closed_while_idle_is_reported_before_any_page_work_12_04(tmp_path,monkeypatch):
+ # 12-04 现场：Mac 夜里睡眠（8:52 才醒），两个执行浏览器在时段外断开；9:30 开窗第一下打开页面报 TargetClosedError。
+ # 每轮开始碰页面之前先看浏览器还在不在：不在就报带类型的单条级错误 browser_closed_idle（看护据此重启、不跑只读核对轮），不读、不写。
+ from cloakup import autopilot as ap
+ from cloakup.sourcing import SourcingError,classify
+ a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
+ case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ synced=[]
+ async def checkpoint(job):pass
+ async def sync(manager,job,session,loaded):synced.append(loaded['id']);return 1
+ monkeypatch.setattr(ap,'sync_and_follow',sync)
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:case,list=lambda:[case]),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),
+            checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:None,browser_alive=lambda session:False)
+ with pytest.raises(SourcingError) as caught:await ap.run_account_executor(manager,{'params':{'new_contacts':True}},object())
+ assert classify(caught.value)==('item','browser_closed_idle') and synced==[]
+
+
 async def test_unseen_resume_offer_skips_outreach_until_inbox_returns(tmp_path,monkeypatch):
  from cloakup import autopilot as ap
  a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')

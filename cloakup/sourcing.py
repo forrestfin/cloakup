@@ -39,7 +39,7 @@ class SourcingError(ValueError):
 # 12-02 猎聘第 3b 批 Task 4：contact_dialog_missing（页面级）——点开聊按钮后没出现选职位的弹窗却像是已发出，页面行为与设计不符；
 # already_contacted、contact_setup_mismatch（单条级）——这一位已沟通过；弹窗里的职位或打招呼语与岗位记录对不上（没有发出）。
 PAGE_CODES = ('login_required', 'verification_required', 'platform_risk_notice', 'draft_present', 'page_changed', 'platform_write_disabled', 'unknown_dialog', 'contact_dialog_missing')
-ITEM_CODES = ('chat_unavailable', 'identity_mismatch', 'read_timeout', 'action_budget', 'rehearsal_precondition', 'ask_resume_auto_not_ready', 'already_contacted', 'contact_setup_mismatch')  # 11-30 Task 6：演练开批前检查不满足，只把这一条代办记失败；12-01 3a Task 5：猎聘自动要简历未上线，只放下这一条
+ITEM_CODES = ('chat_unavailable', 'identity_mismatch', 'read_timeout', 'action_budget', 'rehearsal_precondition', 'ask_resume_auto_not_ready', 'already_contacted', 'contact_setup_mismatch', 'browser_closed_idle')  # 12-04：执行浏览器在空闲时（两轮之间、时段外）断开，看护重启后不跑只读核对轮； 11-30 Task 6：演练开批前检查不满足，只把这一条代办记失败；12-01 3a Task 5：猎聘自动要简历未上线，只放下这一条
 
 
 def classify(exc):

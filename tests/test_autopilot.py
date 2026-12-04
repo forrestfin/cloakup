@@ -725,6 +725,53 @@ def test_unanswered_replies_are_revealed_from_the_virtual_list_12_03():
     assert reveal == ['2-0', '3-0', '4-0', '5-0', '6-0'][:ap.REPLY_REVEAL_PER_ROUND] and ap.REPLY_REVEAL_PER_ROUND == 5
 
 
+def test_recovery_round_opens_only_the_conversations_it_must_verify_12_04():
+    # 12-04 9:30 现场：Mac 夜里睡眠，执行浏览器断开，开窗后执行器出错重启；重启后的只读轮把 qe 岗位二十多个“新未读／列表摘要变化”会话逐个打开，
+    # 9:38 本小时 80 次页面操作用完，10:00 又打开 25 个，一条没回。恢复／重启后的只读轮（recovery_pass）只打开要核验的：原会话核验、同意接收简历、资料或回执待核验；
+    # 其余留到下一轮正常收件时打开（没打开的行列表摘要不更新，下一轮照旧按“列表摘要变化”打开）。只读接入的平台、平时的只读（岗位未开启自动）照旧。
+    for reasons in (['新未读'], ['列表摘要变化', '来信待处理'], ['建立同步基线'], ['附件待归档'], ['追聊到期']):
+        assert ap._read_only_skip(reasons, True, recovery=True), reasons
+    for reasons in (['原会话核验', '新未读'], ['同意接收简历'], ['资料或回执待核验', '列表摘要变化']):
+        assert not ap._read_only_skip(reasons, True, recovery=True), reasons
+    assert not ap._read_only_skip(['新未读'], True, writes_enabled=False, recovery=True)
+    assert not ap._read_only_skip(['新未读'], True) and not ap._read_only_skip(['新未读'], False, recovery=False)
+    params = {'read_only': False}
+    with ap.recovery_pass(params, True):
+        assert params['read_only'] and params['recovery_round']
+    assert params == {'read_only': False}
+    with ap.recovery_pass(params, False):
+        assert 'recovery_round' not in params
+    import inspect
+    assert "if _read_only_skip(reasons,job['params'].get('read_only'),P.writes_enabled,recovery=job['params'].get('recovery_round')):continue" in inspect.getsource(ap.sync_and_follow)
+
+
+def test_recovery_round_does_not_scroll_out_replies_it_cannot_send_12_04():
+    # 12-04 现场：重启后的只读轮不回复，却照样把有来信没回的会话从虚拟列表滚出来（每次 8 步滚动）。只读轮（重启第一轮、会话选择恢复轮）不为回复滚动。
+    import time as _t
+    p = {'id': 'p1', 'status': 'replied', 'outbox': [], 'conversation': {'chat_id': '1-0', 'receiver': '候选人1', 'job_title': '测试职位A'},
+         'inbox': [{'external_id': 'm1', 'text': '请问工作地点在哪？', 'observed_at': _t.time() - 3600}]}
+    case = {'id': 'c', 'candidates': {'p1': p}, 'execution': {}}
+    m = NS(cases=NS(load=lambda cid: case), account_execution=NS())
+    assert ap.reveal_targets(m, {'id': 'job'}, case)[2] == ['1-0']
+    assert ap.reveal_targets(m, {'id': 'job', 'restart_readonly': ['c']}, case)[2] == []
+
+
+def test_liepin_recovery_releases_chats_that_were_never_imported_12_04():
+    # 12-04 现场：猎聘一条没建档的新会话（2198b4b1…）认不出岗位，已进了选中恢复（2/3），整个猎聘岗位只读、停首聊。
+    # 这类会话改为当天跳过后，留下的待核验记录也释放：本机没有这个人，没有要发的消息。BOSS 不变。
+    import time as _t
+    def setup(platform):
+        p = {'id': 'p1', 'status': 'waiting_reply', 'outbox': [], 'inbox': [], 'conversation': {'chat_id': 'known', 'receiver': '谌先生'}}
+        case = {'id': 'c', 'platform': platform, 'candidates': {'p1': p}, 'execution': {}}
+        job = {'id': 'job', 'selection_recovery': {'c': {'status': 'retrying', 'failures': ['ghost'], 'chat_attempts': {'ghost': 2}, 'attempts': 2, 'updated_at': _t.time()}}}
+        return case, job
+    case, job = setup('liepin')
+    m = NS(cases=NS(load=lambda cid: case), account_execution=NS(members=lambda: []))
+    assert ap.reveal_targets(m, job, case)[1] == set() and job['selection_recovery']['c']['status'] == 'recovered'
+    case, job = setup('boss')
+    assert ap.reveal_targets(m, job, case)[1] == {'ghost'}
+
+
 def test_read_only_round_opens_only_what_it_must_verify_12_03():
     # 12-03 16:00 现场：重启后的只读轮次把 39 个会话逐个点开（含要回复的来信），一轮耗掉 80 次页面操作、一条没回。
     # 可写平台的只读轮次不打开只为回复来信、追聊才要开的会话；同步历史、新未读、核验类照旧。只读接入的平台照旧读。
@@ -734,4 +781,4 @@ def test_read_only_round_opens_only_what_it_must_verify_12_03():
     assert not ap._read_only_skip(['同意接收简历'], True) and not ap._read_only_skip(['来信待处理'], False)
     assert not ap._read_only_skip(['来信待处理'], True, writes_enabled=False)
     import inspect
-    assert "if _read_only_skip(reasons,job['params'].get('read_only'),P.writes_enabled):continue" in inspect.getsource(ap.sync_and_follow)
+    assert "if _read_only_skip(reasons,job['params'].get('read_only'),P.writes_enabled,recovery=" in inspect.getsource(ap.sync_and_follow)

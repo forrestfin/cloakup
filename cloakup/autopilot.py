@@ -43,8 +43,9 @@ def recovery_pass(params,active,*,accept_inbound=True):
     if not active:
         yield
         return
-    saved={k:params.get(k,_UNSET) for k in ('read_only','inbound_resume_accept')}
-    params.update(read_only=True,inbound_resume_accept=accept_inbound)
+    saved={k:params.get(k,_UNSET) for k in ('read_only','inbound_resume_accept','recovery_round')}
+    # 12-04：recovery_round 标明这是恢复／重启后的只读轮（不是岗位未开启自动的平时只读），收件只打开要核验的会话（_read_only_skip）。
+    params.update(read_only=True,inbound_resume_accept=accept_inbound,recovery_round=True)
     try:
         yield
     finally:
@@ -82,9 +83,17 @@ def _row_resume_offer(person,row,platform:str='boss'):
 WRITE_ONLY_REASONS={'来信待处理','追聊到期'}
 
 
-def _read_only_skip(reasons,read_only,writes_enabled=True):
-    """可写平台的只读轮次里，这条会话打开的原因只有回复、追聊（只读轮次做不了）时先不打开，留到下一轮。只读接入的平台照旧读。"""
-    return bool(read_only and writes_enabled and reasons and set(reasons)<=WRITE_ONLY_REASONS)
+# 12-04 9:30 现场：重启后的只读轮把二十多个“新未读／列表摘要变化”会话逐个打开，本小时 80 次页面操作用完、一条没回。
+# 恢复／重启后的只读轮只打开这几类要核验的会话，其余留到下一轮正常收件（没打开的行列表摘要不更新，下一轮照旧打开）。
+RECOVERY_OPEN_REASONS={'原会话核验','同意接收简历','资料或回执待核验'}
+
+
+def _read_only_skip(reasons,read_only,writes_enabled=True,recovery=False):
+    """可写平台的只读轮次里，这条会话打开的原因只有回复、追聊（只读轮次做不了）时先不打开，留到下一轮。只读接入的平台照旧读。
+    recovery：恢复／重启后的只读轮（recovery_pass），只打开 RECOVERY_OPEN_REASONS 里的会话。"""
+    if not (read_only and writes_enabled and reasons):return False
+    if recovery:return not set(reasons)&RECOVERY_OPEN_REASONS
+    return set(reasons)<=WRITE_ONLY_REASONS
 
 
 def _reply_due(person,platform:str='boss'):
@@ -780,6 +789,14 @@ def reveal_targets(manager,job,case):
         if not record['failures']:record.update(status='recovered',next_check_at=None)
         from .logbook import log
         log('state',type='selection_failure_released',case_id=case['id'],chat_ids=stale,actor='executor',reason='no_contact_7d')
+    # 12-04 现场：猎聘还没建档的会话点开后认不出岗位改为当天跳过、不进选中恢复；之前留下的这类待核验记录一并释放（本机没有这个人，没有要发的消息）。BOSS 不变。
+    unbound=[chat_id for chat_id in record.get('failures',[]) if chat_id not in by_chat] if case.get('platform')=='liepin' else []
+    if unbound:
+        record['failures']=[item for item in record['failures'] if item not in unbound]
+        for chat_id in unbound:(record.get('chat_attempts') or {}).pop(chat_id,None)
+        if not record['failures']:record.update(status='recovered',next_check_at=None)
+        from .logbook import log
+        log('state',type='selection_failure_released',case_id=case['id'],chat_ids=unbound,actor='executor',reason='never_imported')
     pending_chat_ids=set(record.get('failures',[]))
     resume_offers=[c.get('conversation',{}).get('chat_id') for c in case['candidates'].values() if _resume_offer_pending(c,case.get('platform') or 'boss')]  # 12-01 3a 终审 I3：按岗位所属平台判
     # 待核验的原会话和简历申请一样，可能被虚拟列表滚出可视区。先滚出来再判断缺不缺。
@@ -796,6 +813,8 @@ def reveal_targets(manager,job,case):
              and not p.get('decision_wait_until',0)>now and next_step(p)['action'] not in ('wait','handoff')]
     waiting.sort(key=lambda p:(p.get('inbox') or [{}])[-1].get('observed_at') or 0)
     reply_due=[p['conversation']['chat_id'] for p in waiting][:REPLY_REVEAL_PER_ROUND]
+    # 12-04：本岗位这一轮是只读轮（重启第一轮、会话选择恢复）时不回复，也就不为回复滚动。
+    if case['id'] in (job.get('restart_readonly') or []) or unresolved(job,case['id']):reply_due=[]
     for chat_id in [*resume_offers, *pending_chat_ids, *deferred_due, *reply_due]:
         if chat_id and chat_id not in reveal:reveal.append(chat_id)
     return resume_offers,pending_chat_ids,reveal
@@ -1149,7 +1168,7 @@ async def sync_and_follow(manager,job,session,case):
         ) if trigger]
         reasons=stale_open_reasons(c,reasons)
         if not reasons:continue
-        if _read_only_skip(reasons,job['params'].get('read_only'),P.writes_enabled):continue
+        if _read_only_skip(reasons,job['params'].get('read_only'),P.writes_enabled,recovery=job['params'].get('recovery_round')):continue
         if delivery_due:
             # 回执到期是打开原因之一（11-28 终审：不只是唯一原因）就先记次数再打开，打开失败也按退避间隔，不回到每 4–8 分钟。
             fresh=store.load(case['id']);note_receipt_recheck(store.candidate(fresh,c['id']));store.save(fresh)
@@ -1173,12 +1192,17 @@ async def sync_and_follow(manager,job,session,case):
                 try:identity=await P.chat.inspect_row(session,row,titles)
                 except ChatSelectionUnavailable as exc:
                     shown=seen and P.chat.import_mismatch(exc,titles)
-                    if not shown:raise
+                    # 12-04 现场：还没建档的会话点开后认不出岗位（头部读不出沟通职位、详情没打开等单条原因）：本机没有这个人、也没有要发的消息，
+                    # 交给选中恢复会让整个岗位只读、停首聊；改为记“今天看过、认不出”，今天不再为它点开，明天再看。
+                    from .selection_recovery import ISOLATABLE_REASONS
+                    unreadable=bool(seen) and not shown and (exc.diagnostics or {}).get('reason') in ISOLATABLE_REASONS
+                    if not shown and not unreadable:raise
                     # 头部只有一个沟通职位、姓名对得上，只是不是本岗位：不是本岗位的会话，不按身份未核实放下、不进选中恢复；记下今天看到的职位，取消选中。
-                    seen.note(row['chat_id'],shown)
-                    if started:note_first_contact_gate(manager,case['id'],row['chat_id'],FM,'other_job')
+                    seen.note(row['chat_id'],shown or '')
+                    if started:note_first_contact_gate(manager,case['id'],row['chat_id'],FM,'other_job' if shown else 'job_unreadable')
                     from .logbook import log
-                    log('action',type='import_other_job',platform=P.platform,case_id=case['id'],chat_id=row['chat_id'],actor='executor',reason='header_job_mismatch')
+                    log('action',type='import_other_job' if shown else 'import_unreadable',platform=P.platform,case_id=case['id'],chat_id=row['chat_id'],actor='executor',
+                        reason='header_job_mismatch' if shown else (exc.diagnostics or {}).get('reason'))
                     await _release_selection(P,session,row['chat_id']);continue
                 case=store.load(case['id'])
                 if started:
@@ -2659,6 +2683,10 @@ async def run_account_executor(manager,job,session):
         # 连续运行满约 50 分钟：定下休息，本轮不再碰页面，回到上面等。
         if _duty(manager,'duty_tick',env):continue
         cycle+=1;job['autopilot_cycle']=cycle;restart_pass=False
+        # 12-04 现场：Mac 夜里睡眠，执行浏览器在时段外断开，开窗第一下打开页面报 TargetClosedError，被当成执行器出错、重启后跑只读核对轮。
+        # 每轮碰页面之前先看浏览器还在不在：不在就报带类型的单条级错误，看护照常有上限地重启，但不跑只读核对轮（没有进行中的操作）。
+        alive=getattr(manager,'browser_alive',None)
+        if alive and not alive(session):raise SourcingError('执行浏览器在空闲时已关闭（没有进行中的操作）',error_level='item',error_code='browser_closed_idle')
         # 12-02 猎聘第 3b 批 Task 7：当天第一轮评一次首聊级别（猎聘自动首聊阶段才评；BOSS 没有级别，不做）。只读写本机的库。
         evaluate_outreach_level(manager,job,P)
         job['case_results']=held.copy();job['inbound_resume_cases']=[]

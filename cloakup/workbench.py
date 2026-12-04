@@ -101,6 +101,10 @@ RESTART_BLOCKED_SELECTION = ('login_required', 'verification_required', 'draft_p
 PAGE_PROBLEM_CODES = ('login_required', 'verification_required', 'draft_present', 'unknown_dialog')
 # 系统发起的恢复：恢复后第一轮只读（11-28 第二批 B 加上页面问题处理好后的 page_recovered）。
 READONLY_RESUME_REASONS = ('auto_restart_after_error', AUTO_RELEASE_REASON, 'page_recovered')
+# 12-04：执行浏览器在空闲时断开（Mac 睡眠等）后的自动重启：没有进行中的操作，不在上面，重启后照常收件回复。
+RESTART_BROWSER_CLOSED = 'auto_restart_browser_closed'
+# CloakBrowser 授权服务器连不上（退出码 78）时的报错文字片段（cloakbrowser.license._LICENSE_EXIT_MESSAGES[78]）。
+LICENSE_UNREACHABLE = "couldn't verify your license"
 
 
 def restart_delay(attempt):
@@ -133,7 +137,9 @@ def restart_blocked(reason):
 
 def error_needs_admin(exc):
     """执行器异常是否属于登录失效、平台验证、未发送草稿、授权或凭据问题：这些重启解决不了，只能等管理员。"""
-    if type(exc).__name__ == 'CloakBrowserLicenseError' or isinstance(exc, (StartBlocked, PlatformRiskNotice)): return True
+    # 12-04：连不上授权服务器（CloakBrowser 退出码 78）是暂时的网络问题，按执行器出错有上限、带退避地自动重启；授权无效、席位用满仍等管理员。
+    if type(exc).__name__ == 'CloakBrowserLicenseError': return LICENSE_UNREACHABLE not in str(exc)
+    if isinstance(exc, (StartBlocked, PlatformRiskNotice)): return True
     if (getattr(exc, 'reason', None) or (getattr(exc, 'diagnostics', None) or {}).get('reason')) in RESTART_BLOCKED_SELECTION: return True
     # 11-28 第三批 E：带类型的错误按类型（页面级要人处理、单条级可重启）；没有类型的按 RESTART_BLOCKED_MARKS 兜底并记过渡日志。
     return page_level(exc, RESTART_BLOCKED_MARKS, 'workbench.watchdog')
@@ -865,7 +871,7 @@ class Workbench:
         job=job or max((j for j in self.jobs.values() if j.get('account_runner')),key=lambda j:j.get('created',0),default=None)
         if job:self.event(job,'step',message)
 
-    def plan_auto_restart(self,task_id,error=None,*,failure=None,healthy=False,job=None,now=None):
+    def plan_auto_restart(self,task_id,error=None,*,failure=None,healthy=False,job=None,now=None,browser_closed=None):
         """执行器出错（error：异常类型）或自动重启没成功（failure：原因码）后，给这个任务排下一次自动重启；到上限就停下交给管理员。
 
         计数存在账号任务成员记录的 auto_restart 上，服务重启后仍在：streak 是连续自动重启次数
@@ -886,11 +892,13 @@ class Workbench:
         limit='streak' if streak>=len(RESTART_BACKOFF_SECONDS) else 'daily' if count>=RESTART_MAX_DAILY else None
         if limit:return self.stop_auto_restart(member,{**state,'error':error,'failure':failure},limit,job=job)
         state.update(next_at=now+restart_delay(streak),error=error,failure=failure,exhausted=None)
+        if browser_closed is not None:state['browser_closed']=browser_closed or None  # 12-04：重启没成功再排时（browser_closed=None）沿用上次的判断
         member['auto_restart']=state;db.put('account_task',task_id,member)
         log('state',type='auto_restart',step='scheduled',task_id=task_id,actor='system',reason='auto_restart_after_error',error=error,failure=failure,
             attempt=streak+1,max_attempts=len(RESTART_BACKOFF_SECONDS),day_count=count,day_max=RESTART_MAX_DAILY,next_at=state['next_at'])
-        what=f'自动重启没有成功（{failure}）' if failure else f'执行器出错（{error}）'
-        self.runner_event(job,f"{what}，任务已暂停；系统约 {max(1,round((state['next_at']-now)/60))} 分钟后自动重启执行器并先只读核对原会话"
+        what=f'自动重启没有成功（{failure}）' if failure else '执行浏览器在空闲时已关闭（没有进行中的操作）' if state.get('browser_closed') else f'执行器出错（{error}）'
+        then='重新打开浏览器，照常收件和回复' if state.get('browser_closed') else '先只读核对原会话'
+        self.runner_event(job,f"{what}，任务已暂停；系统约 {max(1,round((state['next_at']-now)/60))} 分钟后自动重启执行器并{then}"
                               f'（连续第 {streak+1}/{len(RESTART_BACKOFF_SECONDS)} 次，今天已自动重启 {count}/{RESTART_MAX_DAILY} 次），不重发任何消息，暂不需要处理')
         return state
 
@@ -963,7 +971,7 @@ class Workbench:
                         raise StartBlocked('自动重启前的环境检查未通过','environment_check_failed')
                 if not waiting(tid):continue  # 环境检查期间管理员动过任务：不计数，下一轮按取消处理
                 counted=count(tid,at)
-                result=await self.start_account_task(tid,actor='system',reason='auto_restart_after_error')
+                result=await self.start_account_task(tid,actor='system',reason=RESTART_BROWSER_CLOSED if state.get('browser_closed') else 'auto_restart_after_error')
             except Exception as exc:
                 code=getattr(exc,'code',type(exc).__name__)
                 logging.getLogger('cloakup').warning('执行器自动重启未成功（%s）：%s',code,exc)
@@ -977,12 +985,13 @@ class Workbench:
                 continue
             # start_account_task 写过成员记录：按最新记录清掉 next_at，不回写启动前的副本。
             fresh=next(m for m in self.account_execution.members() if m['id']==tid)
-            state={**(fresh.get('auto_restart') or {}),'next_at':None,'failure':None}
+            closed=state.get('browser_closed')
+            state={**(fresh.get('auto_restart') or {}),'next_at':None,'failure':None,'browser_closed':None}
             fresh['auto_restart']=state;db.put('account_task',tid,fresh)
             log('state',type='auto_restart',step='started',task_id=tid,actor='system',reason='auto_restart_after_error',run_id=result.get('id'),
                 attempt=state.get('streak'),day_count=state.get('day_count'))
-            self.runner_event(self.jobs.get(result.get('id')),f"执行器出错后系统已自动重启执行器（连续第 {state.get('streak')}/{len(RESTART_BACKOFF_SECONDS)} 次，今天第 {state.get('day_count')}/{RESTART_MAX_DAILY} 次）；"
-                                                             '本轮先只读核对原会话，回执不明的消息不重发，不需要处理')
+            self.runner_event(self.jobs.get(result.get('id')),f"{'执行浏览器在空闲时关闭后' if closed else '执行器出错后'}系统已自动重启执行器（连续第 {state.get('streak')}/{len(RESTART_BACKOFF_SECONDS)} 次，今天第 {state.get('day_count')}/{RESTART_MAX_DAILY} 次）；"
+                                                             +('浏览器已重新打开，照常收件和回复，回执不明的消息不重发，不需要处理' if closed else '本轮先只读核对原会话，回执不明的消息不重发，不需要处理'))
             started.append(tid)
         return started
 
@@ -2301,8 +2310,10 @@ class Workbench:
                        if type(exc).__name__ == "CloakBrowserLicenseError" else f"{type(exc).__name__}: {str(exc)[:1200]}")
             self.event(job, "error", message)
             job["error"] = job["events"][-1]["message"]
+            # 12-04：浏览器在空闲时断开（browser_closed_idle）没有进行中的操作，重启后不跑只读核对轮。
+            closed=classify(exc)==('item','browser_closed_idle')
             for tid,healthy in ([] if job.get('restart_blocked') or not auto_restart_enabled() else stopped):
-                self.plan_auto_restart(tid,type(exc).__name__,healthy=healthy,job=job)
+                self.plan_auto_restart(tid,type(exc).__name__,healthy=healthy,job=job,browser_closed=closed)
         finally:
             terminal = job["status"]
             keep_open = platform is not None and not job.get('release_requested') and terminal != 'cancelled' and self.browser_alive(session)

@@ -280,6 +280,31 @@ async def test_greeting_for_another_or_unbound_job_is_not_churned(world):
     assert len(chat.released) >= 2  # 看过不是本岗位的会话后取消选中
 
 
+class _NoJobHeaderChat(_JobHeaderChat):
+    """12-04：点开后头部读不出沟通职位（header_jobs 为空）的会话。"""
+    async def inspect_row(self, session, row, job_title):
+        self.looks.append((row['chat_id'], job_title))
+        if self.headers[row['chat_id']] is None:
+            error = liepin_chat.ChatSelectionUnavailable('历史会话的收件人或岗位尚未核实，未发送', stage='verify_identity', reason='header_identity_unverified')
+            error.diagnostics['identity_evidence'] = {'reason_code': 'header_identity_unverified', 'evidence': {'header_jobs': [], 'job_matched': False, 'name_matched': True}}
+            raise error
+        return await _Chat.inspect_row(self, session, row, job_title)
+
+
+async def test_new_chat_without_a_readable_job_is_skipped_for_today_12_04(world):
+    # 12-04 10:52、13:31 现场：猎聘沟通列表里一条本机没有建档的新会话（2198b4b1…），点开后头部姓名对得上、却读不出沟通职位，
+    # 按身份未核实交给选中恢复 → 整个猎聘岗位只读（不回复、不首聊）等核验 3 次，放下后还要再停 2 小时首聊。
+    # 现在：还没建档的会话点开后认不出岗位，记“今天看过、认不出”，不抛、不进选中恢复，今天不再为它点开，其余会话照常处理。
+    case = world.case(label='岗位A')
+    rows = [{'chat_id': 'n1', 'text': '你好', 'unread': True, 'new_greeting': True}, {'chat_id': 'g1', 'text': '你好', 'unread': True, 'new_greeting': True}]
+    chat = _NoJobHeaderChat(rows, {'g1': {'messages': [_msg(1, 'in')], 'first_direction': 'in'}}, {'n1': None, 'g1': '岗位A'})
+    world.install(chat)
+    for _ in range(2):await world.round(case['id'])
+    assert [look for look in chat.looks if look[0] == 'n1'] == [('n1', '岗位A')]
+    assert _person(world.store, case['id'], 'g1')['conversation_origin'] == 'candidate'
+    assert not [p for p in world.store.load(case['id'])['candidates'].values() if p.get('conversation', {}).get('chat_id') == 'n1']
+
+
 async def test_pending_admin_resume_request_does_not_reopen_for_follow_ups(world, monkeypatch):
     # 12-01 3a 终审 I2a：等管理员在猎聘点“索要简历”期间（admin_pending）追聊一并暂缓（裁定），但列表循环仍按 followup.evaluate 算“追聊到期”，
     # 每轮都打开会话（点开 + 两次取消选中）却什么都不做；过期又只在 run_conversation 里才算。现在：等管理员期间不因追聊到期打开；

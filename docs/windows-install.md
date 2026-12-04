@@ -3,10 +3,10 @@
 本手册带你从一台**全新的 Windows 电脑**开始，一步步装到工作台能自己开机运行、能远程查看和维护为止。每一步都写了“怎么做”和“✅ 怎么确认做对了”，按顺序照做即可。
 
 - 适用：无人值守的 Windows 专用机，**不能虚拟化**（没有 Docker Desktop、WSL2、Hyper-V），工作台直接装在系统上运行。
-- 两种用法：
-  - **从 Mac 迁移**：第 1–8 章装好机器，第 9 章 A 节把 Mac 上的配置搬过来并切换；出问题按第 11 章回滚。
-  - **全新安装**（没有旧环境）：第 1–8 章装好机器，第 9 章 B 节在工作台里从头配置。
-- 只迁配置，不迁候选人、会话、简历和运行记录（2026-12 管理员决定）。设计背景见 `docs/superpowers/specs/2026-12-03-windows-native-migration-design.md`。
+- **分发方式**（2026-12-04 管理员决定）：每台新机器都用**新的 BOSS／猎聘账号和新的岗位**，岗位信息不迁移。跨机器复用的只有**方案包**：场景模板（如“BOSS · 候选人寻访”“猎聘 · 脱敏寻访”的通用策略、话术模板、规划提示词、通用执行参数）和它们的测试事实。
+- 主线：第 1–8 章装好机器 → 第 9 章导入方案包、登录新账号、建岗位和任务、应用方案、上线。
+- 附录 A 是一次性把 Mac 上现有账号的整套配置原样搬过来的做法，附录 B 是它的回滚；新机器分发用不到。
+- 设计背景见 `docs/superpowers/specs/2026-12-03-windows-native-migration-design.md`。
 - `docs/windows-deployment.md` 是 Docker Desktop + WSL2 的旧指引，专用机不能虚拟化，**不适用**。
 
 ---
@@ -21,12 +21,13 @@
 5. 凭据与数据库
 6. 开机自启：任务计划程序
 7. 每晚备份
-8. 首次启动与验收（空库，不碰线上账号）
-9. 准备业务数据并上线（A. 从 Mac 迁移／B. 全新安装）
+8. 首次启动与验收
+9. 导入方案包、建岗位和任务、上线
 10. 日常运维
-11. 回滚到 Mac（只适用于迁移）
-12. 常见问题
-13. 速查表
+11. 常见问题
+12. 速查表
+- 附录 A. 从 Mac 一次性迁移整套配置（同一账号原样搬过来）
+- 附录 B. 回滚到 Mac（只适用于附录 A）
 
 ---
 
@@ -41,7 +42,7 @@
   chcp 65001
   set PYTHONUTF8=1
   ```
-- **同一个 BOSS／猎聘账号任何时候只能在一台机器上运行**：迁移时 Windows 上的工作台和 Mac 上的 Docker 不能同时运行。
+- **同一个 BOSS／猎聘账号任何时候只能在一台机器上运行**。不同机器用不同账号可以同时运行，但都占用 CloakBrowser 许可席位，许可数量要够。
 - **端口**：工作台 `127.0.0.1:8766`；VNC `127.0.0.1:5900`。两者都只在本机监听，远程一律走 SSH 隧道。
 - 系统**不替人登录、不填验证码**；扫码登录、VNC 密码、数据库密码、自动登录密码都由管理员自己输入。
 
@@ -51,11 +52,13 @@
 
 - [ ] **电脑**：Windows 10/11 专业版（或 Windows Server），64 位；建议 16GB 内存以上、SSD 剩余空间 100GB 以上；有线网络。
 - [ ] **4K HDMI 假负载**（dummy plug），没接显示器时用。两个浏览器窗口并排需要 3840×2160 的桌面。
-- [ ] **网络**：出网 IP 尽量和原来跑工作台的网络相同（同一个办公网或同一条宽带）。换了出口 IP，上线后的观察期要多加一天（§9）。
+- [ ] **网络**：出网 IP 稳定（有线、固定宽带）。新账号、新设备头几天最容易触发平台风控，上线后要放慢（§9.6）。
 - [ ] **管理员自己的电脑**：装有 SSH 客户端（Mac、Windows 10 以上都自带），已生成 SSH 密钥（`ssh-keygen -t ed25519`），知道公钥文件 `~/.ssh/id_ed25519.pub` 在哪。
 - [ ] **私有代码仓库**的访问方式（建议给这台机器配一个只读的部署密钥）和线上用的分支名。
-- [ ] **CloakBrowser 许可**：迁移的话，先向 CloakBrowser 确认许可是否绑定机器、能同时用几个浏览器；绑定的话先办好转移或第二份许可，否则浏览器起不来。
-- [ ] **模型网关凭据**：网关地址、令牌（或 API Key）、模型名。迁移时从 Mac 导出，不用手抄（§5.1）。
+- [ ] **CloakBrowser 许可**：向 CloakBrowser 确认许可是否绑定机器、能同时用几个浏览器（每台机器两个：BOSS、猎聘）；不够的话先办好，否则浏览器起不来。
+- [ ] **这台机器要用的 BOSS／猎聘新账号**（扫码登录用的手机在手边），以及要上线的岗位资料（问候语、已确认事实、FAQ、必须项）。
+- [ ] **方案包**：从已经调好方案的机器导出的 `cloakup-scheme-<时间>.json` 和同名 `.sha256`（导出方法见 §9.2）。
+- [ ] **模型网关凭据**：网关地址、令牌（或 API Key）、模型名。
 - [ ] **飞书凭据**（可选）：`LARK_APP_ID`、`LARK_APP_SECRET`，用于待办提醒。
 - [ ] **备份盘**：另一块硬盘或网络盘，每晚备份用（§7）。
 - [ ] Sysinternals **Autologon**（微软官网下载，`Autologon64.exe`）。
@@ -183,7 +186,7 @@
   ```
   ✅ 只看到 `127.0.0.1:5432` 和 `[::1]:5432`，没有 `0.0.0.0:5432`。
 
-数据库用户和库在 §5.3 建（要先有密码文件）。
+数据库用户和库在 §5.2 建（要先有密码文件）。
 
 ### 4.4 VNC 服务端（看浏览器画面用）
 
@@ -221,31 +224,9 @@
 mkdir D:\cloakup\data\docker
 ```
 
-迁移的走 §5.1，全新安装的走 §5.2，然后都做 §5.3、§5.4。
+按 §5.1 写好凭据，再做 §5.2、§5.3。（附录 A 一次性迁移时，凭据从 Mac 导出，见附录 A。）
 
-### 5.1 迁移：从 Mac 导出凭据
-
-- [ ] 在 **Mac** 上（只读 app 容器的环境变量，容器停着也能读，不影响线上）：
-  ```bash
-  cd <Mac 上的仓库目录>
-  .venv/bin/python scripts/export_runtime_env.py
-  shasum -a 256 data/docker/postgres-password data/docker/runtime.env data/docker/lark.env
-  ```
-  它写出 `data/docker/runtime.env`（权限 600），屏幕上只列键名，不显示值。文件已存在时不会覆盖：确认要重导，先删掉旧文件再运行。没有 `lark.env` 的话下面就不拷它。
-- [ ] 拷到 Windows（也可以用 U 盘）：
-  ```bash
-  scp data/docker/postgres-password data/docker/runtime.env data/docker/lark.env cloakup@<机器地址>:D:/cloakup/data/docker/
-  ```
-  报路径错误的话，把目标写成 `cloakup@<机器地址>:/D:/cloakup/data/docker/` 再试。
-- [ ] 在 Windows 上核对 SHA-256，和 Mac 上打印的逐个对比：
-  ```bat
-  certutil -hashfile data\docker\postgres-password SHA256
-  certutil -hashfile data\docker\runtime.env SHA256
-  certutil -hashfile data\docker\lark.env SHA256
-  ```
-  ✅ 三个值都和 Mac 上的一致。
-
-### 5.2 全新安装：手写凭据
+### 5.1 写凭据文件
 
 - [ ] 生成数据库密码（PowerShell，`cloakup` 用户；密码不显示在屏幕上）：
   ```powershell
@@ -270,7 +251,7 @@ mkdir D:\cloakup\data\docker
   LARK_APP_SECRET=<应用密钥>
   ```
 
-### 5.3 建数据库用户和库
+### 5.2 建数据库用户和库
 
 - [ ] 用记事本打开 `D:\cloakup\data\docker\postgres-password`，复制里面的密码。然后：
   ```bat
@@ -285,7 +266,7 @@ mkdir D:\cloakup\data\docker
   ```
   ✅ 用新密码能登录：`"C:\Program Files\PostgreSQL\17\bin\psql.exe" -h 127.0.0.1 -U cloakup -d cloakup -c "select 1;"`，输入密码后显示 `1`。数据表不用手工建：配置导入和工作台都会自己建表。
 
-### 5.4 收紧凭据目录权限
+### 5.3 收紧凭据目录权限
 
 - [ ] 【管理员】去掉继承，只给 `cloakup` 和管理员组访问（`*S-1-5-32-544` 是本机 Administrators 组）：
   ```bat
@@ -377,9 +358,9 @@ mkdir D:\cloakup\data\docker
 
 ---
 
-## 8. 首次启动与验收（空库，不碰线上账号）
+## 8. 首次启动与验收
 
-迁移的话，这一章做的时候 **Mac 仍是线上**：不要在 Windows 上登录 BOSS 或猎聘，不要导入配置。
+这一章只验证机器本身，先不登录平台账号（登录放在 §9）。
 
 ### 8.1 跑单元测试
 
@@ -405,9 +386,9 @@ curl.exe http://127.0.0.1:8766/api/health
 - [ ] 左侧“执行环境” → “账号与浏览器”页：
   - BOSS：点 **“启动并连接浏览器”**；
   - 猎聘：在猎聘那一块点 **“打开浏览器”**。
-  - **迁移时不要点“登录 / 连接账号”或“登录”，也不要扫码**：Mac 还是线上，同一个账号只能在一台机器上。全新安装的可以留到 §9 B 再登录。
+  - 这一步先**不要**点“登录 / 连接账号”或“登录”，登录放在 §9.3。
   - 窗口里显示**没登录的登录页／扫码页**是正常的。
-  - 如果提示许可**席位／数量已满**（seat、capacity 之类）：迁移时这是 Mac 上的浏览器占着 CloakBrowser 席位，**不是安装失败**，记下来，切换当天 Mac 停机后再确认。
+  - 如果提示许可**席位／数量已满**（seat、capacity 之类）：别的机器上的浏览器占着 CloakBrowser 席位，**不是安装失败**；确认许可数量（§1）。
 - [ ] 看画面：在自己电脑上打开
   `http://127.0.0.1:8766/browser/boss/vnc.html?autoconnect=1&resize=scale&path=browser/boss/websockify`，输入 VNC 密码。
   ✅ 能看到整个桌面：BOSS 窗口在左 `(0,0)`、猎聘在 `(1440,0)`，各 1440×1000，不重叠；控制台窗口在它们右边。
@@ -423,118 +404,71 @@ curl.exe http://127.0.0.1:8766/api/health
   ✅ 自动登录 → 控制台窗口出现在右边 → 几分钟内 `curl.exe http://127.0.0.1:8766/api/health` 正常。
 - [ ] 每一项结果记到 `data\analysis\<日期>-windows-verify.md`。
 
-### 8.5 迁移的话：验收完清空数据库
-
-工作台一启动就会在库里建默认文档，而配置导入只往空库导。**迁移**的话，验收完必须清空（全新安装的跳过这一步）：
-
-- [ ] 按 §10.1 停止工作台，确认 `data\launcher\running` 已经没有了，然后：
-  ```bat
-  "C:\Program Files\PostgreSQL\17\bin\psql.exe" -h 127.0.0.1 -U postgres -c "DROP DATABASE cloakup WITH (FORCE);" -c "CREATE DATABASE cloakup OWNER cloakup ENCODING 'UTF8' TEMPLATE template0;"
-  ```
-  输入 `postgres` 的密码。
-- [ ] 禁用计划任务，免得重启机器后又把工作台带起来、往空库里写东西：
-  ```bat
-  schtasks /Change /TN cloakup-workbench /DISABLE
-  ```
-  到切换当天导入配置之前**不要再启动工作台**。禁用期间 `schtasks /Run` 会失败，这是预期的。不小心启动了，就停掉再清一次库。
-
 ---
 
-## 9. 准备业务数据并上线
+## 9. 导入方案包、建岗位和任务、上线
 
-### A. 从 Mac 迁移（选周末做）
+以下都在工作台里做：开 SSH 隧道（§3），在自己电脑的浏览器打开 `http://127.0.0.1:8766`。工作台已经在 §8 启动过，没在运行就 `schtasks /Run /TN cloakup-workbench`。菜单与按钮的完整对照见 `docs/workbench-map.md`。
 
-前一天确认第 1–8 章都已完成、§8 的验收都通过、数据库已经清空。
+### 9.1 先导入方案包（建任务之前做）
 
-**Mac 上停机（只读收尾）**
+方案包要在**建任务之前**导入：建任务时，如果库里还没有同一“网站 + 场景”的模板，工作台会按默认设置自动生成一份，之后导入的同场景方案默认会被跳过（要替换得加 `--overwrite`）。
 
-1. 在 Mac 工作台里把所有任务（BOSS、猎聘）都设为**管理员暂停**，等状态都显示已暂停。确认没有正在发送的动作（只读查询，结果应为 0 行；有行就等几分钟再查，超过 10 分钟仍有就停下来找维护方）：
-   ```bash
-   cd <Mac 上的仓库目录>
-   docker compose exec -T db psql -U cloakup -d cloakup -c "select state, count(*) from action_operations where state in ('claimed','executing') group by state;"
-   ```
-2. 凭据：§5.1 导出后没改过就跳过；改过就删掉 Mac 上的 `data/docker/runtime.env`，重新运行 `.venv/bin/python scripts/export_runtime_env.py`，按 §5.1 重新拷贝和核对。
-3. 停掉工作台容器：
-   ```bash
-   docker compose stop app
-   ```
-4. 导出配置（用 app 镜像起一个临时容器，只读数据库；不开浏览器、不碰页面）：
-   ```bash
-   mkdir -p data/migration
-   docker compose run --rm --no-deps -T --entrypoint sh -v "$PWD:/src:ro" -v "$PWD/data/migration:/out" app -c 'export DATABASE_URL="postgresql+psycopg://cloakup:$(cat /run/secrets/postgres_password)@db:5432/cloakup"; python /src/scripts/export_config.py /out --root /data'
-   ls data/migration
-   ```
-   数据库密码只含字母、数字、`-`、`_`，直接拼进 `DATABASE_URL` 即可。
-   ✅ 得到 `cloakup-config-<时间>.json`、同名 `.sha256` 和 `manifest.json`；屏幕上打印每类配置各几条，抄进切换记录。
-5. 冷备份（只备份，不迁；`<移动硬盘>` 换成实际挂载名）：
-   ```bash
-   B=/Volumes/<移动硬盘>/cloakup-backup-$(date +%Y%m%d)
-   mkdir -p "$B"
-   docker compose exec -T db pg_dump -U cloakup -Fc cloakup > "$B/cloakup.dump"
-   docker compose run --rm --no-deps -T --entrypoint tar -v "$B:/backup" app cf /backup/workspace-data.tar -C /data .
-   tar cf "$B/repo-data.tar" data
-   (cd "$B" && shasum -a 256 * > SHA256SUMS)
-   ```
-6. 停掉数据库：
-   ```bash
-   docker compose stop db
-   ```
-   Mac 上的容器和卷**保留不删**（不要 `docker compose down`，更不要删卷），回滚要用。
+- [ ] 把方案包两个文件（`cloakup-scheme-<时间>.json` 和 `.sha256`）拷到 `D:\cloakup\data\scheme\`（U 盘或 `scp`）。
+- [ ] 导入（`cloakup` 的 cmd，先运行 §0 的三行；工作台开着也可以导）：
+  ```bat
+  .venv\Scripts\python.exe scripts\import_scheme.py data\scheme\cloakup-scheme-<时间>.json
+  ```
+  ✅ 每个模板一行，显示“已新建”。显示“已有同场景模板，未改动”的，说明这台机器上已经有同场景模板（比如先建了任务）；确认要用方案包里的替换它，就加 `--overwrite` 再运行一次（会保留旧版本记录）。`.sha256` 对不上会拒绝，什么都不写。
+- [ ] 工作台“高级 → 场景模板”。
+  ✅ 能看到方案包里的模板（如“BOSS · 候选人寻访”“猎聘 · 脱敏寻访”）。
 
-**Windows 上导入**
+### 9.2 方案包从哪来（在调好方案的机器上导出）
 
-7. 把配置包拷到 Windows：
-   ```bash
-   scp -r data/migration cloakup@<机器地址>:D:/cloakup/data/
-   ```
-   凭据按步骤 2 重新导出过的，再核对一次 SHA-256（§5.1）。
-8. **先导入，再启动工作台**。确认工作台没在运行（`data\launcher\running` 不存在、`curl.exe http://127.0.0.1:8766/api/health` 没有回应），且数据库是 §8.5 清空过的。然后：
-   ```bat
-   .venv\Scripts\python.exe scripts\import_config.py data\migration\cloakup-config-<时间>.json > data\migration\import-output.txt
-   type data\migration\import-output.txt
-   ```
-   - 导入脚本自己建表、核对 `.sha256`；对不上、库不空、或已导入过另一个包都会拒绝，什么也不写。
-   - 输出末尾“观察期结束后，在工作台「岗位与首聊额度 → 每日首聊总额」恢复为：”下面列出各任务原来的每日首聊额度（`task:<编号> = <数字>`）。**把这几行抄进切换记录**，观察期后要用。“仅供参考，不要手动改”下面 `case:` 开头的几行不用恢复。
-   - 导入后所有任务是“管理员暂停”，每日首聊额度为 0。
-   - 比对导入和导出清单：
-     ```bat
-     .venv\Scripts\python.exe -c "import json;a=json.load(open(r'data\migration\manifest.json',encoding='utf-8'));b=json.JSONDecoder().raw_decode(open(r'data\migration\import-output.txt',encoding='utf-8').read())[0];print('kind export import');[print(k,len(a.get(k,{})),len(b.get(k,{}))) for k in sorted(set(a)|set(b))];print('id mismatch:',[(k,i) for k in a for i in sorted(set(a[k])^set(b.get(k,{})))])"
-     ```
-     ✅ 只多一类 `migration_cutover`，最后一行 `id mismatch: []`。
-9. 启用计划任务并启动工作台：
-   ```bat
-   schtasks /Change /TN cloakup-workbench /ENABLE
-   schtasks /Run /TN cloakup-workbench
-   curl.exe http://127.0.0.1:8766/api/health
-   ```
-   ✅ `curl` 返回 JSON；工作台里能看到迁过来的任务和岗位；CloakBrowser 许可正常（Mac 停了，席位已空出）。
+- 在 Windows 机器上（`cloakup` 的 cmd，先运行 §0 的三行；只读数据库，不影响运行）：
+  ```bat
+  .venv\Scripts\python.exe scripts\export_scheme.py data\scheme
+  ```
+- 在 Mac（Docker）上：
+  ```bash
+  cd <Mac 上的仓库目录>
+  mkdir -p data/scheme
+  docker compose run --rm --no-deps -T --entrypoint sh -v "$PWD:/src:ro" -v "$PWD/data/scheme:/out" app -c 'export DATABASE_URL="postgresql+psycopg://cloakup:$(cat /run/secrets/postgres_password)@db:5432/cloakup"; python /src/scripts/export_scheme.py /out --root /data'
+  ```
+- ✅ 得到 `cloakup-scheme-<时间>.json` 和同名 `.sha256`，屏幕上列出导出的模板。方案包只有场景模板和测试事实，不含岗位、任务、账号、候选人和授权记录，可以发给任何一台新机器。
 
-**登录、发布、观察**
+### 9.3 登录这台机器的新账号
 
-10. 开 SSH 隧道，打开 `http://127.0.0.1:8766`，打开执行浏览器，经 VNC 画面（`http://127.0.0.1:8766/browser/boss/vnc.html?autoconnect=1&resize=scale&path=browser/boss/websockify&view_only=0`，`view_only=0` 才能操作）在左边 BOSS 窗口里**手动扫码登录**；猎聘同样（链接里 `boss` 换成 `liepin`，在右边窗口登录）。
-11. 给每个任务手动发布一次：起草 → 隔离验收（validate）→ 发布（发布记录没有迁，本来就要重新验收；流程同 CLAUDE.md「发布签名」）。
-12. 恢复任务。恢复后的第一轮是只读的，之后按正常流程收件、回复；首聊额度是 0，不会首聊。
-    - **停机恢复验证**：在执行器正在同步时按 §10.1 停止工作台，等 `running` 和 `stop` 都消失后 `schtasks /Run /TN cloakup-workbench` 启动回来。
-      ✅ 任务自动恢复；`data\logs\error-<日期>.jsonl` 在停机之后没有新的失败记录；待办里没有新增条目。任何一项不符合就暂停任务，记下现象交给维护方，需要时按第 11 章回滚。
-    - 新库里没有候选人记录，系统把沟通列表里的会话当成第一次见到：猎聘上最早一条是我方发出的会话按原有规则判为“管理员手动发起”、不接手；候选人主动发起的会话按正常流程回复（可能是迟到的回复）。第一天在执行浏览器里抽看几条回复是否合适。
-13. 第一天盯日志、日报和待办，重点看风险提示、读取超时和编码报错：
-    ```bat
-    findstr /i "risk_flash risk_notice untyped_error_fallback UnicodeDecodeError gbk" data\logs\*-<日期>.jsonl
-    ```
-14. **观察期**：两个工作日不首聊（出口 IP 和 Mac 不同的话再加一天），只做收件和回复。观察期结束、没有异常，恢复首聊额度：工作台任务页“岗位与首聊额度”里把“每日首聊总额”填成步骤 8 抄下的 `task:<编号>` 原值，点“保存总额”。**只用这个入口**，不要直接改任务配置里的每日新联系上限（那样参考计划签名会过期，首聊反而被挡住）。
+- [ ] “执行环境” → “账号与浏览器”：BOSS 点“登录 / 连接账号”、猎聘点“登录”。打开 VNC 画面（`http://127.0.0.1:8766/browser/boss/vnc.html?autoconnect=1&resize=scale&path=browser/boss/websockify&view_only=0`，`view_only=0` 才能操作；猎聘把链接里的 `boss` 换成 `liepin`），在对应窗口里**手动扫码登录**。系统不替人登录、不填验证码。
+- [ ] “执行环境” → “健康检查”页签 → “快速测试”。
+  ✅ 数据库、数据目录、模型、浏览器各项都通过；不通过的点“重试未通过项”，仍不通过就看提示或交给维护方。
 
-### B. 全新安装（没有旧环境）
+### 9.4 建岗位和任务
 
-1. 启动工作台（已在 §8 启动过就跳过）。开 SSH 隧道，打开 `http://127.0.0.1:8766`。
-2. **登录平台账号**：“执行环境” → “账号与浏览器”，BOSS 点“登录 / 连接账号”、猎聘点“登录”，经 VNC 画面（`view_only=0`）在对应窗口里**手动扫码登录**。
-3. **环境检查**：“执行环境” → “健康检查”页签 → “快速测试”。
-   ✅ 数据库、数据目录、模型、浏览器各项都通过；不通过的点“重试未通过项”，仍不通过就看提示或交给维护方。
-4. **加岗位**：BOSS 在菜单“岗位” → “新增岗位” → “刷新岗位列表”（从 BOSS 读取正在发布的职位）→ 勾选后绑定；猎聘的岗位在任务里从猎聘正在发布的职位建立，按页面提示操作。在岗位详情里补问候语、已确认事实、FAQ、必须项。
-5. **建任务**：菜单“任务” → 新建任务，加入岗位，设置执行时间和每日首聊总额。新机器、新账号建议前两个工作日把“每日首聊总额”设为 0，只收件、回复，没有异常再调上去。
-6. **发布**：在任务页完成起草 → 隔离验收 → 发布（流程同 CLAUDE.md「发布签名」）。
-7. **开始运行**：任务页右上角“继续”。第一天按 A 节步骤 13 盯日志、日报和待办，并做一次 A 节步骤 12 的停机恢复验证。
+- [ ] **加岗位**：BOSS 在菜单“岗位” → “新增岗位” → “刷新岗位列表”（从 BOSS 读取新账号正在发布的职位）→ 勾选后绑定；猎聘的岗位在任务里从猎聘正在发布的职位建立，按页面提示操作。
+- [ ] 在每个岗位里填**问候语、已确认事实、FAQ、必须项**（岗位信息不迁移，每台机器按自己的岗位填）。
+- [ ] **建任务**：菜单“任务” → 新建任务，加入岗位，设置执行时间；“每日首聊总额”先设为 **0**（§9.6）。任务先保持暂停。
 
-菜单与按钮的完整对照见 `docs/workbench-map.md`。
+### 9.5 把方案应用到任务（自动验收并发布）
+
+- [ ] 菜单“高级 → 场景模板”，选中方案包导入的模板 → “应用到任务”，勾选刚建的任务。只能应用到同一“网站 + 场景”的任务；任务必须是暂停的。
+- [ ] 系统会对每个任务自动起草 → 隔离验收 → 通过后发布，并记下任务用的是哪一版方案。
+  ✅ 应用记录里每个任务显示“已应用”。验收没通过的，任务保持原样，按报告修改后再应用。
+- [ ] 在任务页右上角点“继续”，开始运行。
+
+### 9.6 上线头几天
+
+- **先放慢**：新账号、新设备最容易触发平台风控。前两个工作日“每日首聊总额”保持 0，只收件和回复；没有异常，再在任务页“岗位与首聊额度 → 每日首聊总额”调上去、点“保存总额”。系统的首聊额度本身也会从最低一级起步、逐级上调。
+- **停机恢复验证**（第一天做一次）：在执行器正在同步时按 §10.1 停止工作台，等 `running` 和 `stop` 都消失后 `schtasks /Run /TN cloakup-workbench` 启动回来。
+  ✅ 任务自动恢复；`data\logs\error-<日期>.jsonl` 在停机之后没有新的失败记录；待办里没有新增条目。任何一项不符合就暂停任务，把现象交给维护方。
+- **盯日志**：第一天看日志、日报和待办，重点看风险提示、读取超时和编码报错：
+  ```bat
+  findstr /i "risk_flash risk_notice untyped_error_fallback UnicodeDecodeError gbk" data\logs\*-<日期>.jsonl
+  ```
+
+### 9.7 以后更新方案
+
+调好方案的机器重新导出方案包（§9.2），在各台机器上用 `--overwrite` 导入，再到“高级 → 场景模板”把新版本应用到任务（同样会自动验收、发布；应用前先暂停任务）。
 
 ---
 
@@ -589,7 +523,180 @@ cd /d D:\cloakup
 
 ---
 
-## 11. 回滚到 Mac（只适用于迁移，观察期内随时可以）
+---
+
+## 11. 常见问题
+
+| 现象 | 原因与处理 |
+|---|---|
+| `uv`／`git` 提示“不是内部或外部命令” | 装完没重新打开命令行。关掉重开；仍不行就重新登录 `cloakup`。 |
+| `uv pip sync` 失败、提示找不到 Python 3.12 | 先运行 `uv python install 3.12`，再重做 §4.2。 |
+| `curl.exe http://127.0.0.1:8766/api/health` 一直没回应 | 看 `data\logs\workbench-console-<日期>.log` 末尾的报错。常见：`找不到 ...postgres-password`（§5 没做完）；`CLOAKUP_VNC_PORT 必须是 1–65535 的整数`（`runtime.env` 写错）；数据库连不上（PostgreSQL 服务没起来：`net start postgresql-x64-17`，或密码和 §5.3 设的不一致）。 |
+| `password authentication failed for user "cloakup"` | `postgres-password` 和数据库里的密码不一致。按 §5.2 用 `\password cloakup` 重新设成文件里的那个。 |
+| 浏览器打不开，日志提示许可／席位 | 许可无效或席位被别的机器占着。迁移时先停 Mac；仍不行找 CloakBrowser 确认许可。 |
+| VNC 画面黑屏或连不上 | TightVNC 服务没运行，或没勾 *Allow loopback connections*（§4.4）；机器被锁屏或 RDP 断开过（§2.2、§3）。 |
+| 浏览器窗口叠在一起、被控制台盖住 | 分辨率不是 3840×2160 或缩放不是 100%（§2.2）；控制台位置没固定（§6.2）。改好后重启一次工作台。 |
+| 读取频繁超时、页面像“卡住” | 桌面被锁屏、窗口被最小化或被盖住。检查 §2.2 的每一项，经 VNC 看桌面是否正常。 |
+| 日志或页面里中文乱码 | 命令行没运行 §0 的三行；用记事本存的 `runtime.env` 不是 UTF-8。 |
+| `schtasks /Run` 提示“拒绝访问”或找不到任务 | 任务不是用 `cloakup` 建的，删掉后按 §6.1 用 `cloakup` 重建。 |
+| `schtasks /Run` 失败、任务显示“已禁用” | 附录 A 或回滚时禁用过：`schtasks /Change /TN cloakup-workbench /ENABLE`。 |
+| 启动后马上又停了 | `data\launcher\stop` 残留：`del data\launcher\stop` 后再启动（§10.1）。 |
+| 导入配置提示库不空 | （附录 A）工作台在导入前启动过。按附录 A 清空数据库后重新导入。 |
+| 备份 `backup.log` 最后一行是 FAILED | 看同一行的退出码；常见是备份盘没接上或 `pgpass.conf` 没生成（§7）。 |
+
+仍解决不了：把 `data\logs\error-<日期>.jsonl`、`workbench-console-<日期>.log` 和现象描述交给维护方。
+
+---
+
+## 12. 速查表
+
+| 项目 | 值 |
+|---|---|
+| 仓库／运行数据 | `D:\cloakup`／`D:\cloakup\data` |
+| Python | `D:\cloakup\.venv\Scripts\python.exe`（3.12，uv 建） |
+| 安装依赖 | `uv pip sync requirements-windows.lock` + `uv pip install --no-deps -e .` |
+| 工作台 | `127.0.0.1:8766`（远程：`ssh -L 8766:127.0.0.1:8766 cloakup@<机器地址>`） |
+| 浏览器画面 | `http://127.0.0.1:8766/browser/<boss|liepin>/vnc.html?autoconnect=1&resize=scale&path=browser/<boss|liepin>/websockify`，要操作加 `&view_only=0` |
+| VNC | TightVNC，`127.0.0.1:5900`（`CLOAKUP_VNC_PORT`），只接受本机连接 |
+| 数据库 | PostgreSQL 17，`127.0.0.1:5432`，库和用户都是 `cloakup` |
+| 计划任务 | `cloakup-workbench`（登录时，只在用户登录时运行）、`cloakup-backup`（每天 03:00） |
+| 凭据 | `data\docker\postgres-password`、`runtime.env`、`lark.env`、`pgpass.conf` |
+| 启动器标记 | `data\launcher\running`（在运行）、`stop`（停止请求）、`halted.json`（停止自动重启） |
+| 停止／启动 | `type nul > data\launcher\stop`／`schtasks /Run /TN cloakup-workbench` |
+| 更新 | `.venv\Scripts\python.exe scripts\windows_up.py` |
+| 方案包 | 导出 `scripts\export_scheme.py <目录>`／导入 `scripts\import_scheme.py <包> [--overwrite]`，再到“高级 → 场景模板”应用到任务 |
+| 一次性整套迁移 | 附录 A：`scripts/export_config.py`（Mac）／`scripts\import_config.py`（Windows，空库） |
+
+---
+
+## 附录 A. 从 Mac 一次性迁移整套配置（同一账号原样搬过来）
+
+只在要把 Mac 上**现有账号和岗位**原样搬到这台机器时用（会带上岗位、任务、参考计划、场景模板等配置，不带候选人和运行记录）。新机器分发用第 9 章，不用这一节。选周末做。
+
+**凭据**：从 Mac 导出，代替 §5.1 手写：
+
+- [ ] 在 **Mac** 上（只读 app 容器的环境变量，容器停着也能读，不影响线上）：
+  ```bash
+  cd <Mac 上的仓库目录>
+  .venv/bin/python scripts/export_runtime_env.py
+  shasum -a 256 data/docker/postgres-password data/docker/runtime.env data/docker/lark.env
+  ```
+  它写出 `data/docker/runtime.env`（权限 600），屏幕上只列键名，不显示值。文件已存在时不会覆盖：确认要重导，先删掉旧文件再运行。没有 `lark.env` 的话下面就不拷它。
+- [ ] 拷到 Windows（也可以用 U 盘）：
+  ```bash
+  scp data/docker/postgres-password data/docker/runtime.env data/docker/lark.env cloakup@<机器地址>:D:/cloakup/data/docker/
+  ```
+  报路径错误的话，把目标写成 `cloakup@<机器地址>:/D:/cloakup/data/docker/` 再试。
+- [ ] 在 Windows 上核对 SHA-256，和 Mac 上打印的逐个对比：
+  ```bat
+  certutil -hashfile data\docker\postgres-password SHA256
+  certutil -hashfile data\docker\runtime.env SHA256
+  certutil -hashfile data\docker\lark.env SHA256
+  ```
+  ✅ 三个值都和 Mac 上的一致。
+
+
+**验收完清空数据库**：做完第 8 章后，导入前必须清空：
+
+工作台一启动就会在库里建默认文档，而配置导入只往空库导：
+
+- [ ] 按 §10.1 停止工作台，确认 `data\launcher\running` 已经没有了，然后：
+  ```bat
+  "C:\Program Files\PostgreSQL\17\bin\psql.exe" -h 127.0.0.1 -U postgres -c "DROP DATABASE cloakup WITH (FORCE);" -c "CREATE DATABASE cloakup OWNER cloakup ENCODING 'UTF8' TEMPLATE template0;"
+  ```
+  输入 `postgres` 的密码。
+- [ ] 禁用计划任务，免得重启机器后又把工作台带起来、往空库里写东西：
+  ```bat
+  schtasks /Change /TN cloakup-workbench /DISABLE
+  ```
+  到切换当天导入配置之前**不要再启动工作台**。禁用期间 `schtasks /Run` 会失败，这是预期的。不小心启动了，就停掉再清一次库。
+
+
+**切换步骤**
+
+第 8 章做的时候 **Mac 仍是线上**：不要在 Windows 上登录 BOSS 或猎聘。前一天确认第 1–8 章都已完成、第 8 章的验收都通过、数据库已经清空。
+
+
+**Mac 上停机（只读收尾）**
+
+1. 在 Mac 工作台里把所有任务（BOSS、猎聘）都设为**管理员暂停**，等状态都显示已暂停。确认没有正在发送的动作（只读查询，结果应为 0 行；有行就等几分钟再查，超过 10 分钟仍有就停下来找维护方）：
+   ```bash
+   cd <Mac 上的仓库目录>
+   docker compose exec -T db psql -U cloakup -d cloakup -c "select state, count(*) from action_operations where state in ('claimed','executing') group by state;"
+   ```
+2. 凭据：§5.1 导出后没改过就跳过；改过就删掉 Mac 上的 `data/docker/runtime.env`，重新运行 `.venv/bin/python scripts/export_runtime_env.py`，按附录 A 开头的步骤重新拷贝和核对。
+3. 停掉工作台容器：
+   ```bash
+   docker compose stop app
+   ```
+4. 导出配置（用 app 镜像起一个临时容器，只读数据库；不开浏览器、不碰页面）：
+   ```bash
+   mkdir -p data/migration
+   docker compose run --rm --no-deps -T --entrypoint sh -v "$PWD:/src:ro" -v "$PWD/data/migration:/out" app -c 'export DATABASE_URL="postgresql+psycopg://cloakup:$(cat /run/secrets/postgres_password)@db:5432/cloakup"; python /src/scripts/export_config.py /out --root /data'
+   ls data/migration
+   ```
+   数据库密码只含字母、数字、`-`、`_`，直接拼进 `DATABASE_URL` 即可。
+   ✅ 得到 `cloakup-config-<时间>.json`、同名 `.sha256` 和 `manifest.json`；屏幕上打印每类配置各几条，抄进切换记录。
+5. 冷备份（只备份，不迁；`<移动硬盘>` 换成实际挂载名）：
+   ```bash
+   B=/Volumes/<移动硬盘>/cloakup-backup-$(date +%Y%m%d)
+   mkdir -p "$B"
+   docker compose exec -T db pg_dump -U cloakup -Fc cloakup > "$B/cloakup.dump"
+   docker compose run --rm --no-deps -T --entrypoint tar -v "$B:/backup" app cf /backup/workspace-data.tar -C /data .
+   tar cf "$B/repo-data.tar" data
+   (cd "$B" && shasum -a 256 * > SHA256SUMS)
+   ```
+6. 停掉数据库：
+   ```bash
+   docker compose stop db
+   ```
+   Mac 上的容器和卷**保留不删**（不要 `docker compose down`，更不要删卷），回滚要用。
+
+**Windows 上导入**
+
+7. 把配置包拷到 Windows：
+   ```bash
+   scp -r data/migration cloakup@<机器地址>:D:/cloakup/data/
+   ```
+   凭据按步骤 2 重新导出过的，再核对一次 SHA-256（附录 A 开头）。
+8. **先导入，再启动工作台**。确认工作台没在运行（`data\launcher\running` 不存在、`curl.exe http://127.0.0.1:8766/api/health` 没有回应），且数据库是上面清空过的。然后：
+   ```bat
+   .venv\Scripts\python.exe scripts\import_config.py data\migration\cloakup-config-<时间>.json > data\migration\import-output.txt
+   type data\migration\import-output.txt
+   ```
+   - 导入脚本自己建表、核对 `.sha256`；对不上、库不空、或已导入过另一个包都会拒绝，什么也不写。
+   - 输出末尾“观察期结束后，在工作台「岗位与首聊额度 → 每日首聊总额」恢复为：”下面列出各任务原来的每日首聊额度（`task:<编号> = <数字>`）。**把这几行抄进切换记录**，观察期后要用。“仅供参考，不要手动改”下面 `case:` 开头的几行不用恢复。
+   - 导入后所有任务是“管理员暂停”，每日首聊额度为 0。
+   - 比对导入和导出清单：
+     ```bat
+     .venv\Scripts\python.exe -c "import json;a=json.load(open(r'data\migration\manifest.json',encoding='utf-8'));b=json.JSONDecoder().raw_decode(open(r'data\migration\import-output.txt',encoding='utf-8').read())[0];print('kind export import');[print(k,len(a.get(k,{})),len(b.get(k,{}))) for k in sorted(set(a)|set(b))];print('id mismatch:',[(k,i) for k in a for i in sorted(set(a[k])^set(b.get(k,{})))])"
+     ```
+     ✅ 只多一类 `migration_cutover`，最后一行 `id mismatch: []`。
+9. 启用计划任务并启动工作台：
+   ```bat
+   schtasks /Change /TN cloakup-workbench /ENABLE
+   schtasks /Run /TN cloakup-workbench
+   curl.exe http://127.0.0.1:8766/api/health
+   ```
+   ✅ `curl` 返回 JSON；工作台里能看到迁过来的任务和岗位；CloakBrowser 许可正常（Mac 停了，席位已空出）。
+
+**登录、发布、观察**
+
+10. 开 SSH 隧道，打开 `http://127.0.0.1:8766`，打开执行浏览器，经 VNC 画面（`http://127.0.0.1:8766/browser/boss/vnc.html?autoconnect=1&resize=scale&path=browser/boss/websockify&view_only=0`，`view_only=0` 才能操作）在左边 BOSS 窗口里**手动扫码登录**；猎聘同样（链接里 `boss` 换成 `liepin`，在右边窗口登录）。
+11. 给每个任务手动发布一次：起草 → 隔离验收（validate）→ 发布（发布记录没有迁，本来就要重新验收；流程同 CLAUDE.md「发布签名」）。
+12. 恢复任务。恢复后的第一轮是只读的，之后按正常流程收件、回复；首聊额度是 0，不会首聊。
+    - **停机恢复验证**：在执行器正在同步时按 §10.1 停止工作台，等 `running` 和 `stop` 都消失后 `schtasks /Run /TN cloakup-workbench` 启动回来。
+      ✅ 任务自动恢复；`data\logs\error-<日期>.jsonl` 在停机之后没有新的失败记录；待办里没有新增条目。任何一项不符合就暂停任务，记下现象交给维护方，需要时按附录 B 回滚。
+    - 新库里没有候选人记录，系统把沟通列表里的会话当成第一次见到：猎聘上最早一条是我方发出的会话按原有规则判为“管理员手动发起”、不接手；候选人主动发起的会话按正常流程回复（可能是迟到的回复）。第一天在执行浏览器里抽看几条回复是否合适。
+13. 第一天盯日志、日报和待办，重点看风险提示、读取超时和编码报错：
+    ```bat
+    findstr /i "risk_flash risk_notice untyped_error_fallback UnicodeDecodeError gbk" data\logs\*-<日期>.jsonl
+    ```
+14. **观察期**：两个工作日不首聊（出口 IP 和 Mac 不同的话再加一天），只做收件和回复。观察期结束、没有异常，恢复首聊额度：工作台任务页“岗位与首聊额度”里把“每日首聊总额”填成步骤 8 抄下的 `task:<编号>` 原值，点“保存总额”。**只用这个入口**，不要直接改任务配置里的每日新联系上限（那样参考计划签名会过期，首聊反而被挡住）。
+
+---
+
+## 附录 B. 回滚到 Mac（只适用于附录 A，观察期内随时可以）
 
 **任何时候只允许一台机器在运行。** Windows 期间新发生的联系记录不导回 Mac。
 
@@ -609,46 +716,3 @@ cd /d D:\cloakup
    ```
    Mac 上是切换前的完整数据；任务在切换时已是管理员暂停，管理员核对过第 2 步的清单后再恢复。平台可能因为 Windows 上登录过而要求在 Mac 上重新扫码登录。
 5. Windows 正常运行 2 周后，由管理员决定是否删掉 Mac 上的 Docker 卷。冷备份长期保留。
-
----
-
-## 12. 常见问题
-
-| 现象 | 原因与处理 |
-|---|---|
-| `uv`／`git` 提示“不是内部或外部命令” | 装完没重新打开命令行。关掉重开；仍不行就重新登录 `cloakup`。 |
-| `uv pip sync` 失败、提示找不到 Python 3.12 | 先运行 `uv python install 3.12`，再重做 §4.2。 |
-| `curl.exe http://127.0.0.1:8766/api/health` 一直没回应 | 看 `data\logs\workbench-console-<日期>.log` 末尾的报错。常见：`找不到 ...postgres-password`（§5 没做完）；`CLOAKUP_VNC_PORT 必须是 1–65535 的整数`（`runtime.env` 写错）；数据库连不上（PostgreSQL 服务没起来：`net start postgresql-x64-17`，或密码和 §5.3 设的不一致）。 |
-| `password authentication failed for user "cloakup"` | `postgres-password` 和数据库里的密码不一致。按 §5.3 用 `\password cloakup` 重新设成文件里的那个。 |
-| 浏览器打不开，日志提示许可／席位 | 许可无效或席位被别的机器占着。迁移时先停 Mac；仍不行找 CloakBrowser 确认许可。 |
-| VNC 画面黑屏或连不上 | TightVNC 服务没运行，或没勾 *Allow loopback connections*（§4.4）；机器被锁屏或 RDP 断开过（§2.2、§3）。 |
-| 浏览器窗口叠在一起、被控制台盖住 | 分辨率不是 3840×2160 或缩放不是 100%（§2.2）；控制台位置没固定（§6.2）。改好后重启一次工作台。 |
-| 读取频繁超时、页面像“卡住” | 桌面被锁屏、窗口被最小化或被盖住。检查 §2.2 的每一项，经 VNC 看桌面是否正常。 |
-| 日志或页面里中文乱码 | 命令行没运行 §0 的三行；用记事本存的 `runtime.env` 不是 UTF-8。 |
-| `schtasks /Run` 提示“拒绝访问”或找不到任务 | 任务不是用 `cloakup` 建的，删掉后按 §6.1 用 `cloakup` 重建。 |
-| `schtasks /Run` 失败、任务显示“已禁用” | §8.5 或回滚时禁用过：`schtasks /Change /TN cloakup-workbench /ENABLE`。 |
-| 启动后马上又停了 | `data\launcher\stop` 残留：`del data\launcher\stop` 后再启动（§10.1）。 |
-| 导入配置提示库不空 | 工作台在导入前启动过。按 §8.5 清空数据库后重新导入。 |
-| 备份 `backup.log` 最后一行是 FAILED | 看同一行的退出码；常见是备份盘没接上或 `pgpass.conf` 没生成（§7）。 |
-
-仍解决不了：把 `data\logs\error-<日期>.jsonl`、`workbench-console-<日期>.log` 和现象描述交给维护方。
-
----
-
-## 13. 速查表
-
-| 项目 | 值 |
-|---|---|
-| 仓库／运行数据 | `D:\cloakup`／`D:\cloakup\data` |
-| Python | `D:\cloakup\.venv\Scripts\python.exe`（3.12，uv 建） |
-| 安装依赖 | `uv pip sync requirements-windows.lock` + `uv pip install --no-deps -e .` |
-| 工作台 | `127.0.0.1:8766`（远程：`ssh -L 8766:127.0.0.1:8766 cloakup@<机器地址>`） |
-| 浏览器画面 | `http://127.0.0.1:8766/browser/<boss|liepin>/vnc.html?autoconnect=1&resize=scale&path=browser/<boss|liepin>/websockify`，要操作加 `&view_only=0` |
-| VNC | TightVNC，`127.0.0.1:5900`（`CLOAKUP_VNC_PORT`），只接受本机连接 |
-| 数据库 | PostgreSQL 17，`127.0.0.1:5432`，库和用户都是 `cloakup` |
-| 计划任务 | `cloakup-workbench`（登录时，只在用户登录时运行）、`cloakup-backup`（每天 03:00） |
-| 凭据 | `data\docker\postgres-password`、`runtime.env`、`lark.env`、`pgpass.conf` |
-| 启动器标记 | `data\launcher\running`（在运行）、`stop`（停止请求）、`halted.json`（停止自动重启） |
-| 停止／启动 | `type nul > data\launcher\stop`／`schtasks /Run /TN cloakup-workbench` |
-| 更新 | `.venv\Scripts\python.exe scripts\windows_up.py` |
-| 迁移配置 | 导出 `scripts/export_config.py`（Mac）／导入 `scripts\import_config.py`（Windows，空库） |

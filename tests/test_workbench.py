@@ -695,6 +695,41 @@ def test_executor_error_is_restarted_by_the_system_after_a_short_wait(manager,mo
     manager.call(scenario())
 
 
+def test_browser_closed_while_idle_restarts_without_a_read_only_pass_12_04(manager,monkeypatch):
+    # 12-04 现场：浏览器在时段外断开（Mac 睡眠），开窗时执行器报 browser_closed_idle。没有进行中的操作，重启后不跑只读核对轮（READONLY_RESUME_REASONS 之外的原因），
+    # 照常收件回复；仍按执行器出错有上限地重启，不生成“任务异常”待办。
+    from cloakup.sourcing import SourcingError
+    c,crash,starts=_runner(manager,monkeypatch,SourcingError('执行浏览器在空闲时已关闭',error_level='item',error_code='browser_closed_idle'))
+    monkeypatch.setattr(web,'restart_delay',lambda attempt:120)
+    async def scenario():
+        job=await crash()
+        member=_member(manager);state=member['auto_restart']
+        assert state['browser_closed'] and not job.get('restart_blocked')
+        assert '空闲时' in job['events'][-1]['message'] and '后自动重启执行器' in job['events'][-1]['message'] and '只读核对' not in job['events'][-1]['message']
+        assert await manager.watch_executor(now=state['next_at']+1)==['task']
+        assert starts==[('task','system','auto_restart_browser_closed')] and 'auto_restart_browser_closed' not in web.READONLY_RESUME_REASONS
+        assert _member(manager)['auto_restart'].get('browser_closed') is None
+        assert not [t for t in manager.attention.reconcile(list(manager.jobs.values()),manager.cases.list()) if t['kind'] in ('execution','auto_restart_exhausted') and t['status']!='resolved']
+    manager.call(scenario())
+
+
+def test_unreachable_licence_server_is_restarted_like_any_executor_error_12_04(manager,monkeypatch):
+    # 12-03 17:36、17:50 与 12-04 11:01、11:07 现场：CloakBrowser 运行中核验授权时连不上授权服务器（退出码 78），浏览器被关掉、重开也被拒；
+    # 授权错误一律等管理员，两个任务停了一个半小时，12:47 再试授权已正常。连不上授权服务器是暂时的网络问题：按执行器出错有上限、带退避地自动重启。
+    # 授权无效、席位用满（76、77）仍只能管理员处理（上面的 test_login_verification_draft_and_licence_errors_are_never_restarted）。
+    class CloakBrowserLicenseError(Exception):pass
+    error=CloakBrowserLicenseError("CloakBrowser Pro: couldn't verify your license (license server unreachable or a connection problem).")
+    assert not web.error_needs_admin(error) and web.error_needs_admin(CloakBrowserLicenseError('CloakBrowser Pro: license key is invalid, expired, or missing.'))
+    c,crash,starts=_runner(manager,monkeypatch,error)
+    monkeypatch.setattr(web,'restart_delay',lambda attempt:120)
+    async def scenario():
+        job=await crash()
+        state=_member(manager)['auto_restart']
+        assert not job.get('restart_blocked') and state['next_at']
+        assert await manager.watch_executor(now=state['next_at']+1)==['task'] and starts==[('task','system','auto_restart_after_error')]
+    manager.call(scenario())
+
+
 def test_watchdog_does_not_restart_a_task_with_an_unacknowledged_risk_notice(manager,monkeypatch):
     # 11-28 二批终审：成员记录上有晚于管理员最后一次恢复的风险提示（例如待机时记下的 idle 提示），看护不重启，取消这次重启。
     c,crash,starts=_runner(manager,monkeypatch,TimeoutError('x'))
