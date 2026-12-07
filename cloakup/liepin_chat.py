@@ -105,6 +105,7 @@ SNAPSHOT_JS = inject(r'''(()=>{
  const lists=Array.from(document.querySelectorAll('@@chat.message_list@@'));
  const items=lists.length===1?Array.from(lists[0].querySelectorAll('@@chat.message@@')).filter(e=>!e.querySelector('@@chat.message@@')):[];
  const messages=[];let shown='';let first_time='';
+ const attachItems=Array.from(document.querySelectorAll('@@chat.attachment_item@@'));const itemText=i=>String(((i.querySelector('@@chat.attachment_item_text@@')||i).innerText)||'').replace(/\s+/g,'');
  for(const e of items){
   const stamp=e.querySelector('@@chat.message_time@@');if(stamp)shown=(stamp.innerText||'').trim();
   const rest=Array.from(e.children).filter(c=>c.nodeType===1&&!c.matches('.im-ui-system-tip'));
@@ -119,7 +120,11 @@ SNAPSHOT_JS = inject(r'''(()=>{
    else if(label==='未读')status={status:'delivered',status_evidence:{label,scope:'message'}};}
   if(direction==='out'&&e.querySelector('@@chat.message_sending@@'))status={status:'sending'};
   if(!messages.length)first_time=shown;
-  messages.push({platform_id:'',platform_control:false,direction,text,...status,timestamp:'',resume_selector:'',attachment:false,resume:false,card:!textNode});
+  // 12-07 陈姓候选人：对方消息里的附件卡片有恰好一项“附件简历”＝收到简历文件；resume_selector 是它在页面上所有附件项里的序号（liepin_resume 点之前当场复核）。
+  // 简历标记不进 external_id（正文不变，已存的历史不会变成新消息）；带附件卡片却不是简历文件的（只有在线简历）按卡片转人工。
+  const card=e.querySelector('@@chat.attachment_card@@');const hits=card&&direction==='in'?Array.from(card.querySelectorAll('@@chat.attachment_item@@')).filter(i=>itemText(i)==='附件简历'):[];
+  const resume=hits.length===1;
+  messages.push({platform_id:'',platform_control:false,direction,text,...status,timestamp:'',resume_selector:resume?'liepin-attachment:'+attachItems.indexOf(hits[0]):'',attachment:false,resume,card:!textNode||(!!card&&!resume)});
  }
  const first_direction=messages.length&&messages[0].direction!=='unknown'?messages[0].direction:null;
  const editors=Array.from(document.querySelectorAll('@@chat.editor@@')).filter(e=>{const r=e.getBoundingClientRect();return r.width&&r.height});

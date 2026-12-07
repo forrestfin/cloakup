@@ -1384,3 +1384,20 @@ def test_executor_does_job_maintenance_while_waiting_outside_the_window_12_06():
     from cloakup import autopilot as ap
     src = inspect.getsource(ap.run_account_executor)
     assert "if stage=='outside_window':await browser_errands.maintenance_at_safe_point(manager,job,session)" in src
+
+
+def test_replies_the_system_will_never_send_do_not_hold_first_contact_12_07():
+    # 12-07 14:03 现场：BOSS 自 12-03 起一个招呼都没打（当天“还有候选人的来信没回”180 次）。回复优先的积压判定把系统本来就不会再回的候选人也算了：
+    # 已交接（handoff，收到简历后）、超过 7 天没沟通（contact_stale）、有回执不明的消息（不重发、等回执）、下一步是等待或交接。
+    # 现在与“滚出要回复的会话”（reveal_targets）同一口径：只有系统真会回复的来信才挡首聊。
+    import time as _t
+    from cloakup import autopilot as ap
+    now = _t.time()
+    def person(**kw):
+        return {'id': 'p', 'status': 'replied', 'outbox': [], 'inbox': [{'external_id': 'm1', 'text': '请问工作地点在哪？', 'observed_at': now - 600}], **kw}
+    load = lambda p: NS(cases=NS(load=lambda cid: {'id': 'a', 'candidates': {'p': p}}))
+    assert ap._reply_backlog(load(person()), ['a'], now=now)  # 真要回的来信照旧挡
+    assert not ap._reply_backlog(load(person(handoff={'at': now - 86400, 'reason': '已取得简历'}, status='resume_received')), ['a'], now=now)
+    stale = person();stale['inbox'][0]['observed_at'] = now - 9 * 86400
+    assert not ap._reply_backlog(load(stale), ['a'], now=now)
+    assert not ap._reply_backlog(load(person(outbox=[{'id': 'o1', 'status': 'delivery_unknown', 'claimed_at': now - 3600}])), ['a'], now=now)

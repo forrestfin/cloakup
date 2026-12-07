@@ -881,3 +881,28 @@ async def test_import_accepts_the_label_or_the_bound_platform_title_12_02_终审
     rows = await lc.open_menu(s)
     identity = await lc.inspect_row(s, next(r for r in rows if r['chat_id'] == BING), ('别的职位', '测试职位A'))
     assert identity['chat_id'] == BING and identity['job_title'] == '测试职位A' and calls == [BING]
+
+
+def resume_card(text, items=('在线简历', '附件简历')):
+    """12-07 陈姓候选人现场：候选人发来的简历消息，正文 .text 后面并列一张附件卡片（标题 + 每项一个图标和文字）。"""
+    card = ('<div class="im-ui-send-attachment-card"><p class="im-ui-send-attachment-card-info-title">简历</p><div class="im-ui-send-attachment-card-info-content">'
+            + ''.join('<div class="im-ui-send-attachment-card-info-item"><div class="im-ui-send-attachment-card-item-icon"><img></div><p class="im-ui-send-attachment-card-info-item-content">' + i + '</p></div>' for i in items)
+            + '</div></div>')
+    return bubble(text, out=False).replace('<div class="text">' + text + '</div></div>', '<div class="text">' + text + '</div>' + card + '</div>')
+
+
+async def test_inbound_resume_card_is_marked_as_resume_with_stable_message_id(writable):
+    # 12-07 陈姓候选人：候选人发来附件简历卡片，系统只读到正文、当成普通文字回了“好的。”，没记收到简历。
+    s = session_for(fixture('chat_inbound.html'))
+    add(s.page, bubble('这是我的简历', out=False))
+    plain = (await lc.read_conversation(s, BING, '候选人丙', '测试职位A'))['messages'][-1]
+    s = session_for(fixture('chat_inbound.html'))
+    add(s.page, resume_card('这是我的简历'))
+    msg = (await lc.read_conversation(s, BING, '候选人丙', '测试职位A'))['messages'][-1]
+    assert msg['resume'] is True and msg['resume_selector'] == 'liepin-attachment:1' and msg['card'] is False and msg['text'] == '这是我的简历'
+    assert msg['external_id'] == plain['external_id']  # 已存的历史不因补上简历标记而变成“新消息”
+    # 只有“在线简历”、没有附件的卡片不算收到简历文件（仍按卡片转人工）；我方发出的卡片不算。
+    s = session_for(fixture('chat_inbound.html'))
+    add(s.page, resume_card('', items=('在线简历',)));add(s.page, resume_card('x').replace('im-ui-message-item-body"', 'im-ui-message-item-body im-ui-message-item-send"', 1))
+    last = (await lc.read_conversation(s, BING, '候选人丙', '测试职位A'))['messages'][-2:]
+    assert [(m['direction'], m['resume'], m['card']) for m in last] == [('in', False, True), ('out', False, True)]

@@ -74,7 +74,7 @@ SHARED_RUNTIME_FILES=('agent_workspace.py','conversation_semantics.py','decision
 # 11-29 猎聘第 2 批 Task 9：猎聘的页面模块，加上 liepin_* 导入闭包里的平台文件：liepin_chat 复用 boss_chat 的列表轮次、滚动与重载闸门，
 # boss_chat 又导入 boss_contact、boss_selectors，boss_contact 导入 boss_recommend（修正轮 1 R2，守卫测试按传递闭包核对）；这些改了猎聘的已发布版本同样失效。
 PLATFORM_RUNTIME_FILES={'boss':('boss_chat.py','boss_contact.py','boss_recommend.py','boss_selectors.py','boss_adapter.py','boss_access.py'),
-    'liepin':('liepin_adapter.py','liepin_access.py','liepin_chat.py','liepin_contact.py','liepin_jobs.py','liepin_probe.py','liepin_readonly.py','liepin_requests.py','liepin_search.py','liepin_search_plan.py','liepin_selectors.py','boss_chat.py','boss_contact.py','boss_selectors.py','boss_recommend.py')}
+    'liepin':('liepin_adapter.py','liepin_access.py','liepin_chat.py','liepin_contact.py','liepin_jobs.py','liepin_probe.py','liepin_readonly.py','liepin_requests.py','liepin_resume.py','liepin_search.py','liepin_search_plan.py','liepin_selectors.py','boss_chat.py','boss_contact.py','boss_selectors.py','boss_recommend.py')}
 
 
 def platform_for(engine):

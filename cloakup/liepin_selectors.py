@@ -86,6 +86,13 @@ REGISTRY = {
     # 12-07 现场：点要简历按钮后弹出确认框（标题“确定向对方…简历吗？”，〔取消〕〔确定〕）。只由 liepin_requests 核对标题后点“确定”。
     'chat.ask_resume_confirm': {'selector': '.ant-im-modal-confirm', 'page': 'chat', 'use': 'read', 'label': '要简历的确认框（唯一、标题对得上才处理）', 'invariants': {'max': 1}},
     'chat.ask_resume_confirm_ok': {'selector': '.ant-im-modal-confirm .ant-im-modal-confirm-btns .ant-im-btn-primary', 'page': 'chat', 'use': 'read', 'label': '要简历确认框里的“确定”（唯一才点；只由 liepin_requests 点）', 'invariants': {'max': 1}},
+    # 12-07 陈姓候选人现场：候选人发来的简历是消息正文后并列的一张附件卡片，每项一个图标和文字（“在线简历”“附件简历”）；只有对方消息里文字恰为“附件简历”的一项才算收到简历文件。
+    # 点那一项弹出“附件预览”（.im-ui-preview-resume-attachment-modal-box，标题栏三个图标依次是下载、放大、关闭，正文是 iframe）。都只由 liepin_resume 当场核对后点，不进沟通页通用点击名单。
+    'chat.attachment_card': {'selector': '.im-ui-send-attachment-card', 'page': 'chat', 'use': 'read', 'label': '消息里的附件卡片', 'invariants': {}},
+    'chat.attachment_item': {'selector': '.im-ui-send-attachment-card .im-ui-send-attachment-card-info-item', 'page': 'chat', 'use': 'read', 'label': '附件卡片里的一项（文字恰为“附件简历”的才点，只由 liepin_resume 点）', 'invariants': {}},
+    'chat.attachment_item_text': {'selector': '.im-ui-send-attachment-card-info-item-content', 'page': 'chat', 'use': 'read', 'label': '附件卡片一项的文字', 'invariants': {}},
+    'chat.resume_preview': {'selector': '.im-ui-preview-resume-attachment-modal-box', 'page': 'chat', 'use': 'read', 'label': '附件预览弹窗（唯一才处理）', 'invariants': {'max': 1}},
+    'chat.resume_preview_icon': {'selector': '.im-ui-preview-resume-attachment-modal-box .im-ui-preview-modal-title-box .ant-im-space-item', 'page': 'chat', 'use': 'read', 'label': '附件预览标题栏的图标（恰好三个：第一个下载、最后一个关闭；个数不对不点）', 'invariants': {}},
     'chat.editor': {'selector': '.im-ui-input-content textarea.im-ui-textarea', 'page': 'chat', 'use': 'send', 'click': True, 'label': '会话输入框（发送前必须唯一且为空）', 'invariants': {'max': 1}},
     'chat.send': {'selector': 'button.im-ui-basic-send-btn', 'page': 'chat', 'use': 'send', 'click': True, 'label': '发送按钮（无输入时 disabled；必须唯一）', 'invariants': {'max': 1}},
     # ---- 沟通页：永不点击（12-01 第 3a 批全局约束；写入、付费或泄露联系方式）----

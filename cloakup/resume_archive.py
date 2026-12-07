@@ -71,6 +71,12 @@ def archive_pending(person):
 
 async def capture(manager,job,session,case_id,candidate_id,snapshot):
  store=manager.cases;case=store.load(case_id);person=store.candidate(case,candidate_id)
+ # 12-07 陈姓候选人：猎聘的附件简历在“附件预览”弹窗里（liepin_resume 点开、点下载、关闭）；读会话走猎聘自己的读取。
+ # 猎聘页面上头像等图片很多，只认 PDF 原文件响应或浏览器下载，不把图片响应当简历。
+ liepin=(case.get('platform') or 'boss')=='liepin'
+ if liepin:
+  from . import liepin_chat as reader,liepin_resume
+ else:reader=boss_chat
  states=person.setdefault('resume_archives',{})
  pending=[m for m in snapshot['messages'] if m.get('resume') and m['direction']=='in' and m.get('resume_selector') and retryable(states.get('platform-message:'+m['external_id'],{}))]
  if not pending:return
@@ -83,7 +89,7 @@ async def capture(manager,job,session,case_id,candidate_id,snapshot):
    page=response.frame.page
    if page is not original and page in pages_before:return
    content=await response.body()
-   if (content.startswith(b'%PDF-') or content.startswith(IMAGE_PNG) or content.startswith(IMAGE_JPEG)) and len(content)<=MAX_BYTES:responses.append(content)
+   if (content.startswith(b'%PDF-') or (not liepin and (content.startswith(IMAGE_PNG) or content.startswith(IMAGE_JPEG)))) and len(content)<=MAX_BYTES:responses.append(content)
   except Exception:pass
  def on_response(response):tasks.append(asyncio.create_task(collect(response)))
  def on_download(download):downloads.append(download)
@@ -91,9 +97,19 @@ async def capture(manager,job,session,case_id,candidate_id,snapshot):
  session.context.on('response',on_response);session.context.on('page',on_page);original.on('download',on_download)
  try:
   await manager.checkpoint(job)
-  current=await boss_chat.read_conversation(session,**person['conversation'])
+  current=await reader.read_conversation(session,**person['conversation'])
   target=next((m for m in current['messages'] if m['external_id']==message['external_id'] and m.get('resume') and m['direction']=='in'),None)
   if not target or not target.get('resume_selector'):raise SourcingError('当前会话无法唯一定位该附件')
+  if liepin:
+   await liepin_resume.open_preview(session,target['resume_selector'])
+   for _ in range(6):
+    if downloads or responses:break
+    await asyncio.sleep(.5)
+   if not downloads and not responses:
+    await manager.checkpoint(job);await liepin_resume.download(session)
+   for _ in range(12):
+    if downloads or responses:break
+    await asyncio.sleep(.5)
   async def click():
    latest=await boss_chat.read_conversation(session,**person['conversation'])
    verified=next((m for m in latest['messages'] if m['external_id']==message['external_id'] and m.get('resume') and m['direction']=='in'),None)
@@ -101,11 +117,11 @@ async def capture(manager,job,session,case_id,candidate_id,snapshot):
    loc=session.page.locator(target['resume_selector'])
    if await loc.count()!=1:raise SourcingError('简历附件入口不唯一')
    await loc.click(timeout=5000)
-  await session._act('click',click)
+  if not liepin:await session._act('click',click)
   for _ in range(6):
    if downloads or responses:break
    await asyncio.sleep(.5)
-  if not downloads and not responses:
+  if not downloads and not responses and not liepin:
    # Some previews expose a download button instead of returning PDF bytes.
    for preview in [p for p in session.context.pages if p not in pages_before]+[original]:
     expression=PREVIEW_DOWNLOAD_JS.replace('IS_NEW','true' if preview is not original else 'false')
@@ -141,6 +157,10 @@ async def capture(manager,job,session,case_id,candidate_id,snapshot):
  except Exception as exc:
   case=store.load(case_id);person=store.candidate(case,candidate_id);person.pop('resume_archive_requested',None);person.setdefault('resume_archives',{})[source]={'status':'failed','error':str(exc)[:300],'at':time.time()};store.audit(case,'resume_archive_failed',candidate_id=candidate_id,reason=str(exc)[:300])
  finally:
+  if liepin:
+   try:
+    if not await liepin_resume.close_preview(session):store.audit(store.load(case_id),'resume_preview_open',candidate_id=candidate_id,reason='附件预览没能关闭，之后的读取会按看不懂的弹窗停下')
+   except Exception:pass
   session.context.remove_listener('response',on_response);session.context.remove_listener('page',on_page)
   original.remove_listener('download',on_download)
   for task in tasks:
@@ -150,5 +170,6 @@ async def capture(manager,job,session,case_id,candidate_id,snapshot):
     page.remove_listener('download',on_download)
     if not page.is_closed():await page.close()
   session.page=original
-  try:await session.press_key('Escape')
-  except Exception:pass
+  if not liepin:
+   try:await session.press_key('Escape')
+   except Exception:pass
