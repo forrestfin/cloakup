@@ -38,6 +38,8 @@ def _pinned_limits(request, monkeypatch):
     # 12-03 管理员：猎聘首聊转自动（LIEPIN_FIRST_CONTACT_AUTO=True）。写在人工阶段的用例（交给管理员、待办、接手管理员代点的会话等）照旧按人工阶段跑；
     # 自动阶段的用例自己 setattr True。看真实开关的用例标 real_limits。
     monkeypatch.setattr('cloakup.liepin_contact.LIEPIN_FIRST_CONTACT_AUTO', False)
+    # 12-07 管理员：猎聘索要简历转自动（LIEPIN_ASK_RESUME_AUTO=True）。写在人工阶段的用例照旧按人工阶段跑；自动阶段的用例自己打开开关。
+    monkeypatch.setattr('cloakup.liepin_requests.LIEPIN_ASK_RESUME_AUTO', False)
     from cloakup import outreach_level
     boss=outreach_level.LEVELS['boss']
     monkeypatch.setitem(outreach_level.LEVELS,'boss',(boss[0]._replace(actions_hour=40,actions_day=250),*boss[1:]))

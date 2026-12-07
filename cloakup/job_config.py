@@ -140,3 +140,17 @@ def save_config(store,case,body):
  store.audit(case,'job_config_changed',config_revision=case['config_revision'],job_revision=case['job']['revision'],
              before=old,after=view_config(case),platform_write=False)
  return view_config(case)
+
+
+def save_must_haves(store,case,body):
+ """12-07 管理员“猎聘和 BOSS 加入岗位统一逻辑”：岗位还没纳入有发布版本的任务时，在岗位页直接保存必须项（含核对后的 JD 草稿），
+ 加入任务时随岗位快照一起验收；已纳入的照旧只能在任务的岗位与事实里改（先验收再生效）。保存后清空 JD 必须项草稿，搜索条件等本机内容保留。"""
+ from .job_sourcing import DRAFTS,PRESET,checked_must_haves,local,raw_profile
+ if locked_task(store.db,case['id']):raise SourcingError('该岗位已在验证后发布的任务里，请在任务的“岗位与事实”里修改必须项（先验收再生效）')
+ if not isinstance(body,dict) or set(body)!={'must_haves'}:raise SourcingError('必须项请求字段不合法')
+ items=checked_must_haves(body['must_haves'])
+ fresh=store.load(case['id']);profile=raw_profile(fresh);profile.pop(DRAFTS,None);profile.pop(PRESET,None)
+ fresh['job_sourcing']={**profile,'must_haves':items,**local(fresh.get('job_sourcing'),(PRESET,))}
+ store.save(fresh)
+ store.audit(store.load(case['id']),'must_haves_saved',count=len(items),reason='岗位未加入验证后发布的任务，岗位页直接保存')
+ return {'case_id':case['id'],'must_haves':items}

@@ -122,3 +122,23 @@ def test_locked_tasks_batch_matches_locked_task(data):
  s.db.list=lambda kind:(reads.append(kind),real(kind))[1]
  locked_tasks(s.db,ids);assert sorted(reads)==['account_task','agent_release','task']
  s.db.list=real
+
+
+def test_must_haves_can_be_saved_before_the_job_joins_a_task_12_07(data):
+ # 12-07 管理员“猎聘和 BOSS 加入岗位统一逻辑”：岗位还没加入任何任务时，必须项（含 JD 拆出的草稿）可以在岗位页直接核对保存，
+ # 加入时随岗位快照一起验收，加入后立即按必须项初筛；以前要先加入、再走一次必须项验收，中间可能先联系到不合适的人。
+ # 已纳入验证后发布的任务的岗位照旧只能在任务里改（先验收）。保存后清空 JD 必须项草稿，之后保存沟通配置不丢必须项。
+ from cloakup.job_config import save_must_haves
+ s,c=data
+ c['job_sourcing']={'greeting':'您好','outreach_terms':[],'recommend_filters':[],'must_haves':[],'must_have_drafts':[{'id':'mh_d','text':'草稿','source':'jd'}],'search_preset':{'fixed':{},'note':'x'}};s.save(c)
+ out=save_must_haves(s,c,{'must_haves':[{'text':'本科及以上学历','source':'jd'}]})
+ fresh=s.load(c['id'])
+ assert [v['text'] for v in fresh['job_sourcing']['must_haves']]==['本科及以上学历'] and 'must_have_drafts' not in fresh['job_sourcing']
+ assert fresh['job_sourcing']['search_preset']=={'fixed':{},'note':'x'} and out['must_haves'][0]['text']=='本科及以上学历'
+ save_config(s,fresh,body(fresh))
+ assert [v['text'] for v in s.load(c['id'])['job_sourcing']['must_haves']]==['本科及以上学历']
+ bare=s.create('https://www.zhipin.com/web/chat/job/edit?encryptId=j2');s.bind_job(bare,{'title':'运营','requirements':'要求'})
+ save_must_haves(s,bare,{'must_haves':[{'text':'有运营经验','source':'jd'}]})
+ assert [v['text'] for v in s.load(bare['id'])['job_sourcing']['must_haves']]==['有运营经验']
+ with pytest.raises(ValueError):save_must_haves(s,c,{'must_haves':[{'text':'','source':'jd'}]})
+ with pytest.raises(ValueError):save_must_haves(s,c,{'must_haves':'x'})

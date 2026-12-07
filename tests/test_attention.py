@@ -928,11 +928,11 @@ def test_schedule_that_never_meets_the_window_ceiling_raises_a_todo(tmp_path):
     def todo():return next((t for t in s.reconcile([],[]) if t['kind']=='schedule_never_runs' and t['status']!='resolved'),None)
     put([{'start':'09:00','end':'12:00'},{'start':'13:30','end':'23:30'}]);a.set_task('task',['case'],'running')
     assert todo() is None
-    put([{'start':'19:00','end':'23:00'}])
+    put([{'start':'20:30','end':'23:00'}])  # 12-05 起上限到 20:00
     item=todo()
     assert item and item['task_id']=='task' and item['manual_close'] is False and 'schedule_never_runs' in AUTO_CLOSE_ONLY
-    assert '9:30' in item['detail'] and '19:00–23:00' in item['detail'] and '需要' in item['detail']
-    put([{'start':'09:00','end':'18:00'}],weekdays=[5,6]);assert todo()
+    assert '9:30' in item['detail'] and '20:30–23:00' in item['detail'] and '需要' in item['detail']
+    put([{'start':'09:00','end':'18:00'}],weekdays=[5,6]);assert todo() is None  # 12-05 起周末也在上限内
     put([{'start':'09:00','end':'18:00'}]);assert todo() is None
     put([{'start':'19:00','end':'23:00'}]);a.set_task('task',['case'],'stopped');assert todo() is None
 

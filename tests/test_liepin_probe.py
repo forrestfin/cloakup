@@ -150,3 +150,8 @@ async def test_capture_masks_ids_in_tab_and_link_paths():
     tab = (await lp.capture_tabs(session_of(Page('https://h.liepin.com/resume/7f3e9a2b1c4d5e6f/', html))))['tabs'][0]
     assert tab['path'] == '/resume/:id/' and sorted(tab['link_paths']) == ['/job/:id.shtml', '/res/:id/']
     assert '98765432' not in json.dumps(tab) and '7f3e9a2b' not in json.dumps(tab)
+
+
+def test_vocab_covers_the_ask_resume_toolbar_12_06():
+    # 12-06：管理员第一次亲手点“索要简历”，点击前后各采集一次会话页；界面用词表要能留下工具栏按钮与卡片类消息的固定用词（仍不含岗位或行业的词）。
+    assert {'索要简历', '索要附件', '附件简历', '索要手机', '索要微信', '同意', '拒绝'} <= set(lp.UI_VOCAB)

@@ -27,7 +27,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 from . import liepin_access, liepin_chat, liepin_jobs, liepin_readonly
-from .liepin_search_plan import HISTORY_LIMIT, plan_search
+from .liepin_search_plan import HISTORY_LIMIT, plan_search, reusable, run_history
 from .liepin_selectors import CONTACT_DIALOG_TITLE, CONTACT_RECOMMEND_TITLE_PART, REGISTRY, inject, selector
 from .logbook import log
 from .pacing import lognormal
@@ -448,7 +448,10 @@ def reset(session):
 
 
 def _prior_history(case):
-    """本岗位以往几批演练的搜索（条件、结果数、没用上的条件）；每批最后一次搜索记上这批通过初筛的人数。只取审计里程序自己写的统计，不取候选人资料。"""
+    """本岗位以往几批的搜索：有正式批次的搜索记录（search_run，12-04）就用它（带审阅、通过与各条必须项筛掉的人数，liepin_search_plan.run_history）；
+    没有就用以往几批演练的搜索（条件、结果数、没用上的条件），每批最后一次搜索记上这批通过初筛的人数。只取审计里程序自己写的统计，不取候选人资料。"""
+    runs = run_history(case)
+    if runs:return runs
     out = []
     for entry in (case.get('audit') or [])[-200:]:
         if entry.get('kind') != 'outreach_rehearsal':continue
@@ -474,14 +477,18 @@ async def open_list(session, case):
             try:_room(session, SEARCH_NAV_NEED + DETAIL_NAV_NEED)
             except SourcingError:
                 log('state', type='liepin_search', step='retry_skipped_budget', case_id=case.get('id'));break
-        conditions = await plan_search(session.manager, case, history)
+        # 12-04 统一找人收窄方案：上一批效果好就沿用那组条件（不问模型）；每批最多搜一次，结果太宽也照读第 1 页，收紧留给下一批；只有一个都没搜到才放宽再搜。
+        reused = reusable(case, history) if not attempt else None
+        conditions = reused or await plan_search(session.manager, case, history)
         total, skipped = await _search(session, conditions)
         state['searches'].append({'conditions': conditions, 'total': total, 'skipped': skipped})
         state['total'] = total
-        log('action', type='liepin_search', case_id=case.get('id'), attempt=attempt + 1, total=total, skipped=skipped)
-        if 0 < total <= SEARCH_MAX_RESULTS:break
+        log('action', type='liepin_search', case_id=case.get('id'), attempt=attempt + 1, total=total, skipped=skipped, reused=bool(reused))
+        cases = getattr(session.manager, 'cases', None)
+        if cases is not None:cases.audit(case, 'search_run', conditions=conditions, total=total, skipped=skipped, reused=bool(reused))
+        if total > 0:break
         # 只用本批 plan_search 的输出和读到的结果数（还没初筛，passed 为 0），不取页面上的文字。
-        history = _prior_history(case) + [{'conditions': s['conditions'], 'total': s['total'], 'passed': 0, 'skipped': s['skipped']} for s in state['searches']]
+        history = history + [{'conditions': conditions, 'total': total, 'passed': 0, 'reviewed': 0, 'skipped': skipped}]  # 12-04：本批这次搜索接在批前历史后面（search_run 审计已写，不重读免得重复）
     if not state['total']:return []
     return await read_cards(session)
 

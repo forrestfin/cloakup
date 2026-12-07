@@ -335,7 +335,8 @@ def apply(manager,record):
     if owner and owner['status']!='stopped':
         rebound={**owner,'case_ids':list(prepared['config']['case_ids'])}
         if owner.get('release_id')==release['version_id']:rebound['release_id']=version_id
-        rebound['history']=[*owner.get('history',[]),{'at':now,'status':owner['status'],'release_id':rebound.get('release_id'),'actor':'admin','reason':'job_change:'+action}]
+        # 12-07 现场：暂停中的任务追加“admin · job_change”记录会盖住真正的暂停原因（看护据此取消了排好的自动重启）。只有运行中的任务才追加换绑记录。
+        if owner['status']=='running':rebound['history']=[*owner.get('history',[]),{'at':now,'status':owner['status'],'release_id':rebound.get('release_id'),'actor':'admin','reason':'job_change:'+action}]
         items.append(('account_task',owner['id'],rebound,db.revision('account_task',owner['id']),True))
     db.put_batch(items)
     # 以下在提交之后：变更已生效，出错只记日志，绝不把已生效的记录改成失败（否则待办会误报“未写入”）。

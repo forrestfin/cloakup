@@ -124,6 +124,7 @@ SNAPSHOT_JS = inject(r'''(()=>{
  const first_direction=messages.length&&messages[0].direction!=='unknown'?messages[0].direction:null;
  const editors=Array.from(document.querySelectorAll('@@chat.editor@@')).filter(e=>{const r=e.getBoundingClientRect();return r.width&&r.height});
  return {valid:true,chat_id:identity.chat_id,receiver:identity.receiver,job_title:identity.job_title,header:identity.header,
+   header_info:header?Array.from(header.querySelectorAll('@@chat.header_user_info@@')).map(e=>(e.innerText||'').trim()).filter(Boolean):[],
    messages,first_direction,first_time,editor_count:editors.length,editor_value:editors.length===1?(editors[0].value||''):'',coverage:'当前沟通页已加载的消息；不代表平台全部历史',guard};
 })()''').replace('__GUARD__', _GUARD_FIELDS).replace('IDENTITY_READER', IDENTITY_READER_JS)
 

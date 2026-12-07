@@ -1025,3 +1025,43 @@ async def test_unknown_dialog_seen_during_a_page_problem_check_ends_the_automati
     w.now[0]+=600;w.account.set_task('task',['case'],'running',actor='admin',reason='start_or_resume')
     w.now[0]+=600;w.account.set_task('task',['case'],'paused',actor='system',reason='selection_blocked:login_required')
     assert not admin_only_pause(w.account.members()[0]) and recheckable_problem(w.account.members()[0])=='login_required'
+
+
+async def test_recovery_without_a_named_chat_passes_once_the_list_reads_12_06(tmp_path, monkeypatch):
+    # 12-06 9:49 BOSS 现场：一条会话在列表里没找到（target_row_missing），异常没带会话编号，恢复记录里 failures 为空；12-04 起恢复轮只打开要核验的会话，
+    # 没有具体会话就一个都不打开，却仍要求“至少打开过一个会话”才算核验通过 → 10:19、10:53 两轮都判 target_unverified，第 3 次暂停整个 BOSS 任务。
+    # 现在：没有具体待核会话的恢复轮，沟通列表正常读完就算通过（页面级问题照旧由读取本身抛出），任务继续。
+    clock=[1000.0];contacts=[]
+    monkeypatch.setattr(ap.time,'time',lambda:clock[0])
+    db=Database(tmp_path);account=AccountExecution(db);account.set_task('task',['case'],'running')
+    cases={'case':{'id':'case','job':{'label':'case'},'autonomy':{'enabled':True,'poll_seconds':120},'candidates':{}}}
+    class Finished(Exception):pass
+    async def checkpoint(job):pass
+    async def sleep(seconds):
+        clock[0]+=seconds
+        if next(m for m in account.members() if m['id']=='task')['status']=='paused':raise AssertionError('无具体待核会话的恢复轮不该暂停整个任务')
+    async def sync(manager,job,session,case):
+        assert job['params']['read_only'] is True;return 0
+    async def repair(session):return {'status':'recovered'}
+    async def contact(manager,job,session,case):contacts.append(case['id']);raise Finished()
+    monkeypatch.setattr(ap.asyncio,'sleep',sleep);monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap,'first_contact',contact)
+    monkeypatch.setattr(boss_chat,'recover_chat_selection',repair)
+    job={'id':'run','created':1000,'status':'running','params':{'new_contacts':True},'account_runner':True,
+         'selection_recovery':{'case':{'incident_id':'i','task_id':'task','status':'retrying','attempts':2,'next_check_at':1000,'updated_at':900,'failures':[],'reason':'等待恢复'}}}
+    manager=NS(account_execution=account,cases=NS(load=lambda cid:cases[cid],save=lambda c:cases.__setitem__(c['id'],c),list=lambda:list(cases.values())),jobs={'run':job},
+        definitions=NS(get=lambda tid:{'config':{'sourcing_mode':'continuous'}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:None)
+    with pytest.raises(Finished):await ap.run_account_executor(manager,job,object())
+    assert job['selection_recovery']['case']['status']=='recovered' and contacts==['case']
+    assert next(m for m in account.members() if m['id']=='task')['status']=='running'
+
+
+def test_a_moving_or_obscured_row_sets_aside_only_that_chat_12_06(tmp_path):
+    # 12-06 16:59、17:17、17:48 BOSS 现场：同一条会话（525701993-0）三次判“会话列表仍在移动或被遮挡”（来新消息时列表在刷新），
+    # 第 3 次按页面级问题暂停了整个 BOSS 任务；事后看页面完全正常。行在移动、被遮挡、不在可点区域都只属于这一条会话：只放下这一条，任务继续。
+    from cloakup.selection_recovery import failure, ISOLATABLE_REASONS
+    assert {'moving_or_obscured', 'outside_viewport'} <= set(ISOLATABLE_REASONS)
+    manager,job,account,store=_failure_env(tmp_path,{'attempts':2,'failures':['525701993-0'],'chat_attempts':{'525701993-0':2},'last_failed_chat_id':'525701993-0'})
+    exc=boss_chat.ChatSelectionUnavailable('会话列表仍在移动或被遮挡，下轮重新读取',stage='stability',reason='moving_or_obscured');exc.chat_id='525701993-0'
+    record=failure(manager,job,{'id':'case'},exc)
+    assert record['status']=='deferred' and store['case']['deferred_chat_ids']==['525701993-0']
+    assert next(m for m in account.members() if m['id']=='task')['status']=='running'

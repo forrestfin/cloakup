@@ -1,0 +1,126 @@
+# 12-07 管理员：每个平台每天一份平台日报（程序错误与中断、业务漏斗、机器人特征分析），执行时段结束后生成，用飞书按邮箱发给管理员（消息＋HTML 附件）。
+# 对外发送：报告里不得出现候选人姓名、称呼、联系方式；只读本地记录。
+import json
+import time
+from datetime import date, datetime
+from types import SimpleNamespace as NS
+
+import pytest
+
+from cloakup import platform_report as pr
+from cloakup.attention import AttentionStore
+from cloakup.sourcing import CaseStore
+from cloakup.task_notifications import DeliveryError
+
+DAY = date(2026, 12, 7)
+
+
+def at(hh, mm, ss=0):
+    return datetime(2026, 12, 7, hh, mm, ss, tzinfo=pr._tz()).timestamp()
+
+
+def write_logs(root, category, rows):
+    folder = root / 'logs';folder.mkdir(exist_ok=True)
+    with open(folder / f'{category}-{DAY.isoformat()}.jsonl', 'a', encoding='utf-8') as f:
+        for row in rows:f.write(json.dumps(row, ensure_ascii=False) + '\n')
+
+
+@pytest.fixture
+def env(tmp_path):
+    store = CaseStore(tmp_path);db = store.db
+    boss = store.create('https://www.zhipin.com/web/chat/job/edit?encryptId=j1', '测试职位A');store.bind_job(boss, {'title': '测试职位A', 'requirements': '要求'})
+    lp = store.create('https://h.liepin.com/job/showlistpage', '测试职位B');store.bind_job(lp, {'title': '测试职位B', 'requirements': '要求'});lp['platform'] = 'liepin'
+    p = store.add_candidate(lp, 'liepin-res:p1', 'https://h.liepin.com/im/showmsgnewpage', {'display_name': '张三丰', 'summary': '41岁 工作19年 本科'})
+    p['outbox'].append({'id': 'm1', 'intent': 'first_contact', 'status': 'sent', 'text': '你好', 'claimed_at': at(10, 0), 'sent_at': at(10, 0)})
+    store.save(lp)
+    db.put('account_task', 'tb', {'id': 'tb', 'environment_id': 'boss:default', 'status': 'running', 'case_ids': [boss['id']], 'history': []})
+    db.put('account_task', 'tl', {'id': 'tl', 'environment_id': 'liepin:default', 'status': 'running', 'case_ids': [lp['id']], 'history': [
+        {'at': at(10, 30), 'status': 'paused', 'actor': 'system', 'reason': 'executor_error:SourcingError'}, {'at': at(10, 33), 'status': 'running', 'actor': 'system', 'reason': 'auto_restart_browser_closed'}]})
+    acts = [{'at': at(10, 0) + i * 5, 'mode': 'liepin_autopilot', 'run_id': 'rl', 'message': '浏览器操作：click'} for i in range(60)]  # 每 5 秒一次，非常均匀
+    write_logs(tmp_path, 'event', acts + [
+        {'at': at(10, 30), 'mode': 'liepin_autopilot', 'run_id': 'rl', 'message': 'SourcingError: 执行浏览器在空闲时已关闭（没有进行中的操作）'},
+        {'at': at(11, 0), 'mode': 'liepin_autopilot', 'run_id': 'rl', 'message': '张三丰 不符合本岗位必须项'},
+        {'at': at(10, 0), 'mode': 'boss_autopilot', 'run_id': 'rb', 'message': '浏览器操作：navigate'}])
+    write_logs(tmp_path, 'error', [
+        {'at': at(10, 30), 'category': 'error', 'exception': 'SourcingError', 'detail': '张三丰 会话核验', 'mode': 'liepin_autopilot', 'stage': 'sync_history', 'frames': [{'file': 'liepin_chat.py', 'function': 'read_conversation', 'line': 757}]},
+        {'at': at(10, 40), 'category': 'error', 'exception': 'SourcingError', 'mode': 'liepin_autopilot', 'frames': [{'file': 'liepin_chat.py', 'function': 'read_conversation', 'line': 757}]},
+        {'at': at(9, 30), 'category': 'error', 'exception': 'TargetClosedError', 'mode': 'boss_autopilot', 'frames': [{'file': 'autopilot.py', 'function': 'run', 'line': 1}]}])
+    write_logs(tmp_path, 'state', [{'at': at(10, 33), 'type': 'auto_restart', 'step': 'started', 'task_id': 'tl'}])
+    write_logs(tmp_path, 'model', [{'at': at(10, 1), 'type': 'harness_call', 'finish_reason': 'failed', 'elapsed_ms': 130000, 'error': 'TimeoutError: '},
+                                   {'at': at(10, 5), 'type': 'harness_call', 'finish_reason': 'completed', 'elapsed_ms': 20000}])
+    return NS(db=db, cases=store, root=tmp_path), boss, lp
+
+
+def test_report_is_per_platform_with_errors_pauses_and_model_calls(env):
+    manager, boss, lp = env
+    r = pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'liepin', now=at(21, 0))
+    assert r['id'] == '2026-12-07:liepin' and r['complete']
+    assert r['errors'] == [{'exception': 'SourcingError', 'where': 'liepin_chat.py:read_conversation:757', 'count': 2, 'first': at(10, 30), 'last': at(10, 40), 'stage': 'sync_history'}]
+    assert [p['minutes'] for p in r['pauses']] == [3] and r['restarts']['auto_restart'] == {'started': 1}
+    assert {'name': '浏览器在空闲时断开', 'count': 1} in r['signals'] and r['model']['timeouts'] == 1 and r['model']['max_seconds'] == 130
+    assert r['funnel']['totals']['first_contacts'] == 1 and r['funnel']['jobs'] == ['测试职位B']
+    assert r['behaviour']['metrics']['path_repeat_share'] == 1.0  # 60 次同样的点击：所有 6 步窗口都一样，占比 100%，不会超过
+    b = pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'boss', now=at(21, 0))
+    assert [e['exception'] for e in b['errors']] == ['TargetClosedError'] and b['behaviour']['metrics']['page_actions'] == 1
+
+
+def test_mechanical_rhythm_and_actions_outside_the_window_are_flagged(env, monkeypatch):
+    from cloakup import task_policy as tp
+    monkeypatch.setattr(tp, 'LIEPIN_WINDOW_CEILING', tp.LIEPIN_WINDOW_CEILING_DEFAULT)
+    manager, _b, _l = env
+    write_logs(manager.root, 'event', [{'at': at(21, 30), 'mode': 'liepin_autopilot', 'run_id': 'rl', 'message': '浏览器操作：click'}])
+    r = pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'liepin', now=at(22, 0))
+    names = {f['name']: f['level'] for f in r['behaviour']['flags']}
+    assert names['执行时段外有页面操作'] == 'high' and names['操作间隔过于均匀'] == 'medium' and r['behaviour']['level'] == 'high'
+    assert r['behaviour']['metrics']['median_gap_seconds'] == 5.0 and r['behaviour']['metrics']['outside_window_actions'] == 1
+    # 岗位维护代办（执行器在时段外等待时做，阶段 outside_window；或单独的代办运行）时段外允许，单独计数、不算异常。
+    write_logs(manager.root, 'event', [{'at': at(21, 40), 'mode': 'liepin_autopilot', 'run_id': 'rl', 'stage': 'outside_window', 'message': '浏览器操作：navigate'},
+                                       {'at': at(21, 41), 'mode': 'liepin_errand', 'run_id': 're', 'message': '浏览器操作：navigate'}])
+    m = pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'liepin', now=at(22, 0))['behaviour']['metrics']
+    assert m['outside_window_actions'] == 1 and m['maintenance_outside_window'] == 2
+
+
+def test_report_never_contains_candidate_names(env):
+    manager, _b, _l = env
+    r = pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'liepin', now=at(21, 0))
+    for text in (r['markdown'], r['html'], pr.summary_text(r)):assert '张三丰' not in text and '张三' not in text
+    assert r['html'].startswith('<!doctype html>') and '<table>' in r['html'] and '<h1>' in r['html']
+
+
+def test_generated_after_the_window_and_sent_by_feishu_email_once(env):
+    manager, _b, _l = env
+    assert pr.ensure(manager, now=at(20, 0)) and not any(r['id'].startswith('2026-12-07') for r in manager.db.list(pr.KIND))  # 20:30 前不生成当天的
+    with pytest.raises(ValueError):pr.save_settings(manager.db, {'enabled': True})
+    with pytest.raises(ValueError):pr.save_settings(manager.db, {'recipient': 'not-an-email'})
+    pr.save_settings(manager.db, {'recipient': 'admin@example.com', 'enabled': True})
+    assert pr.settings(manager.db)['since'] == datetime.now(pr._tz()).date().isoformat()
+    manager.db.put(pr.SETTINGS, 'default', {**manager.db.get(pr.SETTINGS, 'default'), 'since': '2026-12-07'})  # 打开发送的那天＝报告当天
+    calls = []
+    class Client:
+        def upload(self, record, data):calls.append(('upload', record['filename'], b'<!doctype html>' in data));return 'fk'
+        def send(self, receiver, kind, msg_type, content, uuid):calls.append(('send', receiver, kind, msg_type));return 'om_' + msg_type
+    done = pr.ensure(manager, now=at(20, 31), client=Client())
+    assert '2026-12-07:liepin:sent' in done and '2026-12-07:boss:sent' in done and not any(d.startswith('2026-12-06') and d.endswith(':sent') for d in done)  # 打开前的旧报告不自动发
+    assert ('send', 'admin@example.com', 'email', 'text') in calls and ('send', 'admin@example.com', 'email', 'file') in calls
+    assert ('upload', '猎聘平台日报-2026-12-07.html', True) in calls
+    assert manager.db.get(pr.KIND, '2026-12-07:liepin')['delivery']['status'] == 'sent'
+    assert (manager.root / 'reports' / '2026-12-07-liepin.html').exists() and (manager.root / 'reports' / '2026-12-07-boss.md').exists()
+    calls.clear();pr.ensure(manager, now=at(20, 50), client=Client())
+    assert not [c for c in calls if c[0] == 'send' and c[2] == 'email' and '2026-12-07' in str(c)]  # 已发出的不重复发
+
+
+def test_failed_delivery_retries_then_raises_a_todo(env):
+    manager, _b, _l = env
+    pr.save_settings(manager.db, {'recipient': 'admin@example.com', 'enabled': True})
+    manager.db.put(pr.SETTINGS, 'default', {**manager.db.get(pr.SETTINGS, 'default'), 'since': '2026-12-05'})
+    class Broken:
+        def upload(self, record, data):raise DeliveryError('飞书拒绝请求，请检查应用权限与接收目标（HTTP 403）', retryable=True)
+    now = at(20, 31)
+    for _ in range(len(pr.SEND_RETRY_SECONDS) + 1):
+        pr.ensure(manager, now=now, client=Broken());now += 4000
+    delivery = manager.db.get(pr.KIND, '2026-12-07:liepin')['delivery']
+    assert delivery['status'] == 'failed' and delivery['attempts'] == len(pr.SEND_RETRY_SECONDS) + 1
+    todos = [t for t in AttentionStore(manager.db).reconcile([], manager.cases.list()) if t['kind'] == 'platform_report_failed' and t['status'] != 'resolved']
+    assert len(todos) == pr.BACKFILL_DAYS * len(pr.PLATFORMS) and '没能发出' in todos[0]['title']  # 回补的 3 天 × 2 个平台
+    pr.save_settings(manager.db, {'enabled': False})
+    assert not [t for t in AttentionStore(manager.db).reconcile([], manager.cases.list()) if t['kind'] == 'platform_report_failed' and t['status'] != 'resolved']

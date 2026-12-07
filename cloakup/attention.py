@@ -118,7 +118,7 @@ def label_platform_todos(desired,members,cases,runs,errands):
         if isinstance(item.get('detail'),str):item['detail']=item['detail'].replace('BOSS',label)
 
 
-AUTO_CLOSE_ONLY=('schedule_never_runs','launcher_halted','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift',
+AUTO_CLOSE_ONLY=('schedule_never_runs','launcher_halted','platform_report_failed','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift',
                  # 12-02 猎聘第 3b 批 Task 5：招呼语含联系方式的待办只随岗位话术改好关闭。fix round 1：代点待办、开聊弹窗对不上的待办可以写说明手动关闭
                  # （分别是决定不联系这一位、让下一批在页面上重新核对；执行器在安全点照此处理记录）。
                  'liepin_greeting_contact')
@@ -592,8 +592,8 @@ class AttentionStore:
             except (KeyError,TypeError,ValueError):continue
             if state['allowed'] or state['next_at'] is not None:continue
             add('schedule_never_runs:'+member['id'],'schedule_never_runs','任务的执行时段落在系统允许的时段之外',
-                '这个任务配置的执行时段（'+'、'.join(w['start']+'–'+w['end'] for w in schedule.get('windows') or [])+'）和系统允许的执行时段（工作日 9:30–12:00、13:30–18:00，周末不运行）没有重合，任务会一直等待、不会运行。'
-                '已做：没有操作网站，任务保持原状态。需要：在任务设置里把执行时段改到与上面的时段有重合（工作日白天），或停止这个任务；改好后此待办自动关闭。',
+                '这个任务配置的执行时段（'+'、'.join(w['start']+'–'+w['end'] for w in schedule.get('windows') or [])+'）和系统允许的执行时段（'+__import__('cloakup.task_policy',fromlist=['x']).CEILING_TEXT+'）没有重合，任务会一直等待、不会运行。'
+                '已做：没有操作网站，任务保持原状态。需要：在任务设置里把执行时段改到与上面的时段有重合，或停止这个任务；改好后此待办自动关闭。',
                 task_id=member['id'],job_label='、'.join(filter(None,(case_labels.get(cid,'') for cid in member.get('case_ids',[])))))
         # 11-28 第二批 D：账号当天页面操作用满上限，当天不再操作页面；只有当天用满才出待办（本小时用满系统自己等整点），次日自动关闭。
         from .account_execution import AccountExecution
@@ -900,6 +900,15 @@ class AttentionStore:
             add('launcher_halted:'+str(at),'launcher_halted','工作台多次意外退出，启动器已停止自动重启',
                 '工作台 1 小时内意外退出 '+str(info.get('restarts','多'))+' 次（最近一次退出码 '+str(info.get('last_exit','未知'))+'），启动器已停止自动重启，期间没有操作网站。'
                 '请查看 data/logs/error-'+day+'.jsonl（以及同日的 data/logs/workbench-console-'+day+'.log）找到原因，处理后在任务计划程序里手动运行 cloakup-workbench；重新运行后工作台连续正常运行约 10 分钟，此待办自动关闭。')
+        # 12-07 管理员：平台日报用飞书发给管理员；重试用完仍没发出就生成待办，之后发出或关掉自动发送即自动关闭。
+        from .platform_report import KIND as PR_KIND, settings as pr_settings
+        if pr_settings(self.db)['enabled']:
+            for report in self.db.list(PR_KIND):
+                delivery=report.get('delivery') or {}
+                if delivery.get('status')=='failed':
+                    add('platform_report_failed:'+report['id'],'platform_report_failed',report['label']+' 平台日报 '+report['day']+' 没能发出',
+                        '系统按设置用飞书把这份日报发给 '+str(delivery.get('recipient') or '收件人')+'，重试 '+str(delivery.get('attempts'))+' 次仍失败：'+str(delivery.get('error') or '原因未记录')+'。报告已保存在 data/reports/'+report['day']+'-'+report['platform']+'.html。'
+                        '需要：检查飞书应用的可用范围是否包含收件人、是否有给用户发消息和按邮箱查用户的权限；处理好后在工作台“日报”里重新发送，发出后此待办自动关闭。')
         # 12-04 管理员“以仓库为准”：方案更新（或任务还没用上方案）后提醒管理员核对原文并一键应用；全部用上后自动关闭。
         # 方案里有发给候选人的话术和提示词，按约束 6 和“新话术先给管理员确认”，不由系统自动应用。
         from .scenario_workspace import pending_apply

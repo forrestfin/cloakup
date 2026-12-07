@@ -16,6 +16,8 @@ ISOLATABLE_REASONS = (
     'target_unverified',
     # 11-29 猎聘第 2 批 Task 7：只读接入的平台不打开有未读来信的会话（liepin_chat 的第二道闸）；只放下这一条，不暂停任务。
     'readonly_unread',
+    # 12-06 BOSS 现场：同一条会话三次判“列表仍在移动或被遮挡”（来新消息时列表刷新）就暂停了整个任务，事后页面正常。行在移动、被遮挡、不在可点区域只属于这一条。
+    'moving_or_obscured', 'outside_viewport',
 )
 BLOCK_REASONS = {
     'draft_present': '发现未发送的草稿，已保留原内容，请管理员检查后继续',

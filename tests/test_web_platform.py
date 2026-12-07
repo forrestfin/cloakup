@@ -46,7 +46,7 @@ function assert(ok,msg){if(!ok)throw Error(msg);}
 '''
 
 
-def run_js(body, with_sourcing=False):
+def run_js(body, with_sourcing=False, with_agents=False):
     node = shutil.which('node')
     if not node:pytest.skip('node unavailable')
     source = Path('cloakup/web/platform.js').read_text()
@@ -55,6 +55,12 @@ def run_js(body, with_sourcing=False):
         # 连同 sourcing.js 的全局点击监听一起跑（index.html 里它先于 platform.js 加载），去掉与它同名的桩。
         prelude = re.sub(r'function (candidates|communicationHistory|auditView)\(.*\n', '', prelude) + 'function rememberForms(){}\n'
         source = Path('cloakup/web/sourcing.js').read_text().replace('"use strict";', '') + source
+    if with_agents:
+        # 12-07：岗位页必须项面板在 agents.js；去掉与它同名的桩后一起跑。
+        agents = Path('cloakup/web/agents.js').read_text()
+        names = set(re.findall(r'^function ([A-Za-z_]+)\(', agents, re.M))
+        prelude = '\n'.join(line for line in prelude.split('\n') if not any(line.startswith('function '+n+'(') for n in names))
+        source = agents + source
     script = prelude + source + '\n;(async()=>{' + body + '\n})().catch(e=>{console.error(e.stack||e);process.exit(1);});'
     run = subprocess.run([node, '-e', script], capture_output=True, text=True, timeout=30)
     assert run.returncode == 0, run.stderr
@@ -380,3 +386,46 @@ assert(boss&&boss[1]==='20'&&boss[2]==='20','BOSS overview limit form changed: '
 assert(jobLimitMax('tl')===50&&jobLimitMax('tb')===20,'submit check maximum');
 delete state.platforms.liepin.daily_limit_max;assert(jobLimitMax('tl')===20,'fallback without server maximum');
 ''')
+
+
+def test_task_bind_panel_lists_unattached_platform_jobs_12_06():
+    # 12-06 现场：猎聘任务启用验证后发布后，“用这个职位建岗位”建好了岗位却没并入任务（definitions.save 拒绝），任务页只列本任务的岗位，找不到“绑定职位”。
+    # 现在：没进任何任务的本平台岗位也列在“岗位与职位绑定”里，带绑定按钮和“还没加入本任务”的说明。
+    src = (Path(__file__).resolve().parents[1] / 'cloakup' / 'web' / 'platform.js').read_text(encoding='utf-8')
+    assert "c.platform===platform&&!(state.definitions||[]).some(d=>(d.config?.case_ids||[]).includes(c.id))" in src and '还没加入本任务' in src
+
+
+def test_liepin_overview_matches_boss_and_add_choices_stay_on_the_platform_12_07():
+    # 12-07 管理员“猎聘和 BOSS 加入岗位统一逻辑”：可写的猎聘任务概览与 BOSS 同一个“岗位与首聊额度”面板（验收并加入、权重、撤下），
+    # 下面另有猎聘的“岗位与职位绑定”；“加入岗位”的下拉只列本任务平台、不属于其他任务的岗位；猎聘任务没有“从 BOSS 选择新岗位”。
+    run_js(r'''
+state.platforms.liepin={label:'猎聘',writes_enabled:true,outreach_enabled:true,daily_limit_max:50};
+state.cases.push({id:'cl2',platform:'liepin',job:{label:'移动终端负责人'},platform_source:{encrypt_id:'82800023'},candidates:{}},{id:'cb2',job:{label:'另一个 BOSS 岗位'},candidates:{}});
+state.agent_workspace={releases:[{id:'tl',validation:'passed'},{id:'tb',validation:'passed'}],tests:[]};
+globalThis.agentData=()=>state.agent_workspace;
+const quota={limit:8,target:5,used:0,account_used:0,account_cap:5};
+state.job_overview={tb:{jobs:[{case_id:'cb',label:'BOSS 岗位',weight:1,outreach:'active',used:0,share:5,validated:true}],changes:[],quota,validation:'passed',shared:true},
+                    tl:{jobs:[{case_id:'cl',label:'数据工程师',weight:1,outreach:'active',used:0,share:5,validated:true}],changes:[],quota,validation:'passed',shared:true}};
+const def=id=>state.definitions.find(d=>d.id===id);
+const options=h=>[...h.matchAll(/<option value="([a-z0-9]+)">/g)].map(m=>m[1]);
+const lp=taskJobsPanel(def('tl')),bs=taskJobsPanel(def('tb'));
+assert(lp.includes('验收并加入')&&options(lp).join()==='cl2','liepin add choices: '+options(lp));
+assert(options(bs).join()==='cb2','boss add choices: '+options(bs));
+assert(!lp.includes('从 BOSS 选择新岗位')&&bs.includes('从 BOSS 选择新岗位'),'import button by platform');
+assert(lp.includes('猎聘岗位与职位绑定'),'liepin helper points to the bind area');
+ui.workspaceTask='tl';ui.workspaceTab='overview';globalThis.scopedCases=()=>[];globalThis.taskScheduleSummary=()=>'';globalThis.taskAccessPanel=()=>'';globalThis.selectionRecoveryPanel=()=>'';globalThis.taskControls=()=>'';
+const page=taskWorkspace();
+assert(page.includes('岗位与首聊额度')&&page.includes('猎聘岗位与职位绑定'),'liepin overview shows both panels');
+''')
+
+
+def test_job_page_must_haves_before_joining_a_task_12_07():
+    # 12-07：岗位还没纳入验证后发布的任务时，必须项（含 JD 草稿）在岗位页直接核对保存（/api/cases/<id>/must-haves），不需要先加入任务。
+    run_js(r'''
+const c={id:'cn',platform:'liepin',job:{label:'移动终端负责人'},job_sourcing:{must_haves:[],must_have_drafts:[{id:'mh_d',text:'草稿条件',source:'jd'}]},candidates:{}};
+state.cases.push(c);
+const html=platformMustHaves(c);
+assert(html.includes('岗位还没加入任务')&&html.includes('直接编辑')&&!html.includes('录入客户反馈'),'pre-join must-have panel');
+(async()=>{await mustHaveSubmit('', 'cn', [{id:'mh_1',text:'本科及以上学历',source:'jd',note:''}], '更新必须项');
+ assert(calls.some(([p,b])=>p==='/api/cases/cn/must-haves'&&b.must_haves[0].text==='本科及以上学历'),'saved through the case endpoint: '+JSON.stringify(calls));})().catch(e=>{console.error(e);process.exit(1);});
+''', with_sourcing=True, with_agents=True)

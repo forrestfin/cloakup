@@ -76,8 +76,9 @@ def test_both_platforms_run_until_nine_on_12_03(monkeypatch):
     import inspect
     from cloakup import task_policy as tp
     assert tp.EXTEND_12_03 == (at('2026-12-03', '18:00'), at('2026-12-03', '21:00'))
-    src = inspect.getsource(tp)
-    assert 'LIEPIN_TEMP_EXTENSION=EXTEND_12_03' in src and 'BOSS_TEMP_EXTENSION=EXTEND_12_03' in src
+    assert tp.LIEPIN_TEMP_EXTENSION is None and tp.BOSS_TEMP_EXTENSION is None  # 12-05 去掉已过期的延长；下面钉住延长机制本身
+    monkeypatch.setattr(tp, 'BOSS_WINDOW_CEILING', {**tp.BOSS_WINDOW_CEILING_DEFAULT, 'windows': [{'start': '09:30', 'end': '12:00'}, {'start': '13:30', 'end': '18:00'}]})
+    monkeypatch.setattr(tp, 'LIEPIN_WINDOW_CEILING', {**tp.LIEPIN_WINDOW_CEILING_DEFAULT, 'windows': [{'start': '09:30', 'end': '12:00'}, {'start': '13:30', 'end': '18:00'}]})
     monkeypatch.setattr(tp, 'LIEPIN_TEMP_EXTENSION', tp.EXTEND_12_03);monkeypatch.setattr(tp, 'BOSS_TEMP_EXTENSION', tp.EXTEND_12_03)
     for hm in ('18:00', '19:45', '20:59'):
         assert tp.boss_window_status(SCHEDULE, at('2026-12-03', hm))['allowed'] and tp.liepin_window_status(SCHEDULE, at('2026-12-03', hm))['allowed'], hm

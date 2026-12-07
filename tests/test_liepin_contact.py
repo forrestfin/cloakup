@@ -719,3 +719,47 @@ def test_owed_rows_are_tracked_per_record_only_when_the_tab_was_read():
     # 记录不再是未对上的（作废、已对上）：欠的行一并清掉。
     case = _match_case(_record('p1'));lc.note_owed(case, read, M_NOW);case['candidates']['p1']['outbox'][0]['status'] = 'expired'
     assert lc.note_owed(case, read, M_NOW) == (True, []) and 'first_contact_owed' not in case
+
+
+# 12-07 现场：同一岗位几分钟内先后给两位同姓的人打招呼（张 12-04 16:05／16:06、陈 12-06 13:47／13:49、王），“我发起的”里称呼、职位、招呼语、时间都一样，
+# 判 ambiguous 后不再打开，这几位回复了系统也看不到。两步：防止（同姓的还没对上时先不联系同姓的人）＋补救（分不清时再比会话头部的年龄、工作年限、学历）。
+def test_profile_traits_from_header_and_summary_12_07():
+    assert lc.traits(['北京', '45岁', '本科', '工作21年']) == {'age': 45, 'years': 21, 'edu': '本科'}
+    assert lc.traits('41岁 工作19年 本科 石家庄 求职期望： 石家庄猎头顾问/助理') == {'age': 41, 'years': 19, 'edu': '本科'}
+    assert lc.traits('') == {} and lc.traits(None) == {} and lc.traits(['上海']) == {}
+
+
+def test_header_profile_tells_same_surname_records_apart_12_07():
+    a = _record('p1', label='张**');a['profile']['summary'] = '41岁 工作19年 本科 石家庄 求职期望： 石家庄猎头顾问/助理'
+    b = _record('p2', label='张**');b['profile']['summary'] = '34岁 工作12年 本科 重庆 求职期望： 重庆招聘专员/助理'
+    case = _match_case(a, b)
+    assert lc.match_conversation(case, _conv(receiver='张先生'), M_NOW)['result'] == 'ambiguous'  # 头部读不出：照旧分不清
+    out = lc.match_conversation(case, _conv(receiver='张先生', header_info=['石家庄', '41岁', '本科', '工作19年']), M_NOW)
+    assert out['result'] == 'match' and out['person']['id'] == 'p1'
+    # 生日、跨年：年龄、工作年限差 1 也认；差 2 不认。都对不上 → mismatch（profile）。
+    assert lc.match_conversation(case, _conv(receiver='张先生', header_info=['重庆', '35岁', '本科', '工作13年']), M_NOW)['person']['id'] == 'p2'
+    assert lc.match_conversation(case, _conv(receiver='张先生', header_info=['北京', '45岁', '本科', '工作21年']), M_NOW) == {'result': 'mismatch', 'checked': ['m-p1', 'm-p2'], 'reason': 'profile'}
+    # 本机资料里没有这些字段：不拿它排除（照旧按前面的条件）。
+    c = _record('p3', label='张**');d = _record('p4', label='张**')
+    assert lc.match_conversation(_match_case(c, d), _conv(receiver='张先生', header_info=['北京', '45岁', '本科', '工作21年']), M_NOW)['result'] == 'ambiguous'
+
+
+def test_same_surname_waits_while_another_greeting_is_unmatched_12_07():
+    case = _match_case(_record('p1', label='张**', status='delivery_unknown', at=M_NOW - 600))
+    assert lc.surname_pending(case, '张**', M_NOW) and lc.surname_pending(case, '张先生', M_NOW)
+    assert not lc.surname_pending(case, '李**', M_NOW) and not lc.surname_pending(case, '**', M_NOW)
+    old = _match_case(_record('p1', label='张**', status='delivery_unknown', at=M_NOW - lc.SURNAME_WAIT_SECONDS - 60))
+    assert not lc.surname_pending(old, '张**', M_NOW)  # 卡了很久的旧记录不挡人（它本来就对不上了）
+    import inspect
+    from cloakup import autopilot as ap
+    assert "FM.surname_pending(case,card.get('platform_label'))" in inspect.getsource(ap.first_contact)
+
+
+def test_ambiguous_checks_from_before_are_reopened_once_12_07():
+    # 已经判过 ambiguous、不再打开的会话：12-07 起有了头部比对，按岗位审计里的 ambiguous 结论把这些记录从“核对过”里拿掉一次，下一轮重新打开核对；只做一次。
+    case = _match_case(_record('p1'), _record('p2'), first_contact_checked={'x1': ['m-p1', 'm-p2', 'm-other'], 'x2': ['m-p1']},
+                       audit=[{'kind': 'first_contact_checked', 'details': {'chat_id': 'x1', 'result': 'ambiguous', 'message_ids': ['m-p1', 'm-p2']}},
+                              {'kind': 'first_contact_checked', 'details': {'chat_id': 'x2', 'result': 'mismatch', 'message_ids': ['m-p1']}}])
+    assert lc.reopen_ambiguous(case) is True
+    assert case['first_contact_checked'] == {'x1': ['m-other'], 'x2': ['m-p1']} and case['ambiguous_reopened'] == 1
+    assert lc.reopen_ambiguous(case) is False

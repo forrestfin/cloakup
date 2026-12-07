@@ -62,7 +62,8 @@ def _ceiling_note():
     from . import task_policy
     ceiling=task_policy.BOSS_WINDOW_CEILING
     if not ceiling.get('enabled',True):return ''
-    return '（系统上限：工作日 '+'、'.join(w['start'].lstrip('0')+'–'+w['end'] for w in ceiling['windows'])+'，周末不运行）'
+    every=sorted(ceiling.get('weekdays') or [])==list(range(7))  # 12-05 起每天运行
+    return '（系统上限：'+('每天 ' if every else '工作日 ')+'、'.join(w['start'].lstrip('0')+'–'+w['end'] for w in ceiling['windows'])+('）' if every else '，周末不运行）')
 
 
 def _status(member,jobs,availability,todos,tz):

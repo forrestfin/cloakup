@@ -177,8 +177,68 @@ async def test_fixed_conditions_override_the_model_and_note_reaches_it_redacted(
 
 def test_recent_searches_for_the_job_page():
     # 12-04：岗位页“猎聘搜索条件”的最近效果：最近几次定下的条件（含哪些是管理员固定的）、时间；只取程序自己写的审计，不含候选人信息。
-    audit = [{'kind': 'search_plan', 'at': 10.0 + i, 'details': {'conditions': {**GOOD, 'years': [i, 50]}, 'history': [], **({'fixed': ['years']} if i == 4 else {})}} for i in range(5)]
-    audit.insert(2, {'kind': 'precontact_screening', 'at': 11.5, 'details': {'outcome': 'reject'}})
-    out = sp.recent_searches({'audit': audit})
-    assert [x['at'] for x in out] == [14.0, 13.0, 12.0] and out[0]['fixed'] == ['years'] and out[0]['conditions']['years'] == [4, 50] and out[1]['fixed'] == []
+    audit = [{'kind': 'search_run', 'at': 10.0 + i, 'details': {'conditions': {**GOOD, 'years': [i, 50]}, 'total': 100 + i, 'skipped': [], 'reused': i == 4}} for i in range(5)]
+    audit.insert(2, {'kind': 'search_plan', 'at': 11.5, 'details': {}})
+    out = sp.recent_searches({'audit': audit, 'candidates': {'a': {'screening': {'at': 14.5, 'outcome': 'pass', 'items': []}}}})
+    assert [x['at'] for x in out] == [14.0, 13.0, 12.0] and out[0]['reused'] and out[0]['total'] == 104 and out[0]['conditions']['years'] == [4, 50]
+    assert (out[0]['reviewed'], out[0]['passed'], out[1]['reviewed']) == (1, 1, 0)
     assert sp.recent_searches({}) == []
+
+
+# 12-04 管理员“统一的找人收窄方案”：① 正式批次的搜索带上这次搜索之后的初筛审阅、通过数和各条必须项筛掉的人数；
+# ② 结果 3000+ 时代码按固定顺序收紧（目前职位 → 全部包含 → 活跃度 → 工龄下限 +2），过少时按反顺序放宽；③ 效果好的条件下一批直接沿用；
+# （④ 每批最多搜一次在 liepin_search）。只改字段的收窄方式，不加任何岗位词；管理员固定的字段不动。
+def _person(at, outcome, unmet=()):
+    return {'screening': {'at': at, 'outcome': outcome, 'items': [{'id': i, 'verdict': 'unmet'} for i in unmet]}}
+
+
+def test_run_history_counts_screening_after_each_search():
+    case = {'job_sourcing': {'must_haves': [{'id': 'mh_a', 'text': 'A'}, {'id': 'mh_b', 'text': 'B'}]},
+            'audit': [{'kind': 'search_run', 'at': 100.0, 'details': {'conditions': GOOD, 'total': 3001, 'skipped': ['industry']}},
+                      {'kind': 'conversation_visit', 'at': 150.0, 'details': {}},
+                      {'kind': 'search_run', 'at': 200.0, 'details': {'conditions': {**GOOD, 'city': None}, 'total': 120, 'skipped': []}}],
+            'candidates': {'1': _person(110, 'reject', ['mh_b']), '2': _person(120, 'pass'), '3': _person(130, 'reject', ['mh_b', 'mh_a']),
+                           '4': _person(210, 'pass'), '5': _person(220, 'pass'), '6': {'screening': None}, '7': _person(50, 'reject', ['mh_a'])}}
+    assert sp.run_history(case) == [
+        {'conditions': GOOD, 'total': 3001, 'passed': 1, 'reviewed': 3, 'rejected_by': {'1': 1, '2': 2}, 'skipped': ['industry']},
+        {'conditions': {**GOOD, 'city': None}, 'total': 120, 'passed': 2, 'reviewed': 2, 'rejected_by': {}, 'skipped': []}]
+    out = sp._history(sp.run_history(case))
+    assert out[0]['reviewed'] == 3 and out[0]['rejected_by'] == {'1': 1, '2': 2} and out[0]['capped']
+    assert 'rejected_by' in sp.SYSTEM
+
+
+def test_capped_results_tighten_in_a_fixed_order_and_few_results_loosen():
+    wide = {**GOOD, 'titles': {'scope': 'all', 'words': ['职位一']}, 'keywords': {'mode': 'any', 'words': ['词一', '词二']}, 'years': '5-10年', 'active': None}
+    capped = lambda n: [{'total': 3001}] * n
+    assert sp.adjust(wide, [{'total': 120}]) == (wide, [])
+    one, steps = sp.adjust(wide, capped(1))
+    assert steps == ['titles_current'] and one['titles']['scope'] == 'current' and one['keywords']['mode'] == 'any'
+    two, steps = sp.adjust(wide, [{'total': 120}] + capped(2))
+    assert steps == ['titles_current', 'keywords_all'] and two['keywords']['mode'] == 'all'
+    four, steps = sp.adjust(wide, capped(6))
+    assert four['years'] == [7, 50] and 'years_up' in steps and four['active'] == sp.ACTIVE_RECENT
+    assert sp.adjust({**wide, 'years': [8, 12]}, capped(4))[0]['years'] == [10, 50]
+    # 管理员固定的字段不动（之后还会被固定条件覆盖）
+    assert sp.adjust(wide, capped(4), fixed=('titles', 'years'))[0]['titles'] == wide['titles']
+    narrow = {**GOOD, 'titles': {'scope': 'current', 'words': ['职位一']}, 'keywords': {'mode': 'all', 'words': ['词一']}, 'active': '示例活跃'}
+    loose, steps = sp.adjust(narrow, [{'total': 3}, {'total': 0}])
+    assert steps == ['active_off', 'keywords_any'] and loose['active'] is None and loose['keywords']['mode'] == 'any' and loose['titles']['scope'] == 'current'
+    for out, _ in (one, two, four, loose) if False else ((one, 0), (two, 0), (four, 0), (loose, 0)):assert sp.checked(out) == out
+
+
+def test_good_conditions_are_reused_without_asking_the_model():
+    good = {'conditions': GOOD, 'total': 200, 'passed': 2, 'reviewed': 3}
+    case = {'job_sourcing': {}}
+    assert sp.reusable(case, [{'conditions': {**GOOD, 'city': None}, 'total': 3001, 'passed': 0, 'reviewed': 3}, good]) == GOOD
+    for last in ({**good, 'total': 3001}, {**good, 'total': 20}, {**good, 'passed': 1}, {**good, 'reviewed': 1, 'passed': 1}):
+        assert sp.reusable(case, [good, last]) is None
+    assert sp.reusable(case, []) is None
+    # 沿用时管理员现在的固定条件仍然优先
+    case = {'job_sourcing': {'search_preset': {'fixed': {'years': [7, 50]}, 'note': ''}}}
+    assert sp.reusable(case, [good]) == {**GOOD, 'years': [7, 50]}
+
+
+async def test_plan_search_applies_the_ladder_before_admin_fixed_fields():
+    llm, cases = FakeLLM({**GOOD, 'titles': {'scope': 'all', 'words': ['职位一']}}), Cases()
+    out = await sp.plan_search(NS(cases=cases), job_case(), [{'conditions': GOOD, 'total': 3001, 'passed': 0}], llm=llm)
+    assert out['titles']['scope'] == 'current' and cases.audits[0][1]['adjusted'] == ['titles_current']

@@ -104,7 +104,9 @@ def test_followup_is_also_limited_by_the_boss_window_ceiling():
   c={'execution':{'nudge_enabled':True},'autonomy':{'max_messages_per_candidate_day':6},'task_policy':{'schedule':wide}}
   p={'id':'p','status':'waiting_reply','inbox':[],'resumes':[],'outbox':[{'id':'initial','status':'sent','approval_actor':'automation','sent_at':at-100*HOUR,'claimed_at':at-100*HOUR,'text':'岗位问候','receipt':{'delivery_status':'read','message_id':'m'}}]}
   return evaluate(c,p,at)
- assert state(16,15)['state']!='outside_hours' and state(16,19)['state']=='outside_hours' and state(21,10)['state']=='outside_hours'
+ # 12-05 起上限每天 9:30–12:00、13:30–20:00：周一 19 点、周六 10 点可以追，12:30、20 点不追（追聊自己的 9–20 点同样挡 20 点）。
+ assert state(16,15)['state']!='outside_hours' and state(16,19)['state']!='outside_hours' and state(21,10)['state']!='outside_hours'
+ assert state(16,12)['state']=='outside_hours' and state(16,20)['state']=='outside_hours'
 
 
 def test_follow_up_is_abandoned_after_a_week_without_contact():

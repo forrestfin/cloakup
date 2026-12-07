@@ -11,13 +11,15 @@ LEGACY_SCHEDULE_KEYS=('work_minutes','rest_min_minutes','rest_max_minutes')
 
 # 11-28 警告后降强度（管理员选定低强度自动）；11-30 管理员把下午起点从 14:00 提前到 13:30：BOSS 账号任务的执行时段上限——工作日 9:30–12:00、13:30–18:00（上海时间），周末不运行。
 # 实际执行时段是任务自己配置的时段与它的交集（boss_window_status），现有任务配置不用改；时段外不操作网站。只能改得更严（更短）。
-BOSS_WINDOW_CEILING_DEFAULT={'enabled':True,'timezone':'Asia/Shanghai','weekdays':[0,1,2,3,4],'windows':[{'start':'09:30','end':'12:00'},{'start':'13:30','end':'18:00'}]}
+# 12-05 管理员：统一调整为一周 7 天，9:30–12:00、13:30–20:00（BOSS、猎聘相同）。
+CEILING_TEXT='每天 9:30–12:00、13:30–20:00'
+BOSS_WINDOW_CEILING_DEFAULT={'enabled':True,'timezone':'Asia/Shanghai','weekdays':[0,1,2,3,4,5,6],'windows':[{'start':'09:30','end':'12:00'},{'start':'13:30','end':'20:00'}]}
 BOSS_WINDOW_CEILING=BOSS_WINDOW_CEILING_DEFAULT
-BOSS_WINDOW_REASON='当前不在系统允许的执行时段（工作日 9:30–12:00、13:30–18:00，周末不运行），保留登录资料，不操作网站'
+BOSS_WINDOW_REASON='当前不在系统允许的执行时段（'+CEILING_TEXT+'），保留登录资料，不操作网站'
 # 11-30 18:22 管理员为尽快验证猎聘全流程临时放宽到 23:30；12-01 验证结束改回与 BOSS 相同。仍按平台各自取上限（以后可单独调）。
-LIEPIN_WINDOW_CEILING_DEFAULT={'enabled':True,'timezone':'Asia/Shanghai','weekdays':[0,1,2,3,4],'windows':[{'start':'09:30','end':'12:00'},{'start':'13:30','end':'18:00'}]}
+LIEPIN_WINDOW_CEILING_DEFAULT=copy.deepcopy(BOSS_WINDOW_CEILING_DEFAULT)
 LIEPIN_WINDOW_CEILING=LIEPIN_WINDOW_CEILING_DEFAULT
-LIEPIN_WINDOW_REASON='当前不在系统允许的执行时段（工作日 9:30–12:00、13:30–18:00，周末不运行），保留登录资料，不操作网站'
+LIEPIN_WINDOW_REASON=BOSS_WINDOW_REASON
 
 
 def checked_schedule(value):
@@ -136,8 +138,8 @@ def window_status_for(platform,schedule,now=None):
 LIEPIN_TEMP_EXTENSION=None
 # 12-03 19:40 管理员：今天两个平台的执行时间都延长到 21:00（上海时间），只今天；到点自动失效。不改任务配置里的时段。追聊另受 9–20 点限制不变。
 EXTEND_12_03=(1796292000.0,1796302800.0)  # [2026-12-03 18:00, 21:00)
-LIEPIN_TEMP_EXTENSION=EXTEND_12_03
-BOSS_TEMP_EXTENSION=EXTEND_12_03
+LIEPIN_TEMP_EXTENSION=None  # 12-03 的临时延长已过期，12-05 去掉
+BOSS_TEMP_EXTENSION=None
 
 
 def liepin_window_status(schedule,now=None):

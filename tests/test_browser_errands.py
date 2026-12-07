@@ -96,13 +96,15 @@ async def test_safe_point_runs_one_errand_per_cycle_and_returns_to_chat(env):
     assert any('浏览器代办已完成' in e for e in env.state['events'])
 
 
-async def test_safe_point_does_nothing_outside_the_execution_window(env):
+async def test_job_maintenance_runs_at_the_safe_point_outside_the_execution_window_12_06(env):
+    # 12-06 管理员：加入岗位（读职位列表、绑定职位、读 JD）非常低频、属于维护，任何时候都可以做，不受执行时段限制；
+    # 冷静期、未确认的风险提示与页面问题暂停、休息、页面预算照旧拦（另有测试）。首聊演练不是维护，仍只在执行时段内做。
     for t in (env.task,env.task2):
         current=env.db.get('task',t['id']);env.db.put('task',t['id'],{**current,'config':{**current['config'],'schedule':CLOSED}})
     env.state['busy']=executor()
     record=await be.request_refresh(env.m)
-    assert await be.at_safe_point(env.m,env.state['busy'],Session())==[]
-    assert env.db.get(be.KIND,record['id'])['status']=='pending'
+    assert [r['status'] for r in await be.at_safe_point(env.m,env.state['busy'],Session())]==['done']
+    assert env.db.get(be.KIND,record['id'])['status']=='done' and be.MAINTENANCE_KINDS=={'job_list','job_bind','jd_read'} and be.REHEARSAL not in be.MAINTENANCE_KINDS
 
 
 async def test_safe_point_skips_during_manual_takeover_or_a_held_browser_lock(env):
@@ -374,12 +376,12 @@ async def test_run_that_never_reached_the_queue_does_not_start_another(env):
     assert env.state['created']==[]
 
 
-async def test_direct_path_respects_the_execution_window(env):
-    # 11-25 审阅：没有执行器时也只在执行时段内操作网站。
+async def test_direct_maintenance_runs_outside_the_execution_window_12_06(env):
+    # 11-25 审阅原来：没有执行器时也只在执行时段内操作网站。12-06 管理员：岗位维护任何时候都可以，没有执行器时照样直接起一次只读操作。
     for t in (env.task,env.task2):
         current=env.db.get('task',t['id']);env.db.put('task',t['id'],{**current,'config':{**current['config'],'schedule':CLOSED}})
-    with pytest.raises(ValueError,match='执行时段'):await be.request_refresh(env.m)
-    assert env.db.list(be.KIND)==[]
+    record=await be.request_refresh(env.m)
+    assert record['status']=='pending' and env.state['created']==[{'mode':'boss_errand','params':{}}]
 
 
 def test_window_needs_a_running_task_window_and_defaults_when_no_task(env):

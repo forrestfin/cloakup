@@ -65,6 +65,8 @@ BOSS_MODES = ("browser_open", "login", "boss_bind", "boss_contact", "boss_recomm
 ACCOUNT_RUNNER_MODES = {'boss': 'boss_autopilot', 'liepin': 'liepin_autopilot'}
 # 11-29 猎聘第 2 批 Task 9b 裁定 R3：BOSS 以外平台直接运行的浏览器代办（只做读取类代办，没有该平台执行器时由登记请求带起）；BOSS 仍是 boss_errand。
 ERRAND_MODES = {'liepin': 'liepin_errand'}
+# 12-06：只做岗位维护代办的直接运行（不受执行时段限制，见 browser_errands.MAINTENANCE_KINDS）。
+MAINTENANCE_RUN_MODES = ('boss_errand', *ERRAND_MODES.values())
 # 寻访场景登记了、页面适配没注册的平台：任务与岗位照常保存，启动按原文拒绝。
 UNREGISTERED_SCENARIO = '该寻访场景的页面动作尚未接入，任务与岗位已按场景保存'
 BOOK_SCHEMA = {"type": "object", "required": ["books"], "properties": {"books": {
@@ -507,6 +509,7 @@ class WebSession(BrowserSession):
             # 第 2 批 Task 1：猎聘的运行同样受执行时段上限约束（与 BOSS 相同），按会话自己的平台取。
             if self.is_sourcing_task() and self.job.get('mode') not in ('login','browser_open') and not str(getattr(self.page,'url','') or '').startswith('data:'):
                 platform=self.platform;window_status=lambda s,now=None:window_status_for(platform,s,now);schedule=schedule or {'enabled':False}
+                if self.job.get('mode') in MAINTENANCE_RUN_MODES:schedule=None  # 12-06：岗位维护的代办运行不等执行时段（冷静期照旧在下面拦）
             if self.is_sourcing_task() and self.job.get('mode') not in ('login','browser_open') and not str(getattr(self.page,'url','') or '').startswith('data:'):
                 # 11-29 Fix round 2：运行途中来了硬风控（冷静期开始）：后面的页面动作不再做，这次动作直接拒绝。
                 # 说明只取冷静期起止（不带“请人工登录”一句）：这次运行的报错不该被当成登录问题再出一条“任务异常”待办，冷静期另有风险待办。
@@ -1194,6 +1197,19 @@ class Workbench:
             except Exception:
                 logging.getLogger('cloakup').exception('管理员待办同步失败')
             await self.ensure_daily_reports()
+            await self.ensure_platform_reports()
+
+    async def ensure_platform_reports(self):
+        """12-07 管理员：每个平台每天一份平台日报（执行时段结束后生成），打开自动发送时用飞书发给管理员。只读本地记录。"""
+        from .platform_report import CHECK_INTERVAL, ensure
+        if time.time()-getattr(self,'_platform_report_checked_at',0)<CHECK_INTERVAL:return []
+        self._platform_report_checked_at=time.time()
+        try:done=await asyncio.to_thread(ensure,self)
+        except Exception:
+            logging.getLogger('cloakup').exception('平台日报生成或发送失败')
+            return []
+        if done:logging.getLogger('cloakup').info('平台日报：%s',', '.join(done))
+        return done
 
     async def ensure_daily_reports(self):
         """次日生成前一天的执行日报；停机错过的日期在恢复运行后补生成。只读本地记录。"""
@@ -1812,7 +1828,8 @@ class Workbench:
         if internal:return None
         from .task_policy import window_status_for
         window=window_status_for(platform,{'enabled':False})  # 11-30 按平台取执行时段上限
-        if not window['allowed']:return 'outside_window',f'没有在 {label} 上执行：'+window['reason']
+        # 12-06 管理员：岗位维护的代办运行（读职位列表、绑定、读 JD）任何时候都可以，不看执行时段；休息照旧。
+        if not window['allowed'] and mode not in MAINTENANCE_RUN_MODES:return 'outside_window',f'没有在 {label} 上执行：'+window['reason']
         rest=self.account_execution.duty_rest() if boss else self.account_execution.duty_rest(env=adapter_for(platform).environment_id)
         if rest:return 'resting',f'没有在 {label} 上执行：执行器休息中（约 {max(1,round((rest-time.time())/60))} 分钟后结束），休息期间不操作网站，请稍后再试'
         return None
@@ -2391,7 +2408,7 @@ class Workbench:
         from .logbook import log
         log('state',type='platform_case_created',platform=platform,task_id=task_id,case_id=case['id'],attached=attached,actor='admin',reason='platform_job_selected')
         label=platform_label(platform)
-        summary=(f'已按{label}职位「{title}」建岗位'+('并加入任务' if attached else f'；还没有{label}任务，新建{label}任务时在“关联岗位”里选上它' if not definition else '，但没能加入任务（任务配置刚被改过或已启用验证后发布），请刷新后在任务配置里加入')
+        summary=(f'已按{label}职位「{title}」建岗位'+('并加入任务' if attached else f'；还没有{label}任务，新建{label}任务时在“关联岗位”里选上它' if not definition else '，但没有直接加入任务（任务已启用验证后发布，岗位要先验收再加入）：请在“岗位与职位绑定”里这个岗位的那一行绑定职位，配置好事实、必须项后，在任务概览用“加入岗位”加入')
                  +f'。接着请绑定这个{label}职位（执行器在安全点重读职位列表核对仍在发布后记下），再启用自动化；没有读 JD、没有调用模型、没有操作网站。')
         return {'case_id':case['id'],'job_label':title,'attached':attached,'summary':summary}
 
@@ -2713,6 +2730,14 @@ def make_server(manager: Workbench, port: int = 8765):
                     report=manager.db.get(KIND,ident.removesuffix('.md'))
                     if ident.endswith('.md'):self.send(report['markdown'].encode(),kind='text/markdown; charset=utf-8')
                     else:self.send(report)
+                elif path == '/api/platform-reports':
+                    # 12-07 管理员：平台日报（按平台）列表与发送设置。
+                    from .platform_report import listing as pr_listing, settings as pr_settings
+                    self.send({'reports':pr_listing(manager.db),'settings':pr_settings(manager.db)})
+                elif re.fullmatch(r'/api/platform-reports/\d{4}-\d{2}-\d{2}-(boss|liepin)\.(md|html)',path):
+                    from .platform_report import KIND as PR_KIND
+                    name=path.rsplit('/',1)[1];stem,ext=name.rsplit('.',1);report=manager.db.get(PR_KIND,stem[:10]+':'+stem[11:])
+                    self.send(report['markdown' if ext=='md' else 'html'].encode(),kind='text/markdown; charset=utf-8' if ext=='md' else 'text/html; charset=utf-8')
                 elif path == "/api/state":
                     self.send(manager.call(manager.snapshot()))
                 elif re.fullmatch(r"/api/cases/[a-f0-9]{32}/rehearsals", path):
@@ -2819,6 +2844,20 @@ def make_server(manager: Workbench, port: int = 8765):
                 elif re.fullmatch(r'/api/tasks/[a-f0-9]{32}/platform-cases',self.path):
                     async def platform_case_action():return manager.create_platform_case(self.path.split('/')[3],body)
                     result=manager.call(platform_case_action())
+                elif self.path=='/api/platform-reports/settings':
+                    from .platform_report import save_settings
+                    result=save_settings(manager.db,body if isinstance(body,dict) else {})
+                elif re.fullmatch(r'/api/platform-reports/\d{4}-\d{2}-\d{2}/(boss|liepin)/(generate|send)',self.path):
+                    # 管理员手动：重新生成这一份，或（重新）发送这一份（不看自动发送开关，收件人取设置）。
+                    from datetime import date as _date
+                    from .platform_report import deliver, generate as pr_generate, settings as pr_settings
+                    _,_,_,day,platform,verb=self.path.split('/')
+                    report=pr_generate(manager,_date.fromisoformat(day),platform)
+                    if verb=='send':
+                        if not pr_settings(manager.db)['recipient']:raise ValueError('请先设置收件邮箱')
+                        report['delivery']=None;manager.db.put('platform_report',report['id'],report)
+                        result={'delivery':deliver(manager,report)}
+                    else:result={'id':report['id'],'level':report['behaviour']['level']}
                 elif self.path=='/api/platform-probe':
                     # 11-30 猎聘外联演练 Task 1：只读采集管理员手动打开的猎聘页面结构；任务或执行器在运行、浏览器没开时 409。
                     from .liepin_probe import ProbeUnavailable, blocker, probe
@@ -2918,6 +2957,10 @@ def make_server(manager: Workbench, port: int = 8765):
                     result=answer_question(manager.cases.load(self.path.split('/')[3]),question)
                 elif re.fullmatch(r"/api/cases/[a-f0-9]{32}/config", self.path):
                     result = manager.call(manager.configure_case(self.path.split('/')[3],body))
+                elif re.fullmatch(r"/api/cases/[a-f0-9]{32}/must-haves", self.path):
+                    # 12-07：还没纳入验证后发布任务的岗位，在岗位页直接保存必须项（加入任务时随快照一起验收）。
+                    from .job_config import save_must_haves
+                    result=save_must_haves(manager.cases,manager.cases.load(self.path.split('/')[3]),body)
                 elif re.fullmatch(r"/api/cases/[a-f0-9]{32}/autonomy", self.path):
                     result = manager.call(manager.autonomy(self.path.split('/')[3],body))
                 elif re.fullmatch(r"/api/runs/[a-f0-9]{32}/action", self.path):

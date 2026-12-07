@@ -496,7 +496,11 @@ def manual_hold(store, day=None, *, cases=None):
 # 待核实（没有采到真实页面）：“我发起的”下的行结构与行上时间写法、会话头部称呼写法、消息时间提示写法；摸底若发现会话头部“简历详情”带简历标识，应改用它做更强的对应。
 MATCH_SLACK = 120          # 消息时间早于记录的参考时间超过这么多秒就不是这条记录发出的（两边时钟的误差）
 SYSTEM_WINDOW = 900        # 系统发出的首聊：消息时间不晚于占位后这么多秒
-CONDITIONS = ('surname', 'job', 'first_message', 'greeting', 'time_unreadable', 'time')
+CONDITIONS = ('surname', 'job', 'first_message', 'greeting', 'time_unreadable', 'time', 'profile')
+# 12-07 现场：同一岗位几分钟内先后给两位同姓的人打招呼，同一句招呼语在“我发起的”里分不清（判 ambiguous 后不再打开）。
+# 防止：本岗位还有 SURNAME_WAIT_SECONDS 内发出、还没对上的同姓招呼时先不联系同姓的人（surname_pending）；补救：分不清时再比会话头部的年龄、工作年限、学历（traits，只在本机比，不进模型）。
+SURNAME_WAIT_SECONDS = 6 * 3600
+_EDU = ('博士', '硕士', '本科', '大专', '中专', '高中')
 TZ = ZoneInfo('Asia/Shanghai')
 _DAY_WORDS = {'今天': 0, '昨天': 1, '前天': 2}
 _CLOCK = re.compile(r'^(今天|昨天|前天)?\s*(?:(\d{1,2})[:：](\d{2}))?$')
@@ -528,6 +532,43 @@ def shown_time(text, now=None):
         if found.group(4) is None:return day.timestamp(), 86400
         return day.replace(hour=int(found.group(4)), minute=int(found.group(5))).timestamp(), 60
     except ValueError:return None
+
+
+def traits(source):
+    """会话头部（['北京', '45岁', '本科', '工作21年']）或候选人资料摘要（'41岁 工作19年 本科 石家庄 …'）里的年龄、工作年限、学历；读不到的项不给。"""
+    text = ' '.join(source) if isinstance(source, (list, tuple)) else str(source or '')
+    out = {}
+    age = re.search(r'(\d{2})岁', text);years = re.search(r'工作(\d{1,2})年', text);edu = next((e for e in _EDU if e in text), None)
+    if age:out['age'] = int(age.group(1))
+    if years:out['years'] = int(years.group(1))
+    if edu:out['edu'] = edu
+    return out
+
+
+def _traits_differ(head, own):
+    """两边都读到的项里有明显不同（年龄、工作年限差 2 以上，学历不同）；生日、跨年差 1 不算。只有一边有的项不比。"""
+    return any(k in head and k in own and abs(head[k] - own[k]) > 1 for k in ('age', 'years')) or ('edu' in head and 'edu' in own and head['edu'] != own['edu'])
+
+
+def surname_pending(case, label, now=None):
+    """本岗位是否还有 SURNAME_WAIT_SECONDS 内发出、还没在会话里对上的同姓首聊记录（有就先不联系这位同姓的人，等前一条对上）。"""
+    now = time.time() if now is None else now;name = surname(label)
+    return bool(name) and any(surname((p.get('profile') or {}).get('platform_label')) == name and now - reference_at(m) <= SURNAME_WAIT_SECONDS for p, m in unreconciled(case, now))
+
+
+def reopen_ambiguous(case):
+    """12-07 起分不清时还比会话头部：把以前判 ambiguous 的记录从“核对过”里拿掉一次（只按岗位审计里程序写的 ambiguous 结论），下一轮重新打开核对。只做一次。
+    返回是否改了岗位（调用方保存）。"""
+    if case.get('ambiguous_reopened'):return False
+    checked = case.get('first_contact_checked') or {}
+    for entry in case.get('audit') or []:
+        details = entry.get('details') or {}
+        if entry.get('kind') != 'first_contact_checked' or details.get('result') != 'ambiguous':continue
+        chat_id, ids = details.get('chat_id'), set(details.get('message_ids') or [])
+        if chat_id in checked:checked[chat_id] = [mid for mid in checked[chat_id] if mid not in ids]
+    if checked:case['first_contact_checked'] = {k: v for k, v in checked.items() if v}
+    case['ambiguous_reopened'] = 1
+    return True
 
 
 def surname(label):
@@ -657,6 +698,8 @@ def _failed(case, person, message, snapshot, now):
     seen = shown_time(snapshot.get('first_time'), now);at = reference_at(message)
     if not seen:return 'time_unreadable'  # 12-02 终审 C1：读不出的时间不放过（match_conversation 先按没法核对重试）
     if seen[0] + seen[1] < at - MATCH_SLACK or not message.get('admin_pending_at') and seen[0] > at + SYSTEM_WINDOW:return 'time'
+    # 12-07：会话头部的年龄、工作年限、学历与本机资料摘要明显不同就不是这一位（头部读不出、资料里没有的项不比）。
+    if _traits_differ(traits(snapshot.get('header_info')), traits((person.get('profile') or {}).get('summary'))):return 'profile'
     return None
 
 

@@ -1427,10 +1427,12 @@ def test_run_entry_respects_the_window_ceiling_and_the_duty_rest(manager,monkeyp
     monkeypatch.setattr(tp,'BOSS_WINDOW_CEILING',{**tp.BOSS_WINDOW_CEILING_DEFAULT,'weekdays':[]})
     with pytest.raises(ValueError,match='执行时段'):manager.call(manager.create(body))
     assert manager.boss_run_blocker('login') is None and manager.boss_run_blocker('browser_open') is None
+    # 12-06 管理员：岗位维护的代办运行（读职位列表、绑定、读 JD）任何时候都可以，不受执行时段上限；冷静期、休息照旧拦（休息见下）。
+    assert manager.boss_run_blocker('boss_errand') is None and manager.run_blocker('liepin_errand',platform='liepin') is None
     monkeypatch.setattr(tp,'BOSS_WINDOW_CEILING',{'enabled':False})
     manager.db.put(ae.DUTY,ae.BOSS_ENV,{'id':ae.BOSS_ENV,'work_started_at':None,'last_active_at':time.time(),'rest_until':time.time()+600})
     with pytest.raises(ValueError,match='休息'):manager.call(manager.create(body))
-    assert not manager.jobs and manager.boss_run_blocker('login') is None
+    assert not manager.jobs and manager.boss_run_blocker('login') is None and manager.boss_run_blocker('boss_errand')[0]=='resting'
 
 
 def test_every_hard_notice_refreshes_an_account_level_cooldown_record(manager,monkeypatch):
@@ -2480,13 +2482,16 @@ def test_liepin_errand_refused_outside_the_window_leaves_the_request_pending(man
     # 11-29 Task 9b 裁定 R3：账号级闸（时段、冷静期、休息、页面预算）拦下时不起运行、不碰页面；记录保持排队，写明原因给界面看。
     from cloakup import browser_errands, task_policy
     manager.attention_monitor_future.cancel()
-    # 11-30 猎聘改用自己的上限（liepin_window_status）。
+    # 12-06 管理员：岗位维护不受执行时段限制，这里改用执行器休息（同样是账号级闸）核对“拦下时保持排队并写明原因”。
+    import cloakup.account_execution as ae
+    from cloakup.liepin_adapter import LIEPIN
     monkeypatch.setattr(task_policy,'liepin_window_status',lambda schedule,now=None:{'allowed':False,'reason':task_policy.LIEPIN_WINDOW_REASON,'next_at':None})
+    manager.db.put(ae.DUTY,LIEPIN.environment_id,{'id':LIEPIN.environment_id,'work_started_at':None,'last_active_at':time.time(),'rest_until':time.time()+600})
     record=manager.call(browser_errands.request_refresh(manager,{'platform':'liepin'}))
     assert not manager.jobs and record['status']=='pending' and '没有在 猎聘 上执行' in record['waiting']['reason']
     with pytest.raises(ValueError,match='没有在 猎聘 上执行'):manager.call(manager.create({'mode':'liepin_errand','params':{}}))
     view=browser_errands.view(manager,platform='liepin')
-    assert view['pending'][0]['id']==record['id'] and '执行时段' in view['pending'][0]['waiting']
+    assert view['pending'][0]['id']==record['id'] and '休息' in view['pending'][0]['waiting']
 
 
 def test_state_carries_only_recent_audit_and_audit_loads_per_candidate(manager):

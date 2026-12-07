@@ -29,6 +29,7 @@
   - 岗位还没加入已发布任务：菜单“岗位” → 点岗位名 → 改完“保存配置”。
   - 已加入任务：岗位页只读，点提示里的“去修改”，或菜单“任务” → 打开任务 → “岗位与事实” → “编辑岗位资料与寻访配置”。保存会生成草案并验收，通过后发布生效。
 - **维护必须项**：菜单“任务” → 打开任务 → “岗位与事实” → 岗位的“必须项”：可直接增改，或“录入客户反馈”让模型拆条（`POST /api/tasks/<id>/must-haves/split`，只预览）→ 确认后保存（`POST /api/tasks/<id>/jobs`，`action=must_haves`）。先过本岗位隔离验收，在安全点生效，不中断任务。岗位页只读显示清单与近 7 天初筛统计，点“去修改”回到这里。初筛代码在 `screening.py`。
+- **加入岗位（BOSS、猎聘同一逻辑，12-07）**：任务概览的“岗位与首聊额度”（`taskJobsPanel`）里“验收并加入”，下拉只列本任务平台、不属于其他任务的岗位；猎聘任务概览下面另有“猎聘岗位与职位绑定”（`readonlyJobsPanel`）：用职位建岗位（不直接并入任务）、绑定职位（读 JD、生成必须项草稿）。岗位还没纳入验证后发布的任务时，必须项在岗位页直接核对保存（`POST /api/cases/<id>/must-haves`，`job_config.save_must_haves`），加入时随岗位快照一起验收。
 - **猎聘搜索条件**（12-04）：岗位页猎聘岗位的“猎聘搜索条件”（`searchPresetPanel`，`agents.js`）：固定工作年限（总工龄）、学历、职位名称、关键词、活跃度，加补充说明；保存＝`POST /api/tasks/<id>/jobs`（`action=search_preset`），不验收、执行器安全点生效，存岗位 `job_sourcing.search_preset`（不进发布快照）。定条件时固定条件覆盖模型给的同名字段（`liepin_search_plan.checked_preset`／`plan_search`）；最近几次实际条件取自 `search_plan` 审计（状态里的 `search_recent`）。
 - **看日报**：文件 `data/reports/<日期>.md`；接口 `GET /api/daily-reports`（列表）、`GET /api/daily-reports/<日期>.md`（原文）、`POST /api/daily-reports/<日期>`（重算某天）。代码在 `daily_report.py`。工作台页面里还没有日报入口。
 - **环境检查**：菜单“执行环境” → “健康检查”页签 → “快速测试”／“重试未通过项”（`POST /api/preflight`）。也可以 `curl 127.0.0.1:8766/api/health` 看服务和数据库。

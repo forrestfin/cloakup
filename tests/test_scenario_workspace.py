@@ -257,10 +257,10 @@ if(!/第 2 条 <span class="meta">来自 JD，待确认<\/span>/.test(html))thro
 if(/第 1 条 <span class="meta">来自 JD/.test(html))throw Error('existing row marked as draft');
 if(!html.includes('>保存</button>')||html.includes('保存并验收'))throw Error('liepin save is direct, no isolation wording');
 if(!mustHavePanel(bst,bs).includes('data-mh-edit'))throw Error('boss panel broken');
-// 岗位页：猎聘岗位在所在任务的编辑框里核对；还没加入任务时只列草稿和“重读 JD”。
+// 岗位页：猎聘岗位在所在任务的编辑框里核对；12-07 起还没加入任务时也能在岗位页直接编辑保存（加入时随岗位一起验收），不出“录入客户反馈”（要任务）。
 if(!platformMustHaves(lp).includes('data-mh-save'))throw Error('case page has no editor for a liepin job in a task');
 const loose={...lp,id:'c-free'};const free=platformMustHaves(loose);
-if(!free.includes('来自 JD，待确认')||!free.includes('data-jd-reread="c-free"')||free.includes('data-mh-edit'))throw Error('loose liepin job: '+free);
+if(!free.includes('来自 JD，待确认')||!free.includes('data-jd-reread="c-free"')||!free.includes('data-mh-edit')||!free.includes('岗位还没加入任务')||free.includes('data-mh-feedback'))throw Error('loose liepin job: '+free);
 ui.mustHaveEdit=null;
 // fix round 1 Minor 6：猎聘删除确认不说“先验收”，BOSS 照旧。
 const asked=[];globalThis.confirm=t=>{asked.push(t);return false;};

@@ -1068,6 +1068,8 @@ async def sync_and_follow(manager,job,session,case):
     FM=_first_contact_matcher(P) if P.writes_enabled else None
     rows=await P.chat.open_menu(session,initiated=True) if FM and FM.wants_initiated(store.list(),P.outreach_enabled) else await P.chat.open_menu(session)
     if FM:
+        # 12-07：以前判 ambiguous 的记录重新打开核对一次（之后分不清时还比会话头部）。
+        if FM.reopen_ambiguous(case):store.save(case);case=store.load(case['id'])
         # 复核修复第 2 轮：每条未对上记录“还欠结果的行”存在岗位上；只在真读了“我发起的”的轮次更新（缺席满 3 次的记为 gone）。
         rows=FM.flag_rows(case,rows);changed,gone=FM.note_owed(case,rows)
         if changed:store.save(case)
@@ -1346,6 +1348,7 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
     12-02 猎聘第 3b 批 Task 5：猎聘人工阶段（liepin_contact.LIEPIN_FIRST_CONTACT_AUTO=False）Harness 决定联系后不点任何按钮，记一条 admin_pending 的首聊记录、关详情，
     返回 'handed_to_admin'（执行器按 'blocked' 处理，人工阶段之后不再开批）；自动阶段走 liepin_contact 的开聊页面动作。BOSS 不走这些分支。"""
     store=manager.cases;P=adapter_of(session);ekw=_env_kw(P.environment_id);db=getattr(manager,'db',None)
+    FM=_first_contact_matcher(P) if P.writes_enabled else None  # 12-07：同姓的招呼还没对上时先不联系同姓的人
     LC=None
     if P.platform=='liepin':from . import liepin_contact as LC
     manual=LC is not None and not LC.LIEPIN_FIRST_CONTACT_AUTO
@@ -1503,6 +1506,8 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
         case=store.load(case['id']);cid=P.candidate_prefix+card['geek_id']
         c=case['candidates'].get(cid)
         if any(card.get('platform_label','').startswith(h['prefix']) for h in case.get('identity_holds',[]) if h.get('prefix')):skip(cid,'身份暂缓中');continue
+        # 12-07 现场：同一岗位先后给同姓的人打招呼，“我发起的”里分不清是哪一条。本岗位还有同姓的招呼没对上时先不联系这一位，等前一条对上。
+        if FM and FM.surname_pending(case,card.get('platform_label')):skip(cid,'同姓的招呼还没对上，先等一轮');continue
         if card.get('contact_label')!='打招呼':skip(cid,'已沟通或不可联系');continue
         if '暂不考虑' in card.get('availability',''):skip(cid,'求职状态暂不考虑');continue
         if c and (c['status'] in TERMINAL or c.get('conversation') or any(m['status'] in ('sending','sent','delivery_unknown')+FIRST_CONTACT_SETTLED for m in c['outbox'])):skip(cid,'已有沟通记录');continue
@@ -2689,6 +2694,8 @@ async def run_account_executor(manager,job,session):
                               else f'今天的页面操作已达上限（{budget["day_used"]}/{budget["day_limit"]}），今天不再操作页面，任务保持运行，下一个执行时段开始后自动继续，没处理完的来信顺延到那时；已生成待办，过了今天自动关闭，暂不需要处理' if stage=='action_budget_day'
                               else '任务等待允许的执行时段或规划完成；保留登录资料，不操作网站')
                 manager.persist(job)
+            # 12-06 管理员：执行时段外等待时，排队的岗位维护代办（读职位列表、绑定、读 JD）照样在这个安全点做；休息、预算用完时不做。
+            if stage=='outside_window':await browser_errands.maintenance_at_safe_point(manager,job,session)
             await asyncio.sleep(1)
             continue
         # 连续运行满约 50 分钟：定下休息，本轮不再碰页面，回到上面等。
@@ -2743,7 +2750,9 @@ async def run_account_executor(manager,job,session):
                 # 11-29 猎聘第 2 批：只读接入的平台每个岗位都按恢复轮次收件，强制只读，连同意接收简历也不做。
                 with recovery_pass(job['params'],bool(recovery) or first or not P.writes_enabled,accept_inbound=P.writes_enabled):
                     count=await sync_and_follow(manager,job,session,case)
-                if recovery and count<1:
+                # 12-06 现场：恢复记录里没有具体待核的会话（失败时没带会话编号），12-04 起恢复轮一个会话都不打开；这时沟通列表正常读完就算通过，
+                # 不再因为“没打开过会话”判失败、第 3 次暂停整个任务。有具体待核会话时照旧要实际核验证据（目标缺失由 sync_and_follow 自己抛出）。
+                if recovery and count<1 and (recovery.get('failures') or [])[:1]:
                     raise ChatSelectionUnavailable('恢复后仍缺少实际会话核验证据',stage='recover_verify',reason='target_unverified')
                 selection_recovered(manager,job,cid)
                 if first:

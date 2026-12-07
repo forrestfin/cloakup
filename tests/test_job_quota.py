@@ -239,8 +239,9 @@ def test_window_hours_count_only_time_inside_the_boss_ceiling(monkeypatch):
     from cloakup import task_policy as tp
     monkeypatch.setattr(tp, 'BOSS_WINDOW_CEILING', tp.BOSS_WINDOW_CEILING_DEFAULT)
     schedule = {'enabled': True, 'timezone': 'Asia/Shanghai', 'weekdays': [0, 1, 2, 3, 4, 5, 6], 'windows': [{'start': '09:00', 'end': '12:00'}, {'start': '13:30', 'end': '23:30'}]}
-    assert jq.window_hours(schedule, _local('2026-11-27 09:10')) == 7 and jq.window_hours(schedule, _local('2026-11-28 10:00')) == 0
-    assert jq.window_hours({**schedule, 'windows': [{'start': '15:00', 'end': '20:00'}]}, _local('2026-11-27 09:10')) == 3
+    # 12-05 起上限每天 9:30–12:00、13:30–20:00：交集 9 小时，周末同样 9 小时。
+    assert jq.window_hours(schedule, _local('2026-11-27 09:10')) == 9 and jq.window_hours(schedule, _local('2026-11-28 10:00')) == 9
+    assert jq.window_hours({**schedule, 'windows': [{'start': '15:00', 'end': '21:00'}]}, _local('2026-11-27 09:10')) == 5
 
 
 def test_liepin_profile_views_do_not_use_the_boss_daily_view_cap():

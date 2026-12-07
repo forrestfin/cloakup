@@ -32,6 +32,13 @@ LIST_ID = 'boss'
 KINDS = {'job_list': '读取 BOSS 岗位列表', 'job_bind': '绑定岗位', 'jd_read': '读取职位 JD', 'outreach_rehearsal': '首聊演练'}
 # 只读接入的平台只做这几类：都只读页面、写本地。
 READ_KINDS = {'job_list', 'job_bind', 'jd_read'}
+# 12-06 管理员：加入岗位（读职位列表、绑定职位、读 JD）非常低频、由管理员发起、属于维护，任何时候都可以做，不受执行时段限制；
+# 冷静期、未确认的风险提示与页面问题暂停、执行器休息、页面操作预算照旧拦。首聊演练不是维护，仍只在执行时段内做。
+MAINTENANCE_KINDS = set(READ_KINDS)
+
+
+def _maintenance(kinds):
+    return kinds is not None and set(kinds) <= MAINTENANCE_KINDS
 # 11-30 猎聘外联演练 Task 6：首聊演练（搜索、打开详情、初筛、Harness 决定，停在发送前）。不在 READ_KINDS 里：只由该平台执行器在安全点做（rehearsal_at_safe_point，
 # 一轮最多一条），直接代办运行（run_direct）从不做；执行器没在跑时保持排队并写明原因，不另起运行。
 REHEARSAL = 'outreach_rehearsal'
@@ -176,7 +183,9 @@ def _route(manager, platform='boss'):
         if owner.get('mode') == _errand_mode(platform):return 'queued'
         raise ValueError('浏览器正被其他操作占用，等它结束后再读取或绑定岗位')
     if owner is None:
-        if not window_open(manager):raise ValueError(closed_text(manager)+'，不操作网站；请在执行时段内再读取或绑定岗位')
+        # 12-06：岗位维护不受执行时段限制；冷静期照旧不操作网站。
+        from .access import cooldown_end
+        if cooldown_end(manager.db):raise ValueError(closed_text(manager)+'，不操作网站')
         return 'direct'
     if owner.get('account_runner'):return 'executor'
     if owner.get('mode') == 'boss_errand':return 'queued'
@@ -409,10 +418,10 @@ def closed_text(manager, platform='boss'):
     from .access import cooldown_end, cooldown_text
     if platform == 'boss':
         end = cooldown_end(manager.db)
-        return cooldown_text(end) if end else '当前不在任务执行时段（BOSS 任务另受系统上限约束：工作日 9:30–12:00、13:30–18:00）'
+        return cooldown_text(end) if end else '当前不在任务执行时段（BOSS 任务另受系统上限约束：'+__import__('cloakup.task_policy',fromlist=['x']).CEILING_TEXT+'）'
     from .sourcing_platform import adapter_for
     label = adapter_for(platform).label or platform;end = cooldown_end(manager.db, platform=platform)
-    return cooldown_text(end, label) if end else f'当前不在任务执行时段（{label} 任务同样受系统上限约束：工作日 9:30–12:00、13:30–18:00）'
+    return cooldown_text(end, label) if end else f'当前不在任务执行时段（{label} 任务同样受系统上限约束：'+__import__('cloakup.task_policy',fromlist=['x']).CEILING_TEXT+'）'
 
 
 def window_open(manager, now=None, platform='boss'):
@@ -709,7 +718,7 @@ async def _at_safe_point(manager, job, session, kinds=None, ids=None):
     platform = session_platform(session);queued = [r for r in _queue(db, platform) if kinds is None or r['kind'] in kinds]
     if not queued:return []
     if job.get('manual_takeover') or job.get('pause_requested'):return []
-    if not window_open(manager, platform=platform):
+    if not (_maintenance(kinds) and not _cooling(manager, platform)) and not window_open(manager, platform=platform):
         # 11-29 猎聘第 2 批终审 Important 3：BOSS 以外平台记下没做的原因（本平台冷静期或时段外），界面和等待超时待办能看到；原因没变不重复写。
         if platform != 'boss':
             reason = closed_text(manager, platform) + '；代办保持排队'
@@ -730,13 +739,24 @@ async def _at_safe_point(manager, job, session, kinds=None, ids=None):
         return await run_pending(manager, job, session, limit=1, actor='executor', kinds=kinds, ids=ids)
 
 
+def _cooling(manager, platform):
+    from .access import cooldown_end
+    return cooldown_end(manager.db) if platform == 'boss' else cooldown_end(manager.db, platform=platform)
+
+
+async def maintenance_at_safe_point(manager, job, session):
+    """12-06：执行器在执行时段外等待时调用，只做岗位维护代办（MAINTENANCE_KINDS）；其余闸同 _at_safe_point。"""
+    return await _at_safe_point(manager, job, session, kinds=MAINTENANCE_KINDS)
+
+
 async def run_direct(manager, job, session):
     """执行器未运行时的一次 BOSS 操作：只做开始时已排队的代办，且最多 DIRECT_BINDS 个绑定；时段外不操作网站。"""
     settle(manager)
     from .sourcing_platform import platform_of as session_platform
     if session_platform(session) != 'boss':return await _run_direct_platform(manager, job, session, session_platform(session))
     snapshot = [r['id'] for r in _queue(manager.db, 'boss')];job['errand_snapshot'] = snapshot
-    if not window_open(manager):
+    maintenance = _maintenance({r['kind'] for r in _queue(manager.db, 'boss') if r['id'] in snapshot}) and not _cooling(manager, 'boss')  # 12-06：岗位维护不受时段限制
+    if not maintenance and not window_open(manager):
         return {'status': 'succeeded', 'summary': closed_text(manager) + '，未操作网站；' + str(len(snapshot)) + ' 条代办保持排队。', 'errand_ids': []}
     if budget_exhausted(manager, session):
         return {'status': 'succeeded', 'summary': ('本小时的整页跳转（打开、刷新页面）已达上限或剩下不到 ' + str(NAVIGATE_HEADROOM) + ' 次' if budget_exhausted(manager, session) == 'navigate' else ('今天' if budget_exhausted(manager, session) == 'day' else '本小时') + '的页面操作已达上限或剩下不到 ' + str(ACTION_HEADROOM) + ' 次') + '，未操作网站；' + str(len(snapshot)) + ' 条代办保持排队，预算恢复后执行器在安全点处理。', 'errand_ids': []}
@@ -777,7 +797,7 @@ async def after_run(manager, job):
         return await _dispatch(manager, 'direct', late, platform)
     late = [r for r in _queue(manager.db, 'boss') if r['id'] not in job['errand_snapshot']]  # 其他平台的代办由该平台执行器做，不为它起 BOSS 运行
     from .sourcing_platform import busy_on
-    if not late or busy_on(manager, 'boss') or not window_open(manager):return None  # 终审 Minor 8：只看 BOSS 的运行，猎聘执行器在跑不挡
+    if not late or busy_on(manager, 'boss') or not ((_maintenance({r['kind'] for r in late}) and not _cooling(manager, 'boss')) or window_open(manager)):return None  # 终审 Minor 8：只看 BOSS 的运行，猎聘执行器在跑不挡；12-06 岗位维护不受时段限制
     try:return await manager.create({'mode': 'boss_errand', 'params': {}})
     except ValueError as exc:
         log('state', type='browser_errand', step='follow_up_skipped', actor='system', reason=str(exc)[:200]);return None

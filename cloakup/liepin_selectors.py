@@ -63,6 +63,8 @@ REGISTRY = {
     'chat.container': {'selector': '.im-ui-chat-container', 'page': 'chat', 'use': 'send', 'label': '会话区（会话头部身份核验用）', 'invariants': {}},
     'chat.header': {'selector': '.im-ui-pro-chat-header', 'page': 'chat', 'use': 'send', 'label': '会话头部', 'invariants': {}},
     'chat.header_name': {'selector': '.im-ui-pro-chat-header .im-ui-pro-chat-header-name', 'page': 'chat', 'use': 'send', 'label': '会话头部的收件人称呼', 'invariants': {}},
+    # 12-07 采集：头部基本信息里的城市、年龄、学历、工作年限（四段文字）。只在本机与首聊记录的资料摘要比对，分不清同姓的人时用。
+    'chat.header_user_info': {'selector': '.im-ui-pro-chat-header .im-ui-pro-chat-header-user-info .im-ui-pro-chat-header-text', 'page': 'chat', 'use': 'read', 'label': '会话头部的城市、年龄、学历、工作年限', 'invariants': {}},
     'chat.header_job': {'selector': '.im-ui-pro-chat-header .im-ui-pro-chat-header-job-content a.im-ui-pro-chat-header-job-title > span', 'page': 'chat', 'use': 'send', 'label': '会话头部的沟通职位（以此为准）', 'invariants': {}},
     # 右侧面板 .im-ui-pro-slide 里也有“沟通职位:”字样（没点开会话时就在），读取限定在头部和消息列表内。
     'chat.system_job': {'selector': '.im-ui-chat-list .im-ui-system-tip:not(.format-time) > a', 'page': 'chat', 'use': 'read', 'label': '消息列表里“沟通职位：”系统提示的职位链接（核对用）', 'invariants': {}},
@@ -80,7 +82,10 @@ REGISTRY = {
     'chat.message_readed': {'selector': '.im-ui-message-item .im-ui-message-item-opposite-readed', 'page': 'chat', 'use': 'read', 'label': '对方已读的单条消息状态', 'invariants': {}},
     'chat.actions': {'selector': '.im-ui-chat-input .chatwin-action .im-ui-action-button', 'page': 'chat', 'use': 'send', 'label': '会话工具栏按钮（索要简历、索要手机等；不点）', 'invariants': {}},
     # 12-01 第 3a 批 Task 5：工具栏“索要简历”按钮，只读是否唯一可点（liepin_requests.inspect）；人工阶段由管理员亲手点，系统不点击（不标 click）。
-    'chat.ask_resume': {'selector': '.im-ui-chat-input .action-resume', 'page': 'chat', 'use': 'read', 'label': '索要简历按钮（只读是否唯一可点；人工阶段系统不点击）', 'invariants': {'max': 1}},
+    'chat.ask_resume': {'selector': '.im-ui-chat-input .action-resume', 'page': 'chat', 'use': 'read', 'label': '索要简历按钮（唯一且可点才点；12-07 起自动阶段由系统点一次，点后加上 im-ui-action-button-disabled；只由 liepin_requests 自己核对后点，不进沟通页通用点击名单）', 'invariants': {'max': 1}},
+    # 12-07 现场：点要简历按钮后弹出确认框（标题“确定向对方…简历吗？”，〔取消〕〔确定〕）。只由 liepin_requests 核对标题后点“确定”。
+    'chat.ask_resume_confirm': {'selector': '.ant-im-modal-confirm', 'page': 'chat', 'use': 'read', 'label': '要简历的确认框（唯一、标题对得上才处理）', 'invariants': {'max': 1}},
+    'chat.ask_resume_confirm_ok': {'selector': '.ant-im-modal-confirm .ant-im-modal-confirm-btns .ant-im-btn-primary', 'page': 'chat', 'use': 'read', 'label': '要简历确认框里的“确定”（唯一才点；只由 liepin_requests 点）', 'invariants': {'max': 1}},
     'chat.editor': {'selector': '.im-ui-input-content textarea.im-ui-textarea', 'page': 'chat', 'use': 'send', 'click': True, 'label': '会话输入框（发送前必须唯一且为空）', 'invariants': {'max': 1}},
     'chat.send': {'selector': 'button.im-ui-basic-send-btn', 'page': 'chat', 'use': 'send', 'click': True, 'label': '发送按钮（无输入时 disabled；必须唯一）', 'invariants': {'max': 1}},
     # ---- 沟通页：永不点击（12-01 第 3a 批全局约束；写入、付费或泄露联系方式）----

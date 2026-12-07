@@ -53,7 +53,8 @@ SYSTEM = (
     '只依据这些岗位资料定条件，不添加资料里没有的要求；优先体现必须项。'
     '条件要适度收窄，目标是结果在几十到几百人之间：history 里结果过多就收紧（加关键词、限定目前职位或年限），'
     '结果为零或过少就放宽（减少关键词、改为包含任意关键词、去掉次要限制）。'
-    'history 可能包含本岗位以往几批的搜索，按时间先后排列；capped 为 true 表示页面只显示“3000+”、实际人数不知道，必须明显收紧，不要重复同样或更宽的条件；'
+    'history 可能包含本岗位以往几批的搜索，按时间先后排列；reviewed 是这次搜索后打开资料审阅的人数，rejected_by 是各条必须项（按 must_haves 的序号，从 1 起）各筛掉了几个人：'
+    '哪条必须项筛掉的人最多，就优先用条件去体现那一条；capped 为 true 表示页面只显示“3000+”、实际人数不知道，必须明显收紧，不要重复同样或更宽的条件；'
     'skipped 是页面上没能用上的条件，不要指望它们收窄。unsupported 列出的字段页面暂时填不了，一律填 null。'
     '收紧的手段：关键词改为包含全部关键词并选两三个最能体现必须项的词，职位名称限定为目前，补上年限、学历，必要时加活跃度。'
     '关键词、职位名称、公司名称每项最多 5 个词，每个词不超过 20 字；不确定的字段填 null 或空列表。'
@@ -120,8 +121,89 @@ def _history(history) -> list[dict]:
         except ScreeningUnavailable: continue
         fields = set(SEARCH_SCHEMA['properties']) | {'titles_scope', 'companies_scope', 'keywords_mode'}
         skipped = [x for x in item.get('skipped') or [] if isinstance(x, str) and x in fields]  # 只送条件名
-        out.append({'conditions': conditions, 'total': total, 'passed': passed, 'capped': total >= CAPPED_TOTAL, 'skipped': skipped})
+        entry = {'conditions': conditions, 'total': total, 'passed': passed, 'capped': total >= CAPPED_TOTAL, 'skipped': skipped}
+        # 12-04：正式批次另带审阅数与各条必须项筛掉的人数（只有计数，键是必须项序号）
+        if type(item.get('reviewed')) is int and item['reviewed'] >= 0:entry['reviewed'] = item['reviewed']
+        rejected = item.get('rejected_by')
+        if isinstance(rejected, dict):entry['rejected_by'] = {str(k): v for k, v in rejected.items() if str(k).isdigit() and type(v) is int and v > 0}
+        out.append(entry)
     return out[-HISTORY_LIMIT:]
+
+
+# 12-04 管理员“统一的找人收窄方案”（所有猎聘岗位通用，不写任何岗位词）：
+# 1. 正式批次的搜索（search_run 审计）带上这次搜索之后、下一次搜索之前的初筛审阅数、通过数、各条必须项筛掉的人数（run_history）；
+# 2. 最近连续 n 次结果 3000+：代码按 LADDER 的前 n 步收紧；连续 n 次少于 MIN_RESULTS：按 LOOSEN 的前 n 步放宽（adjust）；管理员固定的字段不动；
+# 3. 上一次搜索结果在 MIN_RESULTS～GOOD_MAX 之间、审阅至少 2 人且通过过半：下一批直接沿用这组条件，不问模型（reusable）。
+MIN_RESULTS = 50
+GOOD_MAX = 500
+LADDER = ('titles_current', 'keywords_all', 'active_recent', 'years_up')
+LOOSEN = ('active_off', 'keywords_any', 'titles_all')
+# 找人页“活跃度”里表示近期活跃的选项文字；页面选项核实前为 None，收紧时跳过这一步（12-04 下午填“活跃”“近一周活跃”都没对上）。
+ACTIVE_RECENT = None
+YEARS_FLOOR = {'1-3年': 1, '3-5年': 3, '5-10年': 5, '10年以上': 10}
+YEARS_STEP, YEARS_CEILING = 2, 30
+
+
+def run_history(case) -> list[dict]:
+    """本岗位以往的正式搜索（search_run 审计，按时间先后）：条件、结果数、没用上的条件，加上这次搜索之后到下一次搜索之前
+    初筛的审阅数、通过数、各条必须项（按 must_haves 序号）筛掉的人数。只取程序写的审计与候选人初筛结论里的计数，不取候选人资料。"""
+    runs = [a for a in case.get('audit') or [] if a.get('kind') == 'search_run' and isinstance(a.get('at'), (int, float))]
+    order = {str(v.get('id')): str(i + 1) for i, v in enumerate((case.get('job_sourcing') or {}).get('must_haves') or [])}
+    verdicts = [(p.get('screening') or {}) for p in (case.get('candidates') or {}).values() if isinstance(p.get('screening'), dict)]
+    out = []
+    for i, run in enumerate(runs):
+        start, end = run['at'], runs[i + 1]['at'] if i + 1 < len(runs) else float('inf')
+        seen = [v for v in verdicts if isinstance(v.get('at'), (int, float)) and start <= v['at'] < end]
+        rejected = {}
+        for v in seen:
+            if v.get('outcome') != 'reject':continue
+            for item in v.get('items') or []:
+                key = order.get(str(item.get('id')))
+                if item.get('verdict') == 'unmet' and key:rejected[key] = rejected.get(key, 0) + 1
+        d = run.get('details') or {}
+        out.append({'conditions': d.get('conditions'), 'total': d.get('total'), 'passed': sum(1 for v in seen if v.get('outcome') != 'reject'),
+                    'reviewed': len(seen), 'rejected_by': rejected, 'skipped': list(d.get('skipped') or [])})
+    return out[-HISTORY_LIMIT:]
+
+
+def _tail(history, test):
+    n = 0
+    for item in reversed([h for h in history or [] if isinstance(h, dict) and type(h.get('total')) is int]):
+        if not test(item['total']):break
+        n += 1
+    return n
+
+
+def adjust(conditions, history, fixed=()) -> tuple[dict, list]:
+    """按最近几次搜索的结果数固定收紧或放宽（见上）。返回 (条件, 用上的步骤)。"""
+    out = json.loads(json.dumps(conditions));steps = []
+    capped, few = _tail(history, lambda t: t >= CAPPED_TOTAL), _tail(history, lambda t: t < MIN_RESULTS)
+    for step in LADDER[:capped]:
+        if step == 'titles_current' and 'titles' not in fixed and out['titles']['words'] and out['titles']['scope'] != 'current':out['titles'] = {**out['titles'], 'scope': 'current'}
+        elif step == 'keywords_all' and 'keywords' not in fixed and out['keywords']['words'] and out['keywords']['mode'] != 'all':out['keywords'] = {**out['keywords'], 'mode': 'all'}
+        elif step == 'active_recent' and 'active' not in fixed and ACTIVE_RECENT and out['active'] != ACTIVE_RECENT:out['active'] = ACTIVE_RECENT
+        elif step == 'years_up' and 'years' not in fixed:
+            years = out['years'];floor = years[0] if isinstance(years, list) else YEARS_FLOOR.get(years)
+            if floor is None:continue
+            out['years'] = [min(floor + YEARS_STEP, YEARS_CEILING), 50]
+        else:continue
+        steps.append(step)
+    for step in LOOSEN[:few]:
+        if step == 'active_off' and 'active' not in fixed and out['active']:out['active'] = None
+        elif step == 'keywords_any' and 'keywords' not in fixed and out['keywords']['words'] and out['keywords']['mode'] != 'any':out['keywords'] = {**out['keywords'], 'mode': 'any'}
+        elif step == 'titles_all' and 'titles' not in fixed and out['titles']['words'] and out['titles']['scope'] != 'all':out['titles'] = {**out['titles'], 'scope': 'all'}
+        else:continue
+        steps.append(step)
+    return checked(out), steps
+
+
+def reusable(case, history):
+    """上一次搜索效果好（结果在 MIN_RESULTS～GOOD_MAX、审阅至少 2 人且通过过半）就返回这组条件（叠上管理员现在的固定条件），否则 None。"""
+    last = (history or [None])[-1]
+    if not isinstance(last, dict) or type(last.get('total')) is not int or type(last.get('reviewed')) is not int:return None
+    if not MIN_RESULTS <= last['total'] <= GOOD_MAX or last['reviewed'] < 2 or last.get('passed', 0) * 2 <= last['reviewed']:return None
+    try: return checked({**last['conditions'], **_preset(case)['fixed']})
+    except (ScreeningUnavailable, TypeError): return None
 
 
 def build_payload(case: dict, history) -> dict:
@@ -157,19 +239,20 @@ async def plan_search(manager, case: dict, history: list[dict], *, llm=None) -> 
         log('model', type='liepin_search_plan', case_id=case.get('id'), result='invalid')
         raise ScreeningUnavailable('模型给出的搜索条件不合格，未使用') from None
     fixed = payload.get('fixed') or {}
+    result, steps = adjust(result, payload['history'], fixed=tuple(fixed))  # 12-04：结果太宽或太窄时按固定顺序收紧或放宽
     result = checked({**result, **fixed})  # 管理员定死的条件覆盖模型给的同名字段
-    log('model', type='liepin_search_plan', case_id=case.get('id'), result='ok', history=len(payload['history']), fixed=sorted(fixed))
+    log('model', type='liepin_search_plan', case_id=case.get('id'), result='ok', history=len(payload['history']), fixed=sorted(fixed), adjusted=steps)
     cases = getattr(manager, 'cases', None)
-    if cases is not None: cases.audit(case, 'search_plan', conditions=result, history=[{'total': h['total'], 'passed': h['passed']} for h in payload['history']], **({'fixed': sorted(fixed)} if fixed else {}))
+    if cases is not None: cases.audit(case, 'search_plan', conditions=result, history=[{'total': h['total'], 'passed': h['passed']} for h in payload['history']],
+                                      **({'fixed': sorted(fixed)} if fixed else {}), **({'adjusted': steps} if steps else {}))
     return result
 
 
 def recent_searches(case, limit=3) -> list[dict]:
-    """12-04 岗位页“猎聘搜索条件”的最近效果：最近 limit 次定下的条件（新的在前）与其中管理员固定的字段。只取 search_plan 审计。"""
-    out = []
-    for entry in reversed(case.get('audit') or []):
-        if entry.get('kind') != 'search_plan':continue
-        details = entry.get('details') or {}
-        out.append({'at': entry.get('at'), 'conditions': details.get('conditions'), 'fixed': list(details.get('fixed') or [])})
-        if len(out) >= limit:break
-    return out
+    """12-04 岗位页“猎聘搜索条件”的最近效果：最近 limit 次实际搜索（新的在前）的条件、结果数、是否沿用上一批，以及审阅、通过人数（run_history 口径）。
+    只取 search_run 审计与初筛结论里的计数。"""
+    runs = [a for a in case.get('audit') or [] if a.get('kind') == 'search_run' and isinstance(a.get('at'), (int, float))]
+    stats = run_history({**case, 'audit': runs[-HISTORY_LIMIT:]})
+    out = [{'at': run['at'], 'conditions': stat['conditions'], 'total': stat['total'], 'reused': bool((run.get('details') or {}).get('reused')),
+            'reviewed': stat['reviewed'], 'passed': stat['passed']} for run, stat in zip(runs[-HISTORY_LIMIT:], stats)]
+    return out[::-1][:limit]

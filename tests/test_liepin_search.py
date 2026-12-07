@@ -315,15 +315,30 @@ async def test_open_list_retries_once_when_results_are_empty(plans):
     s = Session(totals=(0, 0))
     assert await ls.open_list(s, CASE) == []
     # 第 2 次带着 history：只有本批 plan_search 的输出、读到的结果数和没用上的条件名，没有页面文字；第 3 次不会发生。
-    assert plans == [[], [{'conditions': COND, 'total': 0, 'passed': 0, 'skipped': ['unified', 'industry']}]]  # 12-01 起也带没用上的条件名
+    assert plans == [[], [{'conditions': COND, 'total': 0, 'passed': 0, 'reviewed': 0, 'skipped': ['unified', 'industry']}]]  # 12-01 起也带没用上的条件名
     assert s.navs == [ls.SEARCH_URL, ls.SEARCH_URL] and [x['total'] for x in s._liepin_search['searches']] == [0, 0]
 
 
-async def test_open_list_retries_when_results_are_too_many_and_reads_the_second(plans):
-    s = Session(totals=('3000+', 60))
+async def test_too_many_results_are_read_without_a_second_search_12_04(plans):
+    # 12-04 管理员“统一的找人收窄方案”第 4 条：以前结果超过 500 就再定一次条件、再搜一次，下午每批都是 3000+ 两次，白用一次整页跳转。
+    # 现在每批最多搜一次：结果太宽照样读第 1 页（“隐藏已查看”保证是新的人），收紧留给下一批（liepin_search_plan.adjust）；只有一个都没搜到才放宽再搜。
+    audits = []
+    s = Session(totals=('3000+', 60));s.manager.cases = NS(audit=lambda case, kind, **d: audits.append((kind, d)))
     cards = await ls.open_list(s, CASE)
-    assert len(plans) == 2 and plans[1][0]['total'] == 3001 and plans[1][0]['conditions'] == COND and len(cards) == 4
-    assert [x['total'] for x in s._liepin_search['searches']] == [3001, 60]
+    assert len(plans) == 1 and len(cards) == 4 and s.navs == [ls.SEARCH_URL] and [x['total'] for x in s._liepin_search['searches']] == [3001]
+    assert audits == [('search_run', {'conditions': COND, 'total': 3001, 'skipped': ['unified', 'industry'], 'reused': False})]
+
+
+async def test_good_conditions_from_the_last_batch_are_reused_12_04(plans):
+    # 统一方案第 3 条：上一批的搜索结果在 50～500、审阅至少 2 人且通过过半，这一批直接沿用这组条件，不问模型；第 1 条：正式批次的历史来自 search_run 审计与初筛结论。
+    case = {**CASE, 'job_sourcing': {'must_haves': []}, 'audit': [{'kind': 'search_run', 'at': 100.0, 'details': {'conditions': COND, 'total': 128, 'skipped': []}}],
+            'candidates': {'a': {'screening': {'at': 110.0, 'outcome': 'pass', 'items': []}}, 'b': {'screening': {'at': 120.0, 'outcome': 'pass', 'items': []}}}}
+    audits = []
+    s = Session();s.manager.cases = NS(audit=lambda c, kind, **d: audits.append((kind, d)))
+    assert len(await ls.open_list(s, case)) == 4 and plans == [] and audits[0][1]['reused'] is True and audits[0][1]['conditions'] == COND
+    bad = {**case, 'candidates': {'a': {'screening': {'at': 110.0, 'outcome': 'reject', 'items': []}}, 'b': {'screening': {'at': 120.0, 'outcome': 'pass', 'items': []}}}}
+    s = Session();await ls.open_list(s, bad)
+    assert len(plans) == 1 and plans[0][-1]['reviewed'] == 2 and plans[0][-1]['passed'] == 1
 
 
 async def test_back_to_chat_ends_the_batch_so_the_next_open_list_searches_again(plans):

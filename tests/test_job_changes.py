@@ -520,3 +520,18 @@ async def test_search_preset_change_needs_no_validation_and_applies_at_the_safe_
     s.busy['job']=None
     assert jc.request(s.m,task['id'],{'action':'search_preset','case_id':case['id'],'search_preset':{'fixed':{},'note':''}})['status']=='applied'
     assert job_sourcing.PRESET not in s.m.cases.load(case['id'])['job_sourcing']
+
+
+async def test_job_change_on_a_paused_task_keeps_the_pause_reason_12_07(setup):
+    # 12-07 09:30 现场：浏览器在空闲时断开，猎聘任务按 executor_error 暂停、排好 3 分钟后自动重启；09:31:52 新岗位在安全点并入，
+    # 换绑版本时在状态历史末尾追加了一条“admin · job_change:add · paused”，看护据此以为管理员动过任务，取消了自动重启，猎聘一直停着。
+    # 现在：任务暂停（或已完成）时只换绑版本、岗位范围，不追加状态记录；运行中的照旧追加（换绑记录留在历史里）。
+    s=setup;_member(s)
+    s.m.account_execution.set_task(s.task['id'],[s.a['id']],'paused',actor='system',reason='executor_error:SourcingError')
+    before=_member(s)['history'][-1]
+    assert jc.request(s.m,s.task['id'],{'action':'limit','limit':5})['status']=='applied'
+    after=_member(s)
+    assert after['history'][-1]==before and after['status']=='paused' and after['release_id']==s.m.db.get('agent_release',s.task['id'])['version_id']
+    s.m.account_execution.set_task(s.task['id'],[s.a['id']],'running',actor='admin',reason='start_or_resume')
+    assert jc.request(s.m,s.task['id'],{'action':'limit','limit':6})['status']=='applied'
+    assert _member(s)['history'][-1]['reason']=='job_change:limit'

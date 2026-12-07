@@ -1376,3 +1376,11 @@ async def test_executor_round_evaluates_the_level_in_the_auto_phase(tmp_path,mon
  assert outreach_level.current(w.manager.db,'liepin')==1 and not any('首聊额度' in e for e in w.calls.events)
  await w.run()
  assert puts==['outreach_level']
+
+
+def test_executor_does_job_maintenance_while_waiting_outside_the_window_12_06():
+    # 12-06 管理员：执行器在跑、但在执行时段外等待时，排队的岗位维护代办（读职位列表、绑定、读 JD）照样在这个安全点做；休息、预算用完时不做。
+    import inspect
+    from cloakup import autopilot as ap
+    src = inspect.getsource(ap.run_account_executor)
+    assert "if stage=='outside_window':await browser_errands.maintenance_at_safe_point(manager,job,session)" in src

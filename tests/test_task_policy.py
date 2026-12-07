@@ -138,23 +138,24 @@ def test_boss_window_ceiling_limits_every_task_to_weekday_office_hours(tmp_path)
  # 11-28 警告后降强度：BOSS 账号任务的执行时段上限为工作日 9:30–12:00、13:30–18:00（11-30 管理员把下午起点从 14:00 提前到 13:30）（上海时间），周末不运行。实际时段 = 任务自己的时段 ∩ 上限，
  # 任务配置（现为 9:00–12:00、13:30–23:30、每天）不用改；时段外不操作网站，下一段开始时间按交集算。
  from cloakup import task_policy as tp
- assert tp.BOSS_WINDOW_CEILING['weekdays']==[0,1,2,3,4] and tp.BOSS_WINDOW_CEILING['windows']==[{'start':'09:30','end':'12:00'},{'start':'13:30','end':'18:00'}]
+ # 12-05 管理员：上限改为一周 7 天，9:30–12:00、13:30–20:00。
+ assert tp.BOSS_WINDOW_CEILING['weekdays']==[0,1,2,3,4,5,6] and tp.BOSS_WINDOW_CEILING['windows']==[{'start':'09:30','end':'12:00'},{'start':'13:30','end':'20:00'}]
  wide={'enabled':True,'timezone':'Asia/Shanghai','weekdays':[0,1,2,3,4,5,6],'windows':[{'start':'09:00','end':'12:00'},{'start':'13:30','end':'23:30'}],'work_minutes':50,'rest_min_minutes':5,'rest_max_minutes':10}
  status=lambda text,schedule=wide:tp.boss_window_status(schedule,timestamp(text))
  # 2026-11-30 周一
  assert status('2026-11-30T09:10:00')=={'allowed':False,'state':'outside_window','reason':tp.BOSS_WINDOW_REASON,'next_at':timestamp('2026-11-30T09:30:00')}
  assert status('2026-11-30T09:30:00')=={'allowed':True,'state':'open','next_at':None} and status('2026-11-30T11:59:00')['allowed']
  assert status('2026-11-30T12:00:00')['next_at']==timestamp('2026-11-30T13:30:00') and status('2026-11-30T13:20:00')['next_at']==timestamp('2026-11-30T13:30:00') and status('2026-11-30T13:30:00')['allowed']  # 11-30 管理员：下午 13:30 起
- assert status('2026-11-30T17:59:00')['allowed'] and status('2026-11-30T18:00:00')['next_at']==timestamp('2026-12-01T09:30:00') and not status('2026-11-30T21:00:00')['allowed']
- # 周五晚上、周末：等到周一 9:30。
- assert status('2026-11-27T20:00:00')['next_at']==timestamp('2026-11-30T09:30:00') and status('2026-11-28T10:00:00')['next_at']==timestamp('2026-11-30T09:30:00') and not status('2026-11-29T15:00:00')['allowed']
+ assert status('2026-11-30T18:00:00')['allowed'] and status('2026-11-30T19:59:00')['allowed'] and status('2026-11-30T20:00:00')['next_at']==timestamp('2026-12-01T09:30:00') and not status('2026-11-30T21:00:00')['allowed']
+ # 12-05 起周末照常：周五 20 点后等到周六 9:30。
+ assert status('2026-11-27T20:00:00')['next_at']==timestamp('2026-11-28T09:30:00') and status('2026-11-28T10:00:00')['allowed'] and status('2026-11-29T15:00:00')['allowed']
  # 任务自己更严的时段照旧生效（交集）：只在下午 15–17 点的任务；自己的时段外沿用原来的说明。
  narrow={**wide,'windows':[{'start':'15:00','end':'17:00'}]}
  assert not status('2026-11-30T10:00:00',narrow)['allowed'] and status('2026-11-30T10:00:00',narrow)['next_at']==timestamp('2026-11-30T15:00:00') and status('2026-11-30T15:30:00',narrow)['allowed']
- assert '任务执行时段' in status('2026-11-30T10:00:00',narrow)['reason'] and '9:30' in tp.BOSS_WINDOW_REASON and '周末' in tp.BOSS_WINDOW_REASON
+ assert '任务执行时段' in status('2026-11-30T10:00:00',narrow)['reason'] and '9:30' in tp.BOSS_WINDOW_REASON and '每天' in tp.BOSS_WINDOW_REASON
  # 没启用时段的任务也受上限约束；不相交的时段永远不放行。
  assert not status('2026-11-30T20:00:00',{**wide,'enabled':False})['allowed'] and status('2026-11-30T10:00:00',{**wide,'enabled':False})['allowed']
- assert status('2026-11-30T10:00:00',{**wide,'windows':[{'start':'19:00','end':'23:00'}]})=={'allowed':False,'state':'outside_window','reason':'当前不在任务执行时段，保留登录资料，不操作网站','next_at':None}
+ assert status('2026-11-30T10:00:00',{**wide,'windows':[{'start':'20:30','end':'23:00'}]})=={'allowed':False,'state':'outside_window','reason':'当前不在任务执行时段，保留登录资料，不操作网站','next_at':None}
  # 账号执行入口：配置时段内、上限外不放行；没有时段设置的旧任务同样受上限约束。
  db=Database(tmp_path);a=AccountExecution(db)
  db.put('task','t',{'id':'t','config':{'schedule':wide}});db.put('task','legacy',{'id':'legacy','config':{}})
@@ -163,7 +164,7 @@ def test_boss_window_ceiling_limits_every_task_to_weekday_office_hours(tmp_path)
   assert a.availability(cid,timestamp('2026-11-30T10:00:00'))['allowed']
   late=a.availability(cid,timestamp('2026-11-30T20:00:00'))
   assert (late['allowed'],late['state'],late['next_at'])==(False,'outside_window',timestamp('2026-12-01T09:30:00'))
-  assert not a.availability(cid,timestamp('2026-11-28T10:00:00'))['allowed']
+  assert a.availability(cid,timestamp('2026-11-28T10:00:00'))['allowed'] and not a.availability(cid,timestamp('2026-11-28T12:30:00'))['allowed']  # 12-05 起周六照常
 
 
 def test_schedule_drops_the_dead_work_rest_minutes():
@@ -191,7 +192,8 @@ def test_window_status_for_liepin_uses_its_own_ceiling():
  from cloakup import task_policy as tp
  for hour in range(24):
   for minute in (0,30):
-   assert not tp.window_status_for('liepin',{'enabled':False},timestamp(f'2026-11-28T{hour:02d}:{minute:02d}:00'))['allowed']
+   clock=f'{hour:02d}:{minute:02d}'  # 12-05 起周末同工作日：9:30–12:00、13:30–20:00
+   assert tp.window_status_for('liepin',{'enabled':False},timestamp(f'2026-11-28T{clock}:00'))['allowed']==('09:30'<=clock<'12:00' or '13:30'<=clock<'20:00')
  at=timestamp('2026-11-30T10:00:00')
  assert tp.window_status_for('liepin',None,at)==tp.boss_window_status(None,at)==tp.window_status_for('boss',None,at)
  evening=timestamp('2026-11-30T20:00:00')
@@ -199,7 +201,7 @@ def test_window_status_for_liepin_uses_its_own_ceiling():
  assert tp.window_status_for('liepin',{'enabled':False},timestamp('2026-11-30T17:30:00'))['allowed']
  assert not tp.window_status_for('liepin',{'enabled':False},timestamp('2026-11-30T12:30:00'))['allowed']
  assert tp.LIEPIN_WINDOW_CEILING_DEFAULT['windows']==tp.BOSS_WINDOW_CEILING_DEFAULT['windows']
- assert '18:00' in tp.window_status_for('liepin',{'enabled':False},evening)['reason']
+ assert '20:00' in tp.window_status_for('liepin',{'enabled':False},evening)['reason']
  with pytest.raises(KeyError):tp.window_status_for('nowhere',None,at)
 
 
@@ -236,3 +238,19 @@ def test_liepin_task_daily_limit_ceiling_is_the_top_level_and_boss_keeps_its_own
  save_config(free,lj,body(lj,top));assert lj['autonomy']['daily_new_limit']==top
  with pytest.raises(SourcingError,match='^配置格式不合法：21 is greater than the maximum of 20$'):save_config(free,bj,body(bj,21))
  save_config(free,bj,body(bj,20));assert bj['autonomy']['daily_new_limit']==20
+
+
+def test_window_ceiling_is_every_day_until_eight_pm_12_05():
+    # 12-05 管理员：执行时段上限统一调整为一周 7 天，9:30–12:00、13:30–20:00（BOSS、猎聘相同）；12-03 的临时延长已过期，一并去掉。
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    import cloakup.task_policy as tp
+    for ceiling in (tp.BOSS_WINDOW_CEILING_DEFAULT, tp.LIEPIN_WINDOW_CEILING_DEFAULT):
+        assert ceiling['weekdays'] == [0, 1, 2, 3, 4, 5, 6] and ceiling['windows'] == [{'start': '09:30', 'end': '12:00'}, {'start': '13:30', 'end': '20:00'}]
+    at = lambda s: datetime.fromisoformat(s).replace(tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
+    assert tp.window_status(tp.BOSS_WINDOW_CEILING_DEFAULT, at('2026-12-05 16:20'))['allowed']   # 周六下午
+    assert tp.window_status(tp.BOSS_WINDOW_CEILING_DEFAULT, at('2026-12-06 19:59'))['allowed']
+    assert not tp.window_status(tp.BOSS_WINDOW_CEILING_DEFAULT, at('2026-12-06 20:00'))['allowed']
+    assert not tp.window_status(tp.BOSS_WINDOW_CEILING_DEFAULT, at('2026-12-07 12:30'))['allowed']
+    assert '每天 9:30–12:00、13:30–20:00' in tp.BOSS_WINDOW_REASON and '周末' not in tp.BOSS_WINDOW_REASON and tp.LIEPIN_WINDOW_REASON == tp.BOSS_WINDOW_REASON
+    assert tp.LIEPIN_TEMP_EXTENSION is None and tp.BOSS_TEMP_EXTENSION is None

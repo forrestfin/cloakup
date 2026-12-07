@@ -194,7 +194,7 @@ async def test_read_snapshot_shape_matches_boss():
     assert 'status:' in bc.MESSAGE_STATUS_JS and 'status_evidence:' in bc.MESSAGE_STATUS_JS
     s = session_for(fixture('chat_read.html'))
     snap = await lc.read_conversation(s, JIA, '候选人甲', '测试职位A')
-    assert set(snap) == BOSS_SNAPSHOT_KEYS | {'first_direction', 'first_time'}  # 12-01 3a 设计 5.3：猎聘另带会话来源判定用的 first_direction；12-02 3b Task 6：最早一条消息的时间提示原文 first_time（不进消息和指纹）
+    assert set(snap) == BOSS_SNAPSHOT_KEYS | {'first_direction', 'first_time', 'header_info'}  # 12-07：头部的城市、年龄、学历、工作年限（header_info，只在本机分辨同姓的首聊记录）； 12-01 3a 设计 5.3：猎聘另带会话来源判定用的 first_direction；12-02 3b Task 6：最早一条消息的时间提示原文 first_time（不进消息和指纹）
     assert snap['first_time'] == '昨天 10:00' and all('first_time' not in m and m['timestamp'] == '' for m in snap['messages'])
     for m in snap['messages']:assert BOSS_MESSAGE_KEYS | {'card'} <= set(m) <= BOSS_MESSAGE_KEYS | {'status_evidence', 'card'}, m
     assert all(m['platform_id'] == '' and m['external_id'].startswith('observed:') for m in snap['messages'])
@@ -364,6 +364,9 @@ def test_liepin_modules_have_no_write_clicks():
         # 12-01 第 3a 批 Task 5：自动要简历未上线时的报错文字（AUTO_NOT_READY，只抛错，不点击）可以含“索要”。
         if path.name == 'liepin_requests.py':text = re.sub(r"\nAUTO_NOT_READY = '[^']*'", '', text)
         for word in ('立即沟通', '索要', '超级聊聊', '同意'):assert word not in text, (path.name, word)
+        if path.name == 'liepin_requests.py':
+            # 12-07 管理员：要简历转自动。只能点登记表里的 chat.ask_resume（会话工具栏的要简历按钮），不点别的定位。
+            assert set(re.findall(r'(\w+)\.click\(', text)) == {'loc'} and set(re.findall(r"selector\('([\w.]+)'\)", text)) == {'chat.ask_resume', 'chat.ask_resume_confirm_ok'}, path.name
     # 页面脚本只读。
     for js in (lc.ROWS_JS, lc.RECOVERY_GUARD_JS, lc.LIST_SCROLL_JS, lc.SNAPSHOT_JS, lc.TABS_JS, lc.TARGET_JS):
         for word in ('click(', 'dispatchEvent', 'focus(', '.value=', 'innerHTML=', 'setAttribute', 'createElement', 'location.href=', 'reload(', 'fetch('):
