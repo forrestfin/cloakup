@@ -906,3 +906,24 @@ async def test_inbound_resume_card_is_marked_as_resume_with_stable_message_id(wr
     add(s.page, resume_card('', items=('在线简历',)));add(s.page, resume_card('x').replace('im-ui-message-item-body"', 'im-ui-message-item-body im-ui-message-item-send"', 1))
     last = (await lc.read_conversation(s, BING, '候选人丙', '测试职位A'))['messages'][-2:]
     assert [(m['direction'], m['resume'], m['card']) for m in last] == [('in', False, True), ('out', False, True)]
+
+
+async def test_unrecognized_inbound_card_leaves_a_content_free_probe_12_08(writable, monkeypatch):
+    # 12-08 候选人 34、107：发来“这是我的简历……”卡片，却没认成附件简历（card=True、resume=False，转人工）；同一句话别的候选人认出来了。
+    # 当时没留下卡片里列了哪几项、几项、结构如何，查不出原因。之后读到认不出的来信卡片就记一条诊断：只记平台固定用词、项数、文字长度与样式名，不记候选人写的文字和文件名。
+    logged = []
+    monkeypatch.setattr('cloakup.logbook.log', lambda category, **kw: logged.append((category, kw)))
+    s = session_for(fixture('chat_inbound.html'))
+    add(s.page, resume_card('这是我的简历', items=('在线简历', '候选人丙简历.pdf')))
+    add(s.page, resume_card('这是我的简历', items=('附件简历', '附件简历')))
+    add(s.page, resume_card('这是我的简历'))  # 认得出的不记
+    data = await lc.read_conversation(s, BING, '候选人丙', '测试职位A')
+    assert 'card_probes' not in data
+    probes = [kw for cat, kw in logged if kw.get('type') == 'liepin_card_probe']
+    assert [p['probe']['labels'] for p in probes] == [['在线简历', '文件'], ['附件简历', '附件简历']]
+    assert all(p['probe']['has_card'] and p['probe']['item_count'] == 2 and p['probe']['classes'] for p in probes)
+    assert all(p['external_id'].startswith('observed:') and p['platform'] == 'liepin' for p in probes)
+    assert '候选人丙' not in json.dumps(probes, ensure_ascii=False) and '这是我的简历' not in json.dumps(probes, ensure_ascii=False)
+    # 同一条消息再读不重复记。
+    await lc.read_conversation(s, BING, '候选人丙', '测试职位A')
+    assert len([kw for cat, kw in logged if kw.get('type') == 'liepin_card_probe']) == 2

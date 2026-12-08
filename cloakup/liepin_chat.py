@@ -104,7 +104,7 @@ SNAPSHOT_JS = inject(r'''(()=>{
  const header=identity.headerElement;
  const lists=Array.from(document.querySelectorAll('@@chat.message_list@@'));
  const items=lists.length===1?Array.from(lists[0].querySelectorAll('@@chat.message@@')).filter(e=>!e.querySelector('@@chat.message@@')):[];
- const messages=[];let shown='';let first_time='';
+ const messages=[];const probes=[];let shown='';let first_time='';
  const attachItems=Array.from(document.querySelectorAll('@@chat.attachment_item@@'));const itemText=i=>String(((i.querySelector('@@chat.attachment_item_text@@')||i).innerText)||'').replace(/\s+/g,'');
  for(const e of items){
   const stamp=e.querySelector('@@chat.message_time@@');if(stamp)shown=(stamp.innerText||'').trim();
@@ -124,13 +124,17 @@ SNAPSHOT_JS = inject(r'''(()=>{
   // 简历标记不进 external_id（正文不变，已存的历史不会变成新消息）；带附件卡片却不是简历文件的（只有在线简历）按卡片转人工。
   const card=e.querySelector('@@chat.attachment_card@@');const hits=card&&direction==='in'?Array.from(card.querySelectorAll('@@chat.attachment_item@@')).filter(i=>itemText(i)==='附件简历'):[];
   const resume=hits.length===1;
+  // 12-08 候选人 34、107：来信卡片没认成简历时留一份诊断（card_probes，read_conversation 取走记日志）：只有平台固定用词原样，其余记“文件”或“其他”，另记项数、文字长度与样式名，不带候选人写的文字。
+  if(direction==='in'&&(!textNode||(!!card&&!resume))){const its=card?Array.from(card.querySelectorAll('@@chat.attachment_item@@')):[];
+   probes.push({index:messages.length,has_text_node:!!textNode,has_card:!!card,item_count:its.length,labels:its.map(i=>{const t=itemText(i);return ['附件简历','在线简历'].includes(t)?t:/\.(pdf|docx?|jpe?g|png|txt|rtf|wps)$/i.test(t)?'文件':'其他'}),
+    lengths:its.map(i=>itemText(i).length),classes:Array.from(new Set(Array.from(e.querySelectorAll('*')).flatMap(x=>Array.from(x.classList)))).slice(0,30).map(c=>c.slice(0,60))});}
   messages.push({platform_id:'',platform_control:false,direction,text,...status,timestamp:'',resume_selector:resume?'liepin-attachment:'+attachItems.indexOf(hits[0]):'',attachment:false,resume,card:!textNode||(!!card&&!resume)});
  }
  const first_direction=messages.length&&messages[0].direction!=='unknown'?messages[0].direction:null;
  const editors=Array.from(document.querySelectorAll('@@chat.editor@@')).filter(e=>{const r=e.getBoundingClientRect();return r.width&&r.height});
  return {valid:true,chat_id:identity.chat_id,receiver:identity.receiver,job_title:identity.job_title,header:identity.header,
    header_info:header?Array.from(header.querySelectorAll('@@chat.header_user_info@@')).map(e=>(e.innerText||'').trim()).filter(Boolean):[],
-   messages,first_direction,first_time,editor_count:editors.length,editor_value:editors.length===1?(editors[0].value||''):'',coverage:'当前沟通页已加载的消息；不代表平台全部历史',guard};
+   messages,card_probes:probes,first_direction,first_time,editor_count:editors.length,editor_value:editors.length===1?(editors[0].value||''):'',coverage:'当前沟通页已加载的消息；不代表平台全部历史',guard};
 })()''').replace('__GUARD__', _GUARD_FIELDS).replace('IDENTITY_READER', IDENTITY_READER_JS)
 
 # 页面状态检查（恢复核验、暂停期间只读复查用，键与 boss_chat.RECOVERY_GUARD_JS 一致，另带 unknown_dialog、login_notice、risk_suspect）。
@@ -775,7 +779,26 @@ async def read_conversation(session, chat_id, receiver, job_title, *, required=T
             occurrence[basis] = occurrence.get(basis, 0) + 1
             msg['external_id'] = msg['platform_id'] or 'observed:' + hashlib.sha256((basis + str(occurrence[basis])).encode()).hexdigest()
         data['fingerprint'] = hashlib.sha256(json.dumps(data['messages'], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    _log_card_probes(data, chat_id)
     return data
+
+
+_PROBED = set()
+
+
+def _log_card_probes(data, chat_id):
+    """12-08 候选人 34、107：认不出的来信卡片每条记一次诊断（不含候选人写的文字，同一进程里同一条消息不重复记）。"""
+    probes = data.pop('card_probes', None) or []
+    messages = data.get('messages') or []
+    for probe in probes:
+        index = probe.pop('index', None)
+        if not isinstance(index, int) or not 0 <= index < len(messages):continue
+        external_id = messages[index]['external_id']
+        if external_id in _PROBED:continue
+        if len(_PROBED) > 2000:_PROBED.clear()
+        _PROBED.add(external_id)
+        from .logbook import log
+        log('state', type='liepin_card_probe', actor='executor', platform='liepin', chat_ref=hashlib.sha256(str(chat_id).encode()).hexdigest()[:12], external_id=external_id, probe=probe)
 
 
 async def recover_chat_selection(session):
