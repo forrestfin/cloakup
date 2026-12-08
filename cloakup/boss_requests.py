@@ -28,6 +28,34 @@ INSPECT_JS=inject(r'''(()=>{
 
 async def inspect(session):return await boss_chat.evaluate(session,INSPECT_JS)
 
+# 12-07：讨要简历点出去后的回执一次都没读到过（12-01 到 12-07 共 39 次），没有真实页面样本可对照。申请未核实时只读取一次样：
+# 消息区最后几项（含不在消息定位里的相邻项）和可见弹窗各是什么样。纯文字消息不取正文，其余文字由调用方隐去身份后只写本机日志。
+PROBE_JS=inject(r"""(()=>{
+ const visible=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};
+ const cls=e=>(typeof e.className==='string'?e.className:'').slice(0,120);
+ const items=Array.from(document.querySelectorAll('@@chat.message@@')).filter(e=>!e.querySelector('@@chat.message@@'));
+ const last=items[items.length-1];
+ const near=last&&last.parentElement?Array.from(last.parentElement.children).slice(-6):[];
+ const row=e=>{const plain=!!e.querySelector('@@requests.message_text@@')&&!e.querySelector('@@requests.card@@');const text=(e.innerText||'').trim();
+  return {tag:e.tagName.toLowerCase(),cls:cls(e),inner:Array.from(e.querySelectorAll('*')).map(cls).filter(Boolean).slice(0,8).map(c=>c.slice(0,60)),message:e.matches('@@chat.message@@'),
+   out:e.matches('@@chat.message_out@@')||!!e.querySelector('@@chat.message_out@@'),plain,card:!!e.querySelector('@@requests.card@@'),length:text.length,text:plain?'':text.slice(0,160)}};
+ const dialogs=Array.from(document.querySelectorAll('@@requests.dialog@@')).filter(e=>visible(e)&&!e.querySelector('@@requests.dialog@@')).slice(0,3).map(e=>({cls:cls(e),text:(e.innerText||'').trim().slice(0,160)}));
+ return {tail:near.map(row),dialogs};
+})()""")
+
+async def probe(session):return await boss_chat.evaluate(session,PROBE_JS)
+
+async def log_unverified(session,job,person,kind):
+ """申请点出去却没读到回执：记一条 platform_request_unverified（只读取样，读不出来就不记，不影响结果）。"""
+ try:
+  seen=await asyncio.wait_for(probe(session),timeout=8)
+  from .conversation_semantics import redact
+  from .logbook import log
+  clean=lambda t:redact(t,person,160) if t else ''
+  log('state',type='platform_request_unverified',platform='boss',run_id=(job or {}).get('id'),request_kind=kind,actor='system',reason='receipt_not_seen',
+      tail=[{**t,'text':clean(t.get('text'))} for t in (seen.get('tail') or [])[:6]],dialogs=[{**d,'text':clean(d.get('text'))} for d in (seen.get('dialogs') or [])[:3]])
+ except Exception:pass
+
 def receipt_kind(text):
  if re.search(r'(?:请求|申请|希望|想|邀请|交换|索要).{0,15}(?:电话|手机)|(?:电话|手机).{0,12}(?:请求|申请|交换)',text):return 'exchange_phone'
  if re.search(r'(?:请求|申请|希望|想|邀请|交换|索要).{0,15}微信|微信.{0,12}(?:请求|申请|交换)',text):return 'exchange_wechat'
@@ -119,7 +147,7 @@ async def execute(manager,job,session,case,person,kind):
  except ActionBlocked:return 'blocked'
  action={'id':uuid.uuid4().hex,'kind':kind,'status':'claimed','operation_id':op,'at':time.time()}
  person.setdefault('platform_actions',[]).append(action);manager.cases.audit(fresh,'platform_request_claimed',candidate_id=person['id'],action_id=action['id'],request_kind=kind)
- started=False
+ started=False;settled=False
  async def click():
   nonlocal started
   current_snapshot=await boss_chat.read_conversation(session,**person['conversation'])
@@ -157,10 +185,12 @@ async def execute(manager,job,session,case,person,kind):
    a=next(a for a in p['platform_actions'] if a['id']==action['id'])
    if a['status'] in ('pending','obtained'):return 'verified_request' if a['status']=='pending' else 'obtained'
    await asyncio.sleep(1)
+  settled=True  # 三次都没读到回执、正常走完（不是被暂停或出错打断）：下面才取样
  finally:
   latest=manager.cases.load(case['id']);p=manager.cases.candidate(latest,person['id']);a=next(a for a in p['platform_actions'] if a['id']==action['id'])
   if a['status']=='claimed':
    a['status']='awaiting_verification' if started else 'not_executed'
    ledger.transition(op,'unknown' if started else 'failed',reason='申请结果未核实，禁止重复' if started else '点击前校验未通过')
    manager.cases.audit(latest,'platform_request_unknown' if started else 'platform_request_blocked',candidate_id=p['id'],action_id=a['id'])
+   if started and settled:await log_unverified(session,job,p,kind)
  return 'awaiting_verification'

@@ -2988,3 +2988,34 @@ def test_shutdown_keeps_closing_after_one_session_close_fails(manager, monkeypat
     monkeypatch.setattr(web.logging.getLogger('cloakup'), 'warning', lambda *a, **k: warned.append(a))
     manager.call(manager.shutdown())
     assert calls == ['bad', 'good', 'harness', 'client'] and manager.sessions == {} and warned
+
+
+def test_navigation_logs_where_the_page_was_and_where_it_ended(manager, monkeypatch, liepin_adapter):
+    # 12-07 BOSS 掉登录排查：事件里的“浏览器操作：navigate”不带网址，只能靠代码反推页面被平台带去了哪里。
+    # 整页跳转另记一条 page_navigation：跳转前、后的主机和路径（不带参数和片段，长编号打码）；点击等其他操作不记。
+    from types import SimpleNamespace as NS
+    from cloakup.browser import BrowserSession
+    from cloakup import logbook
+    logs = []
+    monkeypatch.setattr(logbook, 'log', lambda category, **kw: logs.append((category, kw)))
+    async def act(self, kind, fn):return await fn()
+    monkeypatch.setattr(BrowserSession, '_act', act)
+    j = {'id': 'd' * 32, 'mode': 'automation_task', 'task_id': 't-liepin', 'status': 'running', 'events': [], 'params': {}, 'task_snapshot': {'config': {'engine': 'liepin_sourcing'}}}
+    manager.jobs[j['id']] = j
+    session = web.WebSession(manager, j);session.page = NS(url='https://h.liepin.com/resume/showresumedetail/8f3a9c21d4e5b6a7?res_id=secret#top')
+    async def go():session.page.url = 'https://h.liepin.com/account/login?backurl=https%3A%2F%2Fh.liepin.com%2Fim'
+    asyncio.run(session._act('navigate', go))
+    nav = [kw for c, kw in logs if c == 'state' and kw.get('type') == 'page_navigation']
+    assert len(nav) == 1
+    assert nav[0]['before'] == 'h.liepin.com/resume/showresumedetail/X' and nav[0]['after'] == 'h.liepin.com/account/login'
+    assert nav[0]['run_id'] == j['id'] and nav[0]['platform'] == 'liepin' and nav[0]['completed'] is True
+    assert 'secret' not in json.dumps(nav[0]) and 'backurl' not in json.dumps(nav[0])
+    # 跳转中途出错也记（completed=False），错误照常抛出。
+    async def boom():session.page.url = 'https://h.liepin.com/';raise TimeoutError('slow')
+    with pytest.raises(TimeoutError):asyncio.run(session._act('navigate', boom))
+    nav = [kw for c, kw in logs if c == 'state' and kw.get('type') == 'page_navigation']
+    assert len(nav) == 2 and nav[1]['completed'] is False and nav[1]['after'] == 'h.liepin.com/'
+    async def fn():return None
+    asyncio.run(session._act('click', fn))
+    assert len([kw for c, kw in logs if c == 'state' and kw.get('type') == 'page_navigation']) == 2
+    j['status'] = 'succeeded'

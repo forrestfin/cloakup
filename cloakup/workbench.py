@@ -336,6 +336,15 @@ def platform_members(account,env:str)->list[dict[str,Any]]:
     return [m for m in account.members() if m.get('environment_id',BOSS_ENV)==env]
 
 
+def nav_path(page):
+    """页面此刻的主机和路径，给 page_navigation 日志用：不带参数和片段，路径里带数字的一段整段换成 X（可能是候选人或简历标识）。读不到返回 None。"""
+    from urllib.parse import urlparse
+    try:u=urlparse(str(getattr(page,'url','') or ''))
+    except ValueError:return None
+    if not u.hostname:return None
+    return u.hostname+re.sub(r'[0-9A-Za-z_~-]*[0-9][0-9A-Za-z_~-]*','X',u.path.rstrip('/') or '/')[:160]
+
+
 class WebSession(BrowserSession):
     def __init__(self, manager: "Workbench", job: dict[str, Any]):
         # 会话平台：BOSS 模式为 boss；寻访任务取场景登记的平台（页面适配须已注册）；其他（通用网页、未接入的寻访场景）为 None。
@@ -527,7 +536,16 @@ class WebSession(BrowserSession):
             if self.job.get('autopilot_stage')=='outside_window':self.job.update(autopilot_stage='running',next_check_at=None)
         self.spend_page_action(kind)
         self.manager.event(self.job, "action", f"浏览器操作：{kind}")
-        return await super()._act(kind, fn)
+        if kind!='navigate':return await super()._act(kind, fn)
+        # 12-07 BOSS 掉登录排查：整页跳转另记跳转前、后页面在哪（只记主机和路径），下次能直接看到页面是不是先被平台带走了。只写日志，不改行为。
+        before=nav_path(self.page);completed=False
+        try:
+            result=await super()._act(kind, fn);completed=True
+            return result
+        finally:
+            from .logbook import log
+            log('state',type='page_navigation',run_id=self.job.get('id'),platform=self.platform,stage=self.job.get('autopilot_stage'),
+                before=before,after=nav_path(self.page),completed=completed,actor='system',reason='navigate')
 
 
 class TracedAgent(WebAgent):

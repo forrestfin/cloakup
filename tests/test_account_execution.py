@@ -1401,3 +1401,18 @@ def test_replies_the_system_will_never_send_do_not_hold_first_contact_12_07():
     stale = person();stale['inbox'][0]['observed_at'] = now - 9 * 86400
     assert not ap._reply_backlog(load(stale), ['a'], now=now)
     assert not ap._reply_backlog(load(person(outbox=[{'id': 'o1', 'status': 'delivery_unknown', 'claimed_at': now - 3600}])), ['a'], now=now)
+
+
+def test_conversations_handed_to_a_person_or_stopped_do_not_hold_first_contact_12_08(monkeypatch):
+    # 12-08 09:31–12:00 现场：猎聘一上午没开过首聊（“还有候选人的来信没回”73 次）。挡住的两位都发来了卡片类消息，
+    # 已转人工（manual_review，待办“请人工查看候选人 34／107 发来的卡片类消息”），系统不会自动回复；其中一位下一步是停止沟通。
+    import time as _t
+    from cloakup import autopilot as ap
+    now = _t.time()
+    def person(**kw):
+        return {'id': 'p', 'status': 'replied', 'outbox': [], 'inbox': [{'external_id': 'm1', 'text': '请问工作地点在哪？', 'observed_at': now - 600}], **kw}
+    load = lambda p: NS(cases=NS(load=lambda cid: {'id': 'a', 'candidates': {'p': p}}))
+    assert ap._reply_backlog(load(person()), ['a'], 'liepin', now=now)
+    assert not ap._reply_backlog(load(person(manual_review={'kind': 'card', 'at': now - 600, 'message_id': 'm1'})), ['a'], 'liepin', now=now)
+    monkeypatch.setattr(ap, 'next_step', lambda p, *a, **k: {'action': 'stop', 'reason': '对方明确不考虑或要求停止'})
+    assert not ap._reply_backlog(load(person()), ['a'], 'liepin', now=now)

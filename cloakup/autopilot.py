@@ -2092,8 +2092,9 @@ def _reply_backlog(manager,case_ids,platform='boss',now=None):
             # 12-07 现场：BOSS 自 12-03 起没开过首聊。系统本来就不会再回的不算积压（与 reveal_targets 滚出要回复的会话同一口径）：
             # 超过 7 天没沟通、已交接、有回执不明的消息（不重发、等回执）、下一步是等待或交接。
             from .followup import contact_stale
-            if contact_stale(person) or person.get('handoff') or any(m.get('status') in ('sending','delivery_unknown') for m in person.get('outbox') or []):continue
-            if next_step(person)['action'] in ('wait','handoff'):continue
+            # 12-08 现场：猎聘一上午没开首聊，挡住的是已转人工的卡片类来信（manual_review，系统不自动回复）和下一步是停止沟通的会话。
+            if contact_stale(person) or person.get('handoff') or person.get('manual_review') or any(m.get('status') in ('sending','delivery_unknown') for m in person.get('outbox') or []):continue
+            if next_step(person)['action'] in ('wait','handoff','stop'):continue
             return True
     return False
 

@@ -144,3 +144,72 @@ async def test_confirm_click_that_completes_a_started_request_is_not_refused_by_
   async def act_exempt(self,kind,fn):exempt.append(kind);return await fn()
  assert await br.execute(manager,{'id':'run'},Session(),c,p,'exchange_phone')=='verified_request'
  assert calls==['#request','#confirm'] and exempt==['click']
+
+
+async def test_unverified_request_logs_what_the_page_showed(tmp_path,monkeypatch):
+ # 12-07 BOSS 讨要简历：12-01 到 12-07 点了 39 次，点击后的回执 0 次读到，仓库里没有真实页面样本。
+ # 申请点出去却没读到回执时，把消息区最后几项和可见弹窗的样子记一条日志（只读）：纯文字消息只记长度，其余文字先隐去身份。
+ from cloakup import logbook
+ br,store,c,p,calls,manager=_request_world(tmp_path,monkeypatch,confirm=False)
+ p['conversation']['receiver']='张三丰';store.save(c)
+ async def inspect(*a):
+  o=controls();o['buttons']['ask_resume']['selector']='#request';return o  # 点完以后一直没有出现系统认得的卡片
+ async def probe(session):
+  return {'tail':[{'tag':'div','cls':'message-item','inner':['item-friend','text-content'],'message':True,'out':False,'plain':True,'card':False,'length':11,'text':''},
+                  {'tag':'div','cls':'message-item','inner':['item-system'],'message':True,'out':False,'plain':False,'card':False,'length':12,'text':'已向张三丰发送简历请求'}],
+          'dialogs':[{'cls':'dialog-wrap','text':'确定向张三丰索取简历吗'}]}
+ logs=[]
+ monkeypatch.setattr(br,'inspect',inspect);monkeypatch.setattr(br,'probe',probe);monkeypatch.setattr(logbook,'log',lambda category,**kw:logs.append((category,kw)))
+ async def no_sleep(_):return None
+ monkeypatch.setattr(br.asyncio,'sleep',no_sleep)
+ class Locator:
+  def __init__(self,sel):self.sel=sel
+  async def count(self):return 1
+  async def click(self,**kw):calls.append(self.sel)
+ class Session:
+  page=NS(locator=lambda sel:Locator(sel))
+  def page_budget_headroom(self,need):return True
+  async def _act(self,kind,fn):return await fn()
+ assert await br.execute(manager,{'id':'run'},Session(),c,p,'ask_resume')=='awaiting_verification'
+ assert calls==['#request']
+ seen=[kw for cat,kw in logs if cat=='state' and kw.get('type')=='platform_request_unverified']
+ assert len(seen)==1 and seen[0]['request_kind']=='ask_resume' and seen[0]['run_id']=='run' and seen[0]['platform']=='boss'
+ assert [t['text'] for t in seen[0]['tail']]==['','已向[已隐去身份]发送简历请求'] and seen[0]['tail'][0]['length']==11
+ assert seen[0]['dialogs']==[{'cls':'dialog-wrap','text':'确定向[已隐去身份]索取简历吗'}]
+ assert '张三丰' not in str(seen)
+
+
+async def test_probe_failure_does_not_change_the_unverified_outcome(tmp_path,monkeypatch):
+ # 取样读不出来（页面变了、超时）不影响结果：照旧记“未核实”，不重点。
+ br,store,c,p,calls,manager=_request_world(tmp_path,monkeypatch,confirm=False)
+ async def inspect(*a):
+  o=controls();o['buttons']['ask_resume']['selector']='#request';return o
+ async def probe(session):raise RuntimeError('page gone')
+ monkeypatch.setattr(br,'inspect',inspect);monkeypatch.setattr(br,'probe',probe)
+ async def no_sleep(_):return None
+ monkeypatch.setattr(br.asyncio,'sleep',no_sleep)
+ class Locator:
+  def __init__(self,sel):self.sel=sel
+  async def count(self):return 1
+  async def click(self,**kw):calls.append(self.sel)
+ class Session:
+  page=NS(locator=lambda sel:Locator(sel))
+  def page_budget_headroom(self,need):return True
+  async def _act(self,kind,fn):return await fn()
+ assert await br.execute(manager,{'id':'run'},Session(),c,p,'ask_resume')=='awaiting_verification'
+ a=store.candidate(store.load(c['id']),p['id'])['platform_actions'][-1]
+ assert a['status']=='awaiting_verification' and calls==['#request']
+
+
+def test_probe_script_reads_the_tail_of_the_message_list_without_plain_text():
+ # 取样脚本在页面上能跑：最后几项里普通文字消息不带正文，系统提示和卡片带文字；不在消息定位里的相邻项也取到。
+ from tests.liepin_dom import evaluate
+ import cloakup.boss_requests as br
+ html=('<html><body><div class="chat-message-list">'
+       '<div class="message-item"><div class="item-friend"><div class="text-content">候选人说的话</div></div></div>'
+       '<div class="message-item"><div class="item-myself"><div class="text-content">我方说的话</div></div></div>'
+       '<div class="message-tip">简历请求已发送</div>'
+       '</div></body></html>')
+ seen=evaluate(html,br.PROBE_JS,'https://www.zhipin.com/web/chat/index')
+ assert [(t['message'],t['out'],t['plain'],t['text']) for t in seen['tail']]==[(True,False,True,''),(True,True,True,''),(False,False,False,'简历请求已发送')]
+ assert seen['tail'][0]['length']==6 and seen['dialogs']==[]

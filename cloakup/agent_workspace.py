@@ -343,6 +343,7 @@ def default_fixtures(bundle):
 async def simulate_bundle(bundle,fixtures,client,root,disclosure):
     """Pure boundary: only isolated DB/files, authorized model, simulated tools."""
     from . import conversation_semantics as semantics,decision_runtime as decisions
+    from .sourcing import SourcingError
     root=Path(root);root.mkdir(parents=True,exist_ok=True)
     db=Database(root,url='sqlite:///'+str((root/'sandbox.db').resolve()))
     if disclosure:db.put('disclosure_consent',semantics.CONSENT_ID,disclosure)
@@ -391,8 +392,9 @@ async def simulate_bundle(bundle,fixtures,client,root,disclosure):
                                  'recorded_action':fixture.get('recorded_action'),'comparison':'same_action' if fixture.get('recorded_action')==proposal['action'] else 'changed_action' if fixture.get('recorded_action') else None})
             except asyncio.CancelledError:raise
             except Exception as exc:
+                # 12-07：系统自己写的校验原因（SourcingError／ValueError 的文字来自代码，不含候选人原话）一并记下，否则看不出是哪条校验拦下的；别的异常只记类型。
                 outcomes.append({'fixture_id':fixture.get('id'),'case_id':fixture.get('case_id'),'passed':False,'error_type':type(exc).__name__,
-                                 'error':'隐私复核或模型/动作校验未通过，未执行任何真实动作'})
+                                 'error':'隐私复核或模型/动作校验未通过，未执行任何真实动作','detail':str(exc)[:200] if isinstance(exc,(SourcingError,ValueError)) else None})
     finally:
         # Close only this sandbox's pools; never close a production engine.
         for key,engine in list(getattr(client,'_cloakup_harness_pool',{}).items()):

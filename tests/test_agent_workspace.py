@@ -921,3 +921,22 @@ async def test_liepin_validation_covers_first_contact_scenario(setup,monkeypatch
     monkeypatch.setitem(sp._ADAPTERS,'liepin',dataclasses.replace(sp.adapter_for('liepin'),outreach_enabled=False))
     assert default_fixtures(draft['bundle'])==[f for f in fixtures if f is not added[0]]
     assert default_fixtures(lab.draft(t['id'],{})['bundle'])==boss_before and not any('first_contact' in f['id'] for f in boss_before)
+
+
+async def test_failed_fixture_keeps_the_reason_the_check_gave(setup,monkeypatch,tmp_path):
+    # 12-07：clarify 场景当天三次没通过（12:02、14:17、20:28），记录里只有一句笼统的“隐私复核或模型/动作校验未通过”，
+    # 看不出是哪条校验拦下的。系统自己写的校验原因（SourcingError／ValueError）一并记下；别的异常只记类型，不带原文。
+    lab,m,t,c=setup;draft=lab.draft(t['id'],{})
+    from cloakup import conversation_semantics as cs
+    from cloakup.sourcing import SourcingError
+    async def refused(manager,case,person,plan):raise SourcingError('语义不清只能澄清，不能编造事实')
+    monkeypatch.setattr(cs,'ensure',refused)
+    fixture=lab.fixtures(draft,{'mode':'simulate','text':'那这个具体怎么算呢？'})
+    result=await simulate_bundle(draft['bundle'],fixture,None,tmp_path/'isolated',m.db.get('disclosure_consent','recruiting-conversation'))
+    o=result['outcomes'][0]
+    assert not result['passed'] and o['error_type']=='SourcingError' and o['error']=='隐私复核或模型/动作校验未通过，未执行任何真实动作'
+    assert o['detail']=='语义不清只能澄清，不能编造事实'
+    async def broke(manager,case,person,plan):raise KeyError('候选人原话不该出现在这里')
+    monkeypatch.setattr(cs,'ensure',broke)
+    result=await simulate_bundle(draft['bundle'],fixture,None,tmp_path/'isolated2',m.db.get('disclosure_consent','recruiting-conversation'))
+    assert result['outcomes'][0]['error_type']=='KeyError' and result['outcomes'][0]['detail'] is None
