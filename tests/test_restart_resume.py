@@ -95,6 +95,19 @@ def test_release_changed_after_restart_hands_over_to_the_auto_release(tmp_path, 
     assert not [c for c in calls if c[0] == 'auto_release']  # 环境检查没过不是版本问题，不发起
 
 
+def test_release_changed_after_restart_also_hands_other_platforms_to_the_auto_release_12_09(tmp_path, monkeypatch):
+    # 12-09 现场：当晚三次重建，BOSS 任务都自己开始自动验收并恢复，猎聘任务两次停在 auto_resume_failed:release_changed，要管理员去点“继续”才开始验收。
+    # 重启恢复里非 BOSS 平台走另一段代码，失败后只标了原因、没有交给自动验收发布。
+    monkeypatch.setattr(workbench, 'backoff_sleep', no_wait([]))
+    monkeypatch.setattr(workbench, 'task_platform', lambda db, tid: 'liepin')
+    manager, account, calls = make(tmp_path, start_error=StartBlocked('模型、执行代码或策略依据已变化', 'release_changed'))
+    assert asyncio.run(Workbench.resume_after_restart(manager, delay=0)) == []
+    assert status(account) == ('paused', 'auto_resume_failed:release_changed') and calls[-1] == ('auto_release', 'task', 'service_restart') and 'test_environment' not in calls
+    manager, account, calls = make(tmp_path / 'other', start_error=RuntimeError('boom'))
+    asyncio.run(Workbench.resume_after_restart(manager, delay=0))
+    assert status(account) == ('paused', 'auto_resume_failed:RuntimeError') and not [c for c in calls if c[0] == 'auto_release']  # 不是版本问题，不发起
+
+
 def no_wait(waits):
     async def backoff_sleep(seconds):
         waits.append(seconds)

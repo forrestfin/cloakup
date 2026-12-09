@@ -763,6 +763,9 @@ class Workbench:
                 logging.getLogger('cloakup').warning('服务重启后自动恢复任务失败：%s',exc,exc_info=True)
                 member=still_waiting(tid)
                 if member:self.account_execution.set_task(tid,member['case_ids'],'paused',reason='auto_resume_failed:'+getattr(exc,'code',type(exc).__name__))
+                # 12-09：只是执行代码变了（release_changed）时与下面 BOSS 任务一样交给自动验收发布，通过后恢复；
+                # 之前这一段只标了原因，猎聘任务每次重建后都要管理员点“继续”才开始验收（当晚三次重建里两次停住）。
+                if getattr(exc,'code',None)=='release_changed':self.request_auto_release(tid,'service_restart')
         if others:log('state',type='auto_resume',stage='done',task_ids=resumed,platform='other')
         try:
             if not any(still_waiting(tid) for tid in ids):return resumed
@@ -1835,7 +1838,8 @@ class Workbench:
             except StartBlocked as exc:
                 # 只换了执行代码：系统自动验收发布，通过后恢复这个任务；内容有不同时照旧报错交给管理员。
                 if exc.code=='release_changed' and self.request_auto_release(task_id,'admin_resume',admin=True):
-                    raise StartBlocked(str(exc)+'；系统已自动开始重新验收并发布（只换了执行代码、内容未变），通过后自动恢复该任务，可在 Agent 工作空间查看进度',exc.code) from None
+                    # 12-09 管理员看到原提示以为没成功：先说已经在做什么、要等多久、要不要再点，原因放后面。
+                    raise StartBlocked('已开始自动验收发布，约 3–5 分钟后任务自动恢复，不需要再点。原因：只换了执行代码、内容未变，按发布规则要先重新验收；进度可在 Agent 工作空间查看',exc.code) from None
                 raise
         if action not in ('pause','stop') or not member:raise ValueError('账号任务操作不合法')
         return self.account_execution.set_task(task_id,member['case_ids'],'paused' if action=='pause' else 'stopped',

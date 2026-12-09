@@ -554,7 +554,7 @@ async def test_admin_resume_hitting_release_changed_starts_the_flow_and_resumes_
     # 11-28：管理员点“继续”遇到 release_changed：系统发起自动验收发布，通过后恢复这个任务
     from cloakup.agent_workspace import StartBlocked
     lab,m,t,c,calls=_auto_release(setup,monkeypatch,actor='admin',reason='manual')
-    with pytest.raises(StartBlocked,match='系统已自动开始重新验收并发布'):await m.account_task_action(t['id'],{'action':'resume'})
+    with pytest.raises(StartBlocked,match='已开始自动验收发布，约 3–5 分钟后任务自动恢复，不需要再点'):await m.account_task_action(t['id'],{'action':'resume'})
     await m.auto_release_flows[t['id']]
     assert calls['starts']==[(t['id'],'system','auto_release_after_code_change')]
 
