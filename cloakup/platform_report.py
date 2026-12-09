@@ -31,6 +31,7 @@ INTERVAL_MECHANICAL_CV = 0.35      # 相邻操作间隔的变异系数低于它�
 INTERVAL_FAST_MEDIAN = 8.0          # 秒
 BURST_PER_5MIN = 40                 # 5 分钟内的页面操作
 READ_WITHOUT_REPLY_RATIO = 0.5      # 当天打开的会话里没有我方新消息的比例
+REOPEN_ONE_CONVERSATION = 6         # 同一会话当天被打开的次数
 GREETING_REPEAT = 20                # 同一句招呼语当天发出次数
 PATH_REPEAT_SHARE = 0.35            # 最常见的 6 步操作序列占比
 VIEW_WITHOUT_CONTACT_RATIO = 0.8    # 看过资料却没开聊的比例
@@ -176,7 +177,7 @@ def behaviour_section(events, cases, platform, attr, start, end, tz):
     cv = (statistics.pstdev(gaps) / statistics.mean(gaps)) if len(gaps) > 5 and statistics.mean(gaps) else None
     per5 = Counter(int(t // 300) for t in times);per_hour = Counter(datetime.fromtimestamp(t, tz).hour for t in times)
     # 时段外的页面操作：岗位维护代办（12-06 起任何时候都可以；执行器在时段外等待时做，阶段是 outside_window，或单独的代办运行 *_errand）单独计，不算异常。
-    late = [e for e in acts if not window_status_for(platform, {'enabled': False}, e['at'])['allowed']]
+    late = [e for e in acts if not window_status_for(platform, {'enabled': False}, e['at'], trim=False)['allowed']]
     maintenance = [e for e in late if e.get('stage') == 'outside_window' or str(e.get('mode') or '').endswith('_errand')]
     outside = len(late) - len(maintenance)
     navigations = sum(1 for k in kinds if k == 'navigate')
@@ -187,10 +188,12 @@ def behaviour_section(events, cases, platform, attr, start, end, tz):
     # 行为模式：打开的会话里没有我方新消息的比例；看资料与开聊；同一句招呼语重复。
     pcases = [c for c in cases if (c.get('platform') or 'boss') == platform]
     visited, replied, viewed, contacted, greetings = set(), set(), 0, 0, Counter()
+    opens, open_reasons = Counter(), Counter()  # 12-09：同一会话当天打开几次、因为什么（12-08 现场：两个会话因“追聊到期”各 13 次，日报看不出来）
     for c in pcases:
         for a in c.get('audit') or []:
             if start <= a.get('at', 0) < end and a.get('kind') == 'conversation_visit' and (a.get('details') or {}).get('result') == 'verified':
-                visited.add((c['id'], a.get('candidate_id')))
+                visited.add((c['id'], a.get('candidate_id')));opens[(c['id'], a.get('candidate_id'))] += 1
+                open_reasons.update(str(t) for t in (a.get('details') or {}).get('triggers') or [])
         for p in (c.get('candidates') or {}).values():
             if start <= (p.get('profile_reviewed_at') or 0) < end:viewed += 1
             for m in p.get('outbox') or []:
@@ -204,6 +207,8 @@ def behaviour_section(events, cases, platform, attr, start, end, tz):
                'peak_per_5min': max(per5.values()) if per5 else 0, 'peak_hour': max(per_hour.items(), key=lambda kv: kv[1]) if per_hour else None,
                'outside_window_actions': outside, 'maintenance_outside_window': len(maintenance), 'rests': rests, 'path_repeat_share': round(path_share, 2),
                'conversations_opened': len(visited), 'opened_without_reply': read_no_reply,
+               'conversation_opens': sum(opens.values()), 'max_opens_one_conversation': max(opens.values()) if opens else 0, 'open_reasons': dict(open_reasons.most_common(6)),
+               'first_action': _clock(times[0], tz) if times else None, 'last_action': _clock(times[-1], tz) if times else None,
                'profiles_viewed': viewed, 'first_contacts': contacted, 'same_greeting_max': max(greetings.values()) if greetings else 0,
                'hours': {f'{h:02d}': n for h, n in sorted(per_hour.items())}}
     flags = []
@@ -216,6 +221,7 @@ def behaviour_section(events, cases, platform, attr, start, end, tz):
         flag('medium', '打开会话却没回复偏多（已读不回）', f'{read_no_reply}/{len(visited)}', '检查只读核对轮与重复打开的原因')
     if viewed >= 10 and contacted / viewed < 1 - VIEW_WITHOUT_CONTACT_RATIO:
         flag('low', '看了资料大多没开聊', f'看 {viewed}、开聊 {contacted}', '收紧搜索条件，减少无效查看')
+    if metrics['max_opens_one_conversation'] >= REOPEN_ONE_CONVERSATION:flag('medium', '同一会话反复打开', f"最多 {metrics['max_opens_one_conversation']} 次", '看打开原因分布，查是哪一类原因没有退避')
     if metrics['same_greeting_max'] >= GREETING_REPEAT:flag('low', '同一句招呼语重复', f"{metrics['same_greeting_max']} 次", '准备两三句招呼语轮换')
     if path_share > PATH_REPEAT_SHARE:flag('low', '操作路径高度重复', f'{path_share:.0%}', '在可选步骤上加入随机顺序')
     if active_minutes > 100 and rests == 0:flag('medium', '长时间运行没有休息', f'{active_minutes} 分钟', '核对定时休息是否生效')
@@ -317,6 +323,8 @@ def render_markdown(r):
           f"- 相邻操作间隔中位 {m['median_gap_seconds']} 秒，变异系数 {m['gap_cv'] if m['gap_cv'] is not None else '—'}；5 分钟内最多 {m['peak_per_5min']} 次；最忙的小时 " + (f"{m['peak_hour'][0]:02d} 点 {m['peak_hour'][1]} 次" if m['peak_hour'] else '—'),
           f"- 执行时段外的页面操作 {m['outside_window_actions']} 次（另有岗位维护 {m['maintenance_outside_window']} 次，时段外允许）",
           f"- 打开会话 {m['conversations_opened']} 个，其中没有我方新消息 {m['opened_without_reply']} 个；看资料 {m['profiles_viewed']}、开聊 {m['first_contacts']}；同一句招呼语最多重复 {m['same_greeting_max']} 次；最常见 6 步操作序列占比 {m['path_repeat_share']:.0%}",
+          f"- 会话共打开 {m['conversation_opens']} 次，同一会话最多 {m['max_opens_one_conversation']} 次；打开原因：" + ('、'.join(f'{k} {n}' for k, n in m['open_reasons'].items()) or '—'),
+          f"- 第一次操作 {m['first_action'] or '—'}，最后一次操作 {m['last_action'] or '—'}",
           "- 每小时操作量：" + ('、'.join(f'{h} 点 {n}' for h, n in m['hours'].items()) or '—'), '']
     if b['flags']:
         L += ['| 等级 | 现象 | 当天数值 | 建议 |', '| --- | --- | --- | --- |']

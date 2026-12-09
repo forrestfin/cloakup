@@ -605,6 +605,7 @@ def test_prefilter_marks_only_the_surname_matching_row():
 
 def test_unreconciled_covers_handoffs_submitted_and_unknown_within_a_week(monkeypatch):
     monkeypatch.setattr(lc, 'LIEPIN_FIRST_CONTACT_AUTO', False)  # 人工阶段：只有未对上的记录才让这一轮多读“我发起的”
+    monkeypatch.setattr(lc.time, 'time', lambda: M_NOW)  # 12-09：wants_initiated 按真实时钟算“一周内”，记录的日期固定，过了 12-09 15:00 这条用例就挂
     submitted = _record('s', status='sent', receipt={'evidence': 'x', 'delivery_status': 'submitted'})
     confirmed = _record('k', status='sent', receipt={'evidence': 'x', 'conversation': {'chat_id': 'z9'}})
     old = _record('o', at=M_NOW - 8 * 86400);bound = {**_record('b'), 'conversation': {'chat_id': 'y'}};aborted = _record('a', status='delivery_unknown', abort_reason='x')

@@ -39,10 +39,22 @@ class ActionBudgetExhausted(SourcingError):
         super().__init__(text+'；未执行页面操作');self.scope,self.next_at=scope,next_at
 
 
-def poll_seconds(case):
-    """该岗位收件轮询间隔的基准秒数：配置值不低于 POLL_FLOOR_SECONDS（配置缺失或不合法按下限）。"""
+# 12-09 管理员确认（12-08 现场：收件间隔天天落在同一档）：收件基准每个平台每天取一次，在原基准的 1–1.5 倍之间（约 20–30 分钟），再照常经 pacing.jitter；只会更慢。None 为不变。
+POLL_DAY_SPREAD = (1.0, 1.5)
+# 12-09：连续运行时长每段取一次，在 DUTY_WORK_SECONDS 的 0.8–1 倍之间（约 40–50 分钟）；只会更短。None 为固定取 DUTY_WORK_SECONDS。
+DUTY_WORK_SPREAD = (0.8, 1.0)
+
+
+def poll_seconds(case,now=None):
+    """该岗位收件轮询间隔的基准秒数：配置值不低于 POLL_FLOOR_SECONDS（配置缺失或不合法按下限），再乘当天的系数（POLL_DAY_SPREAD）。"""
     value=(case.get('autonomy') or {}).get('poll_seconds')
-    return max(POLL_FLOOR_SECONDS,value) if isinstance(value,(int,float)) and not isinstance(value,bool) else POLL_FLOOR_SECONDS
+    base=max(POLL_FLOOR_SECONDS,value) if isinstance(value,(int,float)) and not isinstance(value,bool) else POLL_FLOOR_SECONDS
+    if not POLL_DAY_SPREAD:return base
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from .pacing import stable_fraction
+    day=datetime.fromtimestamp(time.time() if now is None else now,ZoneInfo('Asia/Shanghai')).strftime('%Y-%m-%d')
+    return base*(POLL_DAY_SPREAD[0]+(POLL_DAY_SPREAD[1]-POLL_DAY_SPREAD[0])*stable_fraction('poll_day',case.get('platform') or 'boss',day))
 
 
 # 12-02 18:00 管理员：猎聘每小时页面操作临时提到 100（整页跳转 15、每天 600 同比例），到 2026-12-02 21:00（上海时间）自动失效，
@@ -181,8 +193,11 @@ class AccountExecution:
         if (doc.get('rest_until') or 0)>now:return doc['rest_until']
         if not doc.get('work_started_at') or doc.get('rest_until') or now-(doc.get('last_active_at') or 0)>=DUTY_REST_BOUNDS[0]:
             doc={'id':env,'work_started_at':now,'rest_until':0}
+            if DUTY_WORK_SPREAD:
+                import random
+                doc['work_limit']=DUTY_WORK_SECONDS*random.uniform(*DUTY_WORK_SPREAD)
         doc['last_active_at']=now;worked=now-doc['work_started_at']
-        if worked>=DUTY_WORK_SECONDS:
+        if worked>=min(doc.get('work_limit') or DUTY_WORK_SECONDS,DUTY_WORK_SECONDS):
             from .pacing import jitter
             doc['rest_until']=now+min(max(jitter(DUTY_REST_SECONDS),DUTY_REST_BOUNDS[0]),DUTY_REST_BOUNDS[1])
         self.db.put(DUTY,env,doc)

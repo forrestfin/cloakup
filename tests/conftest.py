@@ -21,6 +21,11 @@ def _pinned_limits(request, monkeypatch):
     # 临时延长执行时段（task_policy.*_TEMP_EXTENSION，如 12-03 当晚到 21:00）按真实钟点生效；所有用例（含 real_limits）都关掉，免得随运行测试的时刻变化。专门的用例自己打开。
     monkeypatch.setattr('cloakup.task_policy.LIEPIN_TEMP_EXTENSION', None)
     monkeypatch.setattr('cloakup.task_policy.BOSS_TEMP_EXTENSION', None)
+    # 12-09：每天开工晚一点、收工早一点（WINDOW_EDGE）、收件间隔按天取基准（POLL_DAY_SPREAD）、连续运行时长随机（DUTY_WORK_SPREAD）另有用例；
+    # 所有用例（含 real_limits）都关掉，时段边界、轮询与休息的时间点才不随日期和随机数变化。
+    monkeypatch.setattr('cloakup.task_policy.WINDOW_EDGE', None)
+    monkeypatch.setattr('cloakup.account_execution.POLL_DAY_SPREAD', None)
+    monkeypatch.setattr('cloakup.account_execution.DUTY_WORK_SPREAD', None)
     if request.node.get_closest_marker('real_limits'):return
     from cloakup import autopilot
     monkeypatch.setattr(autopilot, 'FIRST_CONTACT_REVIEWS_PER_BATCH', (autopilot.FIRST_CONTACT_REVIEWS_PER_BATCH[1],) * 2)

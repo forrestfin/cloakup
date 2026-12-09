@@ -796,3 +796,55 @@ def test_liepin_outreach_speeds_up_without_raising_any_cap_12_04():
     import inspect
     src = inspect.getsource(ap.run_account_executor)
     assert 'random.randint(*_batch_range(level))' in src and 'wait=_screened_out_backoff(P.platform)' in src
+
+
+def _idle_person(**kw):
+    base = {'id': 'p1', 'status': 'waiting_reply', 'history': [{'external_id': 'h1'}], 'outbox': [{'id': 'm1', 'status': 'sent'}], 'platform_actions': [{'kind': 'ask_resume', 'status': 'awaiting_verification'}],
+            'followup_state': {'state': 'due', 'anchor': 'a1', 'attempts': 0}}
+    return {**base, **kw}
+
+
+def test_fruitless_opens_back_off_until_something_changes_12_08(monkeypatch):
+    # 12-08 BOSS 现场：两个会话因“追聊到期”各被打开 13 次（每个收件轮一次，Harness 每次都选等待，一条没发）；
+    # 一个已转人工的会话因“资料或回执待核验”（致谢发不出去）被打开 15 次。打开后什么都没变就按次数退避，状态变了重新来。
+    from cloakup import autopilot as A
+    monkeypatch.setattr(A, 'jitter', lambda v: v)
+    p = _idle_person(); now = 1_000_000.0
+    assert A.idle_open_filter(p, ['追聊到期'], now=now) == ['追聊到期']
+    before = A.open_signature(p)
+    assert A.note_open_outcome(p, before, ['追聊到期'], now=now) == 1 and p['idle_open']['next_at'] == now + 3600
+    assert A.idle_open_filter(p, ['追聊到期', '资料或回执待核验'], now=now + 1200) == []
+    assert A.idle_open_filter(p, ['追聊到期', '新未读', '列表摘要变化'], now=now + 1200) == ['新未读', '列表摘要变化']  # 候选人来消息照常打开
+    assert A.idle_open_filter(p, ['资料或回执待核验'], now=now + 1200, keep=True) == ['资料或回执待核验']  # 回执复查有自己的退避，不受这里影响
+    assert A.idle_open_filter(p, ['追聊到期'], now=now + 3601) == ['追聊到期']
+    assert A.note_open_outcome(p, A.open_signature(p), ['追聊到期'], now=now + 3601) == 2 and p['idle_open']['next_at'] == now + 3601 + 14400
+    assert A.note_open_outcome(p, A.open_signature(p), ['资料或回执待核验'], now=now + 20000) == 3 and p['idle_open']['next_at'] == now + 20000 + 86400
+    assert A.note_open_outcome(p, A.open_signature(p), ['追聊到期'], now=now + 200000) == 4 and p['idle_open']['next_at'] == now + 200000 + 86400  # 封顶每天一次，7 天没沟通后由 contact_stale 收口
+    # 状态变了（发出了消息）：退避解除，重新计。
+    before = A.open_signature(p); p['outbox'].append({'id': 'm2', 'status': 'sent'})
+    assert A.idle_open_filter(p, ['追聊到期'], now=now + 200001) == ['追聊到期']
+    assert A.note_open_outcome(p, before, ['追聊到期'], now=now + 200001) == 0 and 'idle_open' not in p
+    # 因别的原因（新未读等）打开且没变化：不计数。
+    assert A.note_open_outcome(p, A.open_signature(p), ['新未读', '追聊到期'], now=now) == 0 and 'idle_open' not in p
+
+
+def test_open_signature_tracks_only_business_state():
+    from cloakup import autopilot as A
+    p = _idle_person(); base = A.open_signature(p)
+    p['harness_decision'] = {'id': 'x'}; p['decision_wait_until'] = 5; p['last_sync_at'] = 9; p['list_preview_hash'] = 'h'
+    assert A.open_signature(p) == base
+    for change in ({'status': 'resume_received'}, {'history': [{'external_id': 'h1'}, {'external_id': 'h2'}]}, {'platform_actions': [{'kind': 'ask_resume', 'status': 'obtained'}]},
+                   {'followup_state': {'state': 'waiting', 'anchor': 'a2', 'attempts': 1}}, {'handoff': {'at': 1}}, {'resumes': ['r1']}):
+        assert A.open_signature({**p, **change}) != base, change
+
+
+def test_row_hash_ignores_the_time_label_12_08():
+    # 12-08 猎聘：62 次只因“列表摘要变化”的打开集中在 9–10 点、没有未读——行文字里的时间隔天从“15:05”变成“昨天”或日期，摘要哈希跟着变。
+    from cloakup import autopilot as A
+    row = {'text': '候选人丙\n15:05\n[已读] 你好', 'time': '15:05', 'unread': False}
+    assert A._row_hash(row) == A._row_hash({**row, 'text': '候选人丙\n昨天\n[已读] 你好', 'time': '昨天'}) == A._row_hash({**row, 'text': '候选人丙\n12-07\n[已读] 你好', 'time': '12-07'})
+    assert A._row_hash(row) == A._row_hash({'text': '候选人丙\n前天\n[已读] 你好', 'unread': False}) == A._row_hash({'text': '候选人丙\n12月07日\n[已读] 你好', 'unread': False})
+    assert A._row_hash(row) != A._row_hash({**row, 'text': '候选人丙\n15:05\n[已读] 好的'}) and A._row_hash(row) != A._row_hash({**row, 'unread': True})
+    # 旧算法存下的哈希：内容没变时认得出，不因换算法把所有会话打开一遍（12-04 现场：二十多个会话逐个打开、预算用完）。
+    assert A._row_hash_v1(row) != A._row_hash(row) and A.row_unchanged(A._row_hash_v1(row), row) and A.row_unchanged(A._row_hash(row), row)
+    assert not A.row_unchanged(A._row_hash_v1(row), {**row, 'unread': True}) and not A.row_unchanged('', row)

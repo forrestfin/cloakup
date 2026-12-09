@@ -124,3 +124,22 @@ def test_failed_delivery_retries_then_raises_a_todo(env):
     assert len(todos) == pr.BACKFILL_DAYS * len(pr.PLATFORMS) and '没能发出' in todos[0]['title']  # 回补的 3 天 × 2 个平台
     pr.save_settings(manager.db, {'enabled': False})
     assert not [t for t in AttentionStore(manager.db).reconcile([], manager.cases.list()) if t['kind'] == 'platform_report_failed' and t['status'] != 'resolved']
+
+
+def test_repeated_opens_of_one_conversation_are_reported_12_09(env):
+    # 12-08 BOSS 现场：日报只给出“已读不回 26/42”，看不出是两个会话因“追聊到期”各打开 13 次、一个因“资料或回执待核验”打开 15 次。
+    manager, _b, lp = env
+    case = manager.cases.load(lp['id']);pid = next(iter(case['candidates']))
+    for i in range(7):manager.cases.audit(case, 'conversation_visit', candidate_id=pid, chat_id='c1', triggers=['追聊到期'], result='verified', at=at(10, i))
+    manager.cases.audit(case, 'conversation_visit', candidate_id='other', chat_id='c2', triggers=['新未读', '列表摘要变化'], result='verified', at=at(10, 9))
+    case = manager.cases.load(lp['id'])
+    for a in case['audit']:
+        if a.get('kind') == 'conversation_visit':a['at'] = at(10, 5)
+    manager.cases.save(case)
+    r = pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'liepin', now=at(22, 0))
+    m = r['behaviour']['metrics']
+    assert m['conversation_opens'] == 8 and m['max_opens_one_conversation'] == 7 and m['open_reasons'] == {'追聊到期': 7, '新未读': 1, '列表摘要变化': 1}
+    assert m['first_action'] == '10:00' and m['last_action'] == '10:04'
+    assert any(f['name'] == '同一会话反复打开' and f['level'] == 'medium' for f in r['behaviour']['flags'])
+    text = pr.render_markdown(r)
+    assert '共打开 8 次，同一会话最多 7 次' in text and '追聊到期 7' in text and '第一次操作 10:00' in text and '张三丰' not in text

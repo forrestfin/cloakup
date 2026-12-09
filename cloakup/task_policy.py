@@ -128,9 +128,46 @@ def window_status(schedule,now=None):
  return {'allowed':False,'state':'outside_window','reason':'当前不在任务执行时段，保留登录资料，不操作网站','next_at':min(starts) if starts else None}
 
 
-def window_status_for(platform,schedule,now=None):
- """按平台取执行时段：BOSS 用 BOSS_WINDOW_CEILING，猎聘用 LIEPIN_WINDOW_CEILING（12-01 起与 BOSS 相同）；未登记的平台抛 KeyError。"""
- return {'boss':boss_window_status,'liepin':liepin_window_status}[platform](schedule,now)
+def window_status_for(platform,schedule,now=None,*,trim=True):
+ """按平台取执行时段：BOSS 用 BOSS_WINDOW_CEILING，猎聘用 LIEPIN_WINDOW_CEILING（12-01 起与 BOSS 相同）；未登记的平台抛 KeyError。
+ trim=False 不带每天的开工、收工偏移（WINDOW_EDGE），日报判断“时段外有没有操作”用。"""
+ check={'boss':boss_window_status,'liepin':liepin_window_status}[platform]
+ return check(schedule,now) if trim else check(schedule,now,trim=False)
+
+
+# 12-09 管理员确认（12-08 现场：下午第一次页面操作在 13:30:01，上午 9:30 整启动，每天一样）：执行时段上限的每个时段，每天各取一次——
+# 开工晚 3–20 分钟、收工早 0–15 分钟（秒：开工下限、开工上限、收工下限、收工上限）。按“平台 + 日期 + 时段”取稳定随机值，重启不重取；
+# 只往里收，不越过上限；两头加起来不超过时段的一半。None 为不偏移。
+WINDOW_EDGE=(180,1200,0,900)
+
+
+def _ceiling_status(cfg,now,key):
+ """执行时段上限在此刻的状态，带当天的开工、收工偏移；上限没启用或 WINDOW_EDGE 为 None 时同 window_status。"""
+ status=window_status(cfg,now)
+ if not WINDOW_EDGE or not cfg.get('enabled',True):return status
+ from .pacing import stable_fraction
+ zone=ZoneInfo(cfg['timezone'])
+ def edges(start,end):
+  day=datetime.fromtimestamp(start,zone).strftime('%Y-%m-%d %H:%M')
+  lead=WINDOW_EDGE[0]+(WINDOW_EDGE[1]-WINDOW_EDGE[0])*stable_fraction('window_edge',key,day,'lead')
+  tail=WINDOW_EDGE[2]+(WINDOW_EDGE[3]-WINDOW_EDGE[2])*stable_fraction('window_edge',key,day,'tail')
+  scale=min(1,(end-start)/2/(lead+tail)) if lead+tail>0 else 1
+  return start+lead*scale,end-tail*scale
+ def span(start):
+  local=datetime.fromtimestamp(start,zone);clock=local.strftime('%H:%M')
+  w=next(w for w in cfg['windows'] if w['start']==clock)
+  h,m=map(int,w['end'].split(':'));return start,local.replace(hour=h,minute=m,second=0,microsecond=0).timestamp()
+ def opening(start):return edges(*span(start))[0]
+ if not status['allowed']:return status if status['next_at'] is None else {**status,'next_at':opening(status['next_at'])}
+ local=datetime.fromtimestamp(now,zone);clock=local.strftime('%H:%M')
+ w=next(w for w in cfg['windows'] if w['start']<=clock<w['end'])
+ h,m=map(int,w['start'].split(':'));start,end=span(local.replace(hour=h,minute=m,second=0,microsecond=0).timestamp())
+ first,last=edges(start,end)
+ if first<=now<last:return status
+ closed={'allowed':False,'state':'outside_window','reason':'当前不在任务执行时段，保留登录资料，不操作网站'}
+ if now<first:return {**closed,'next_at':first}
+ later=window_status(cfg,end)['next_at'] if not window_status(cfg,end)['allowed'] else end  # 两个时段首尾相接时下一段就从 end 开始
+ return {**closed,'next_at':None if later is None else opening(later)}
 
 
 # 12-02 18:00 管理员：为让候选人 12 的回复当晚就能接住，猎聘执行时段临时延长到当晚 21:00（上海时间），只这一晚、只猎聘；
@@ -142,24 +179,25 @@ LIEPIN_TEMP_EXTENSION=None  # 12-03 的临时延长已过期，12-05 去掉
 BOSS_TEMP_EXTENSION=None
 
 
-def liepin_window_status(schedule,now=None):
+def liepin_window_status(schedule,now=None,*,trim=True):
  """猎聘账号任务此刻能否操作网站：与 boss_window_status 同一算法，上限换成 LIEPIN_WINDOW_CEILING；LIEPIN_TEMP_EXTENSION 内另外放行。"""
  now=time.time() if now is None else now
  ext=LIEPIN_TEMP_EXTENSION
  if ext and ext[0]<=now<ext[1]:return {'allowed':True,'state':'open','next_at':None}
- status=boss_window_status(schedule,now,ceiling=LIEPIN_WINDOW_CEILING,ceiling_reason=LIEPIN_WINDOW_REASON)
+ status=boss_window_status(schedule,now,ceiling=LIEPIN_WINDOW_CEILING,ceiling_reason=LIEPIN_WINDOW_REASON,trim=trim)
  if ext and not status['allowed'] and now<ext[0] and (status['next_at'] is None or ext[0]<status['next_at']):status={**status,'next_at':ext[0]}
  return status
 
 
-def boss_window_status(schedule,now=None,*,ceiling=None,ceiling_reason=None):
+def boss_window_status(schedule,now=None,*,ceiling=None,ceiling_reason=None,trim=True):
  """BOSS 账号任务此刻能否操作网站：任务自己的时段（schedule，None 按默认时段）与 BOSS_WINDOW_CEILING 都放行才放行；
  不放行时 next_at 为两者同时放行的最早时刻（永远不相交时为 None）。"""
  now=time.time() if now is None else now;at=now;reason=None
  ext=BOSS_TEMP_EXTENSION if ceiling is None else None   # 只给 BOSS 自己用；猎聘走 liepin_window_status 的 LIEPIN_TEMP_EXTENSION
  if ext and ext[0]<=now<ext[1]:return {'allowed':True,'state':'open','next_at':None}
  for _ in range(64):
-  own=window_status(schedule,at);cap=window_status(BOSS_WINDOW_CEILING if ceiling is None else ceiling,at)
+  limit=BOSS_WINDOW_CEILING if ceiling is None else ceiling
+  own=window_status(schedule,at);cap=_ceiling_status(limit,at,'boss' if ceiling is None else 'liepin') if trim else window_status(limit,at)
   if own['allowed'] and cap['allowed']:break
   reason=reason or (own['reason'] if not own['allowed'] else ceiling_reason or BOSS_WINDOW_REASON)
   waits=[s['next_at'] for s in (own,cap) if not s['allowed']]

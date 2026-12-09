@@ -254,3 +254,39 @@ def test_window_ceiling_is_every_day_until_eight_pm_12_05():
     assert not tp.window_status(tp.BOSS_WINDOW_CEILING_DEFAULT, at('2026-12-07 12:30'))['allowed']
     assert '每天 9:30–12:00、13:30–20:00' in tp.BOSS_WINDOW_REASON and '周末' not in tp.BOSS_WINDOW_REASON and tp.LIEPIN_WINDOW_REASON == tp.BOSS_WINDOW_REASON
     assert tp.LIEPIN_TEMP_EXTENSION is None and tp.BOSS_TEMP_EXTENSION is None
+
+
+def _ts(text):return datetime.strptime(text,'%Y-%m-%d %H:%M:%S').replace(tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
+
+
+@pytest.mark.real_limits
+def test_window_edges_shift_every_day_and_only_inward_12_09(monkeypatch):
+    # 12-08 现场：下午第一次页面操作在 13:30:01，上午 9:30 整启动，每天一样。每天、每个时段各取一次：开工晚 3–20 分钟、收工早 0–15 分钟；只往里收，不越过上限。
+    from cloakup import task_policy as tp
+    monkeypatch.setattr(tp,'WINDOW_EDGE',(180,1200,0,900))
+    open_=lambda text,platform='boss',**kw:tp.window_status_for(platform,{'enabled':False},_ts(text),**kw)
+    leads=set();tails=set()
+    for day in range(1,15):
+        d=f'2026-12-{day:02d}'
+        assert not open_(d+' 09:29:59')['allowed'] and not open_(d+' 09:32:59')['allowed'] and open_(d+' 09:50:00')['allowed']
+        assert open_(d+' 19:44:59')['allowed'] and not open_(d+' 20:00:00')['allowed'] and open_(d+' 11:44:59')['allowed'] and not open_(d+' 12:00:00')['allowed']
+        closed=open_(d+' 08:00:00');start=closed['next_at']
+        assert _ts(d+' 09:33:00')<=start<=_ts(d+' 09:50:00') and open_(d+' 09:50:00')['allowed']
+        assert not tp.window_status_for('boss',{'enabled':False},start-1)['allowed'] and tp.window_status_for('boss',{'enabled':False},start)['allowed']
+        leads.add(round(start-_ts(d+' 09:30:00')))
+        lo,hi=_ts(d+' 19:45:00'),_ts(d+' 20:00:00')
+        while hi-lo>1:
+            mid=(lo+hi)/2
+            if tp.window_status_for('boss',{'enabled':False},mid)['allowed']:lo=mid
+            else:hi=mid
+        tails.add(round(_ts(d+' 20:00:00')-hi))
+        # 同一天重算不变（重启不重取）；午休前收工后，下一次开门是下午时段开始再加当天的偏移。
+        assert open_(d+' 08:00:00')['next_at']==start
+        noon=open_(d+' 12:10:00');assert not noon['allowed'] and _ts(d+' 13:33:00')<=noon['next_at']<=_ts(d+' 13:50:00')
+    assert len(leads)>=10 and len(tails)>=10 and all(0<=t<=900 for t in tails)
+    # 两个平台各取各的；日报按原上限判断“时段外”，不带偏移。
+    assert open_('2026-12-08 08:00:00')['next_at']!=open_('2026-12-08 08:00:00','liepin')['next_at']
+    assert open_('2026-12-08 09:30:30',trim=False)['allowed'] and open_('2026-12-08 19:59:30','liepin',trim=False)['allowed']
+    # 任务自己的时段更窄时照常取交集。
+    own={'enabled':True,'timezone':'Asia/Shanghai','weekdays':[0,1,2,3,4,5,6],'windows':[{'start':'10:30','end':'11:00'}]}
+    assert tp.boss_window_status(own,_ts('2026-12-08 10:29:00'))['next_at']==_ts('2026-12-08 10:30:00') and tp.boss_window_status(own,_ts('2026-12-08 10:40:00'))['allowed']

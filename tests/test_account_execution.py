@@ -1416,3 +1416,27 @@ def test_conversations_handed_to_a_person_or_stopped_do_not_hold_first_contact_1
     assert not ap._reply_backlog(load(person(manual_review={'kind': 'card', 'at': now - 600, 'message_id': 'm1'})), ['a'], 'liepin', now=now)
     monkeypatch.setattr(ap, 'next_step', lambda p, *a, **k: {'action': 'stop', 'reason': '对方明确不考虑或要求停止'})
     assert not ap._reply_backlog(load(person()), ['a'], 'liepin', now=now)
+
+
+@pytest.mark.real_limits
+def test_poll_base_and_work_stretch_vary_but_never_loosen_12_09(tmp_path,monkeypatch):
+    # 12-08 现场：收件间隔天天落在同一档（约 20 分钟），连续运行固定约 50 分钟。收件基准每天在下限的 1–1.5 倍里取一次；连续运行时长每段在 40–50 分钟里取。只会更严。
+    import cloakup.account_execution as ae
+    monkeypatch.setattr(ae,'POLL_DAY_SPREAD',(1.0,1.5))
+    case={'platform':'boss','autonomy':{'poll_seconds':60}}
+    values={round(ae.poll_seconds(case,now=_at(f'2026-12-{d:02d} 10:00'))) for d in range(1,15)}
+    assert len(values)>=10 and all(1200<=v<=1800 for v in values)
+    assert ae.poll_seconds(case,now=_at('2026-12-08 09:40'))==ae.poll_seconds(case,now=_at('2026-12-08 19:40'))
+    assert ae.poll_seconds(case,now=_at('2026-12-08 10:00'))!=ae.poll_seconds({**case,'platform':'liepin'},now=_at('2026-12-08 10:00'))
+    assert ae.poll_seconds({'autonomy':{'poll_seconds':7200}},now=_at('2026-12-08 10:00'))>=7200
+    monkeypatch.setattr(ae,'DUTY_WORK_SPREAD',(0.8,1.0))
+    from cloakup.storage import Database
+    limits=set()
+    for i in range(12):
+        x=ae.AccountExecution(Database(tmp_path/str(i)));t=1_000_000.0
+        assert x.duty_tick(t) is None
+        limit=x._duty(ae.BOSS_ENV)['work_limit'];limits.add(round(limit));assert 2400<=limit<=3000
+        t2=t
+        while t2-t<limit-300:t2+=300;assert x.duty_tick(t2) is None
+        assert x.duty_tick(t+limit+1)
+    assert len(limits)>=8

@@ -654,10 +654,65 @@ def note_receipt_recheck(person,now=None):
     person['receipt_recheck']={'message_id':oldest['id'],'checks':checks,'next_at':now+jitter(RECEIPT_RECHECK_STEPS[min(checks,len(RECEIPT_RECHECK_STEPS))-1])}
 
 
-def _row_hash(row):
-    """会话列表行的摘要哈希：去掉时间字样，只在内容或未读变化时改变。"""
+def _row_hash_v1(row):
+    """12-09 之前的摘要哈希（只去掉钟点、刚刚、几分钟前）；只用来认出旧算法存下的值（row_unchanged）。"""
     preview=re.sub(r'\b\d{1,2}:\d{2}\b|刚刚|\d+分钟前','',row.get('text',''))
     return hashlib.sha256(json.dumps([preview,row.get('unread',False)],ensure_ascii=False).encode()).hexdigest()
+
+
+_ROW_TIME=re.compile(r'\b\d{1,2}:\d{2}\b|刚刚|\d+\s*(?:分钟|小时|天)前|昨天|前天|(?:\d{4}[-/年])?\d{1,2}[-/月]\d{1,2}日?|星期[一二三四五六日天]|周[一二三四五六日]')
+
+
+def _row_hash(row):
+    """会话列表行的摘要哈希：去掉时间字样，只在内容或未读变化时改变。
+    12-08 猎聘现场：行上的时间隔天从“15:05”变成“昨天”、日期，62 次没有未读的会话只因哈希变了被打开；
+    行自带的时间原文（row['time']）和各种日期说法都去掉。"""
+    text=row.get('text','');label=str(row.get('time') or '').strip()
+    if label:text=text.replace(label,'')
+    preview=re.sub(r'[ \t]*\n\s*','\n',_ROW_TIME.sub('',text)).strip()
+    return 'v2:'+hashlib.sha256(json.dumps([preview,row.get('unread',False)],ensure_ascii=False).encode()).hexdigest()
+
+
+def row_unchanged(stored,row):
+    """存下的摘要哈希与这一行是否对得上：新旧两种算法都认，换算法不把所有会话重新打开一遍（12-04 现场教训）。"""
+    return bool(stored) and stored in (_row_hash(row),_row_hash_v1(row))
+
+
+# 12-08 BOSS 现场：两个会话因“追聊到期”各被打开 13 次（每个收件轮一次，Harness 每次都选等待，一条没发）；一个已转人工的会话因
+# “资料或回执待核验”（致谢发不出去）被打开 15 次。只因这两类原因打开、打开后业务状态一点没变的，按次数退避：约 1 小时 → 4 小时 → 每天一次；
+# 状态变了（来了消息、发出了消息、平台动作有进展、追聊状态变了）立即解除。7 天没沟通后由 contact_stale 收口。候选人新消息、来信待处理、回执到期复查不受影响。
+IDLE_OPEN_REASONS=frozenset({'追聊到期','资料或回执待核验'})
+IDLE_OPEN_STEPS=(3600,14400,86400)
+
+
+def open_signature(person):
+    """会话的业务状态摘要：只含打开一次可能推进的东西，不含决策记录、等待时间、同步时刻。"""
+    p=person or {};f=p.get('followup_state') or {}
+    basis=[p.get('status'),len(p.get('history') or []),[(m.get('id'),m.get('status')) for m in p.get('outbox') or []],
+           [(a.get('kind'),a.get('status')) for a in p.get('platform_actions') or []],list(p.get('resumes') or []),len(p.get('resume_files') or []),
+           sorted((k,(v or {}).get('status')) for k,v in (p.get('resume_archives') or {}).items()),len(p.get('contact_records') or []),
+           [f.get('state'),f.get('anchor'),f.get('attempts')],bool(p.get('handoff')),bool(p.get('manual_review'))]
+    return hashlib.sha256(json.dumps(basis,ensure_ascii=False,default=str).encode()).hexdigest()
+
+
+def idle_open_filter(person,reasons,*,now=None,keep=False):
+    """退避期内去掉“追聊到期”“资料或回执待核验”这两类打开原因；keep 为真（回执到期复查，自有退避）时保留后者。"""
+    backoff=(person or {}).get('idle_open') or {}
+    now=time.time() if now is None else now
+    if not backoff or backoff.get('next_at',0)<=now or backoff.get('signature')!=open_signature(person):return reasons
+    return [r for r in reasons if r not in IDLE_OPEN_REASONS or (keep and r=='资料或回执待核验')]
+
+
+def note_open_outcome(person,before,reasons,*,now=None):
+    """打开并处理完一条会话后调用：业务状态变了就清掉退避；没变且只因退避类原因打开的，记一次并定下次最早时间。返回连续无结果的次数。"""
+    now=time.time() if now is None else now
+    after=open_signature(person)
+    if after!=before:person.pop('idle_open',None);return 0
+    if not reasons or not set(reasons)<=IDLE_OPEN_REASONS:return 0
+    backoff=person.get('idle_open') or {}
+    count=(backoff.get('count',0) if backoff.get('signature')==after else 0)+1
+    person['idle_open']={'signature':after,'count':count,'next_at':now+jitter(IDLE_OPEN_STEPS[min(count,len(IDLE_OPEN_STEPS))-1])}
+    return count
 
 
 def claimed_elsewhere(manager,case,chat_id):
@@ -1171,9 +1226,9 @@ async def sync_and_follow(manager,job,session,case):
         delivery_due=bool(c and receipt_recheck_due(c))
         reasons=[label for label,trigger in (
             ('原会话核验',row['chat_id'] in pending_chat_ids),
-            ('新未读',row.get('unread',False) and (not c or c.get('list_preview_hash')!=row_hash)),
+            ('新未读',row.get('unread',False) and (not c or not row_unchanged(c.get('list_preview_hash'),row))),
             ('建立同步基线',not c or not c.get('list_preview_hash')),
-            ('列表摘要变化',c and c.get('list_preview_hash') and c['list_preview_hash']!=row_hash),
+            ('列表摘要变化',c and c.get('list_preview_hash') and not row_unchanged(c['list_preview_hash'],row)),
             ('追聊到期',nudge_due),('附件待归档',archive_pending),
             ('卡片复核',reviewing and not c['manual_review'].get('rechecked')),  # 12-08：修复前转人工的卡片打开复核一次（hold_for_card），认出是简历就解除转人工
             ('同意接收简历',_resume_offer_pending(c,P.platform)),
@@ -1181,6 +1236,7 @@ async def sync_and_follow(manager,job,session,case):
             ('来信待处理',(pending_reply or pending_ack) and not cooling),
         ) if trigger]
         reasons=stale_open_reasons(c,reasons)
+        reasons=idle_open_filter(c,reasons,keep=delivery_due)  # 12-08：打开后什么都没变的会话按次数退避
         if not reasons:continue
         if _read_only_skip(reasons,job['params'].get('read_only'),P.writes_enabled,recovery=job['params'].get('recovery_round')):continue
         if delivery_due:
@@ -1226,6 +1282,7 @@ async def sync_and_follow(manager,job,session,case):
                     await _release_selection(P,session,row['chat_id']);continue
                 c=import_chat_identity(store,case,identity,platform=P.platform)
             # 11-28 第三批 C：列表行对不上时每条会话每天最多整页重载一次，当天再对不上按单条问题放下。
+            opened_as=open_signature(c)
             snap=await P.chat.open_conversation(session,**c['conversation'],reload_gate=P.chat.daily_reload_gate(store.db))
         except ChatSelectionUnavailable as exc:
             store.audit(case,'conversation_visit',chat_id=row['chat_id'],
@@ -1286,7 +1343,13 @@ async def sync_and_follow(manager,job,session,case):
             fresh=store.load(case['id']);sync_snapshot(store,fresh,store.candidate(fresh,c['id']),snap,platform=P.platform)
             await capture(manager,job,session,case['id'],c['id'],snap)
         latest=store.load(case['id']);fresh=store.candidate(latest,c['id'])
-        fresh['list_preview_hash']=row_hash;store.save(latest)
+        fresh['list_preview_hash']=row_hash
+        # 只读轮不能发消息，打开没结果不算数。
+        idle=0 if job['params'].get('read_only') else note_open_outcome(fresh,opened_as,reasons)
+        store.save(latest)
+        if idle:
+            from .logbook import log
+            log('state',type='idle_open_backoff',platform=P.platform,case_id=case['id'],candidate_id=fresh['id'],actor='executor',reason=sorted(reasons),count=idle,next_at=fresh['idle_open']['next_at'])
         await _release_selection(P,session,row['chat_id'])
     if FM:settle_first_contacts(manager,job,case['id'],rows,FM,P.platform)
     if deferred_row:
