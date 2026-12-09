@@ -462,6 +462,7 @@ const panel=interaction(access),run=platformRun({...base,status:'failed',can_rec
 for(const h of [panel,run])assert(!h.includes('6080')&&!h.includes('vnc.html')&&!h.includes('Docker'),'still noVNC/Docker: '+h);
 assert(panel.includes(bh)&&run.includes(bh),'missing BOSS desk hint');
 assert(interaction({...access,params:{platform:'liepin'}}).includes(lh),'liepin login panel not pointing to liepin window');
+assert(interaction({...access,interaction:{...access.interaction,label:'猎聘'}}).includes('<h2>等待登录 猎聘</h2>')&&panel.includes('<h2>等待登录 BOSS</h2>'),'login heading not per platform');
 state.attention=[{id:'a2',kind:'login',platform:'liepin',title:'【猎聘】需要重新登录',detail:'d',status:'pending',created_at:1,history:[]}];
 let todo=attentionView();assert(todo.includes(lh)&&!todo.includes(bh),'liepin todo points to BOSS window');
 // Docker：有画面时给该平台自己的链接。

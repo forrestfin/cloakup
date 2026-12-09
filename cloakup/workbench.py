@@ -2133,15 +2133,17 @@ class Workbench:
             return access.access_ready(obs)
 
     async def wait_for_access(self,job,session,reason):
-        prompt=('请在操作浏览器完成 BOSS 招聘者账号登录。平台会自动检测，核验后继续当前任务。'
-                if reason=='login' else 'BOSS 需要人工完成页面校验，请在操作浏览器处理。平台核验后继续当前任务。')
+        # 12-09 管理员：提示按会话所属平台写（猎聘曾显示成 BOSS）；BOSS 原文不变。
+        label=adapter_of(session).label
+        prompt=(f'请在操作浏览器完成 {label} 招聘者账号登录。平台会自动检测，核验后继续当前任务。'
+                if reason=='login' else f'{label} 需要人工完成页面校验，请在操作浏览器处理。平台核验后继续当前任务。')
         job.update(status='waiting',error=None,access_wait={'reason':reason,'since':time.time()})
-        interaction={'id':uuid.uuid4().hex,'kind':'browser_access','reason':reason,'prompt':prompt}
+        interaction={'id':uuid.uuid4().hex,'kind':'browser_access','reason':reason,'prompt':prompt,'label':label}
         job['interaction']=interaction
         future=self.loop.create_future()
         self.answers[job['id']]=future
         self.access_sessions[job['id']]=session
-        self.event(job,'access_required','等待 BOSS 登录' if reason=='login' else '等待平台人工校验')
+        self.event(job,'access_required',f'等待 {label} 登录' if reason=='login' else '等待平台人工校验')
         try:
             while not future.done():
                 await asyncio.wait({future},timeout=3)

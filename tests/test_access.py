@@ -910,3 +910,23 @@ def test_recorder_exclude_and_host_checks():
     a=access.risk_scripts(r'(^|\.)liepin\.com$','.notice-x')
     assert a is access.risk_scripts(r'(^|\.)liepin\.com$','.notice-x') and a!=access.risk_scripts(r'(^|\.)liepin\.com$')
     assert all('".notice-x"' in js for js in a)
+
+
+def test_liepin_login_prompt_names_liepin_not_boss_12_09(manager,monkeypatch):
+    # 12-09 管理员：猎聘的等待登录／校验提示写成了 BOSS（提示、事件、面板标题都写死 BOSS）。按会话所属平台写；BOSS 原文不变。
+    async def read(session): return observation()
+    monkeypatch.setattr(manager,'access_observation',read)
+    async def scenario(session,reason):
+        j=job();manager.jobs[j['id']]=j
+        waiting=asyncio.create_task(manager.wait_for_access(j,session,reason))
+        await asyncio.sleep(0)
+        q=dict(j['interaction']);msg=j['events'][-1]['message']
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):await waiting
+        return q,msg
+    q,msg=asyncio.run(scenario(NS(platform='liepin'),'login'))
+    assert 'BOSS' not in q['prompt']+msg and '猎聘' in q['prompt'] and q['label']=='猎聘' and msg=='等待 猎聘 登录'
+    q,_=asyncio.run(scenario(NS(platform='liepin'),'verification'))
+    assert 'BOSS' not in q['prompt'] and q['prompt'].startswith('猎聘')
+    q,msg=asyncio.run(scenario(object(),'login'))
+    assert q['prompt']=='请在操作浏览器完成 BOSS 招聘者账号登录。平台会自动检测，核验后继续当前任务。' and q['label']=='BOSS' and msg=='等待 BOSS 登录'
