@@ -538,12 +538,14 @@ async def test_job_change_on_a_paused_task_keeps_the_pause_reason_12_07(setup):
 
 
 async def test_greeting_alternates_change_applies_at_the_safe_point_12_09(setup):
-    # 12-09 管理员：猎聘招呼语轮换。保存备用招呼语＝岗位变更“更新备用招呼语”：与搜索条件一样不改发布版本，执行器安全点换上；只有猎聘任务能设
-    # （BOSS 的招呼语是平台上每个职位预设的一句，由平台发出）。重新保存会清掉“平台上找不到”的停用记录。
+    # 12-09 管理员：招呼语轮换。保存备用招呼语＝岗位变更“更新备用招呼语”：与搜索条件一样不改发布版本，执行器安全点换上；
+    # 猎聘、BOSS 都能设。重新保存会清掉“平台上找不到”的停用记录。
     from cloakup import job_sourcing
     s=setup;task,case=_liepin_released(s);release=s.m.db.get('agent_release',task['id'])['version_id']
     with pytest.raises(ValueError,match='最多 2 句'):jc.request(s.m,task['id'],{'action':'greeting_alternates','case_id':case['id'],'greeting_alternates':['a','b','c']})
-    with pytest.raises(ValueError,match='只有猎聘'):jc.request(s.m,s.task['id'],{'action':'greeting_alternates','case_id':s.a['id'],'greeting_alternates':['甲']})
+    # BOSS 岗位也可以设（系统每天轮到一句、写到平台上该职位的招呼语）；这里任务没在跑，立即生效。
+    assert jc.request(s.m,s.task['id'],{'action':'greeting_alternates','case_id':s.a['id'],'greeting_alternates':['看到您的经历，想和您聊聊']})['status']=='applied'
+    assert s.m.cases.load(s.a['id'])['job_sourcing'][job_sourcing.ALTERNATES]==['看到您的经历，想和您聊聊']
     live=s.m.cases.load(case['id']);live[job_sourcing.UNAVAILABLE]=['旧的一句'];s.m.cases.save(live)
     s.busy['job']={'id':'run','mode':'liepin_autopilot'}
     record=jc.request(s.m,task['id'],{'action':'greeting_alternates','case_id':case['id'],'greeting_alternates':['看到您的经历，想和您聊聊']})

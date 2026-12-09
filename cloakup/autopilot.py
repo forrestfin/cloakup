@@ -1126,8 +1126,17 @@ def clear_manual_review(store,case,person):
 
 
 async def _release_selection(P,session,chat_id):
-    """处理完一个会话后让会话区回到未选中（有 release_selection 的平台，如猎聘）；结果只记日志。"""
-    if not hasattr(P.chat,'release_selection'):return
+    """处理完一个会话后记下“要让会话区回到未选中”（有 release_selection 的平台，如猎聘），本身不碰页面。
+    12-09 检视：原来每个会话后都点“新招呼 → 全部”，12-08 猎聘一天 135 次、约 270 次点击，占当天页面操作近四成，是最固定的一段路径，
+    当天页面操作也因此在 16 点用完。下一个会话马上要打开时选中的本来就要换，改为这个岗位的收件循环结束时由 _flush_release 只做一次。"""
+    if hasattr(P.chat,'release_selection'):session._release_pending=chat_id
+
+
+async def _flush_release(P,session):
+    """收件循环正常结束时做一次取消选中；中途因页面问题、预算等异常退出的不做（留到下一轮结束，管理员 12-01 接受“先已读、后回复”）。结果只记日志。"""
+    chat_id=getattr(session,'_release_pending',None)
+    if chat_id is None:return
+    session._release_pending=None
     released=await P.chat.release_selection(session)
     from .logbook import log
     log('action',type='release_selection',platform=P.platform,chat_id=chat_id,released=bool(released),actor='executor')
@@ -1361,6 +1370,7 @@ async def sync_and_follow(manager,job,session,case):
             from .logbook import log
             log('state',type='idle_open_backoff',platform=P.platform,case_id=case['id'],candidate_id=fresh['id'],actor='executor',reason=sorted(reasons),count=idle,next_at=fresh['idle_open']['next_at'])
         await _release_selection(P,session,row['chat_id'])
+    await _flush_release(P,session)
     if FM:settle_first_contacts(manager,job,case['id'],rows,FM,P.platform)
     if deferred_row:
         raise deferred_row
@@ -1492,6 +1502,12 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
 
     def greeting_text(case):
         from .greeting_policy import render as render_greeting
+        from .job_sourcing import ALTERNATES,greeting_choices,todays_greeting
+        if LC is None and (case.get('job_sourcing') or {}).get(ALTERNATES):
+            # 12-09 BOSS 招呼语按天轮换：首聊记录写平台上实际会发出的那一句。今天轮到的那句由 greeting_policy.ensure 写入并读回核对（核对通过后
+            # platform_greeting_text 就是它）；写入没成功时（照写不拦）平台上还是上一次核对过的那句，记录跟着平台走。
+            seen=store.load(case['id']).get('platform_greeting_text')
+            return seen if seen in greeting_choices(case) else todays_greeting(case)
         return render_greeting(case['desired_greeting'],case) if case.get('desired_greeting') else case.get('platform_greeting_text')
 
     def greeting_refused(text):

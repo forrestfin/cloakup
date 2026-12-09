@@ -108,7 +108,8 @@ async def synchronize(session,title,text,before,guard,before_save):
 async def ensure(manager,job,session,case):
  job_identity=adapter_of(session).recommend.job_identity
  task_id=case.get('task_policy',{}).get('task_id') or job.get('task_id') or 'legacy'
- ident=key(task_id,case['id']);text=render(case.get('desired_greeting',''),case)
+ from .job_sourcing import todays_greeting  # 12-09：有备用招呼语的岗位每天轮到一句，没有的就是主句
+ ident=key(task_id,case['id']);text=todays_greeting(case)
  if not text:raise GreetingUnavailable('任务尚未配置首聊话术')
  try:prior=manager.db.get('greeting_readiness',ident)
  except FileNotFoundError:prior={}
@@ -120,7 +121,7 @@ async def ensure(manager,job,session,case):
   await manager.checkpoint(job)
   current=manager.cases.load(case['id'])
   if hasattr(manager,'account_execution') and job.get('account_runner') and not manager.account_execution.can_send(case['id']):raise GreetingUnavailable('任务已暂停或不在执行窗口，未继续修改')
-  if current.get('task_policy',{}).get('revision',0)!=revision or render(current.get('desired_greeting',''),current)!=text:raise GreetingUnavailable('任务话术配置已变化，未继续修改')
+  if current.get('task_policy',{}).get('revision',0)!=revision or todays_greeting(current)!=text:raise GreetingUnavailable('任务话术配置已变化，未继续修改')
  try:
   manager.db.put('greeting_readiness',ident,state)
   await guard();before=await asyncio.wait_for(read_settings(session),60);matches=[r for r in before['rows'] if r.get('title')==case['job']['label']]

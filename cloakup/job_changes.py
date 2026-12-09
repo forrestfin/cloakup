@@ -85,8 +85,7 @@ def request(manager,task_id,body):
         case=_check_addable(manager,task_id,members,cid)
     elif action in ('withdraw','resume','remove','must_haves','search_preset','greeting_alternates') and not member:raise ValueError('岗位不在任务中')
     elif action=='greeting_alternates':
-        # 12-09 管理员：猎聘招呼语轮换。原文由管理员在猎聘预存，系统只选用；不进发布快照，安全点换上。
-        if _platform(manager,task_id)!='liepin':raise ValueError('只有猎聘岗位可以设备用招呼语（BOSS 的招呼语由平台按职位预设的一句发出）')
+        # 12-09 管理员：招呼语轮换。猎聘：原文由管理员在猎聘预存，系统按候选人选用；BOSS：系统每天轮到一句，首聊前写到平台上该职位的招呼语并读回核对。不进发布快照，安全点换上。
         from .job_sourcing import checked_alternates
         payload={'greeting_alternates':checked_alternates(body.get('greeting_alternates'),manager.cases.load(cid))}
     elif action=='search_preset':

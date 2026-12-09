@@ -48,6 +48,7 @@ def checked_alternates(items,case):
   if not isinstance(item,str):raise ValueError('每句备用招呼语必须为文字')
   text=item.strip()
   if not 1<=len(text)<=100:raise ValueError('每句备用招呼语为 1 至 100 字')
+  text=render(text,case)  # 与主句同一套校验：只认 {{岗位名称}}，并代入岗位名
   if find(text):raise ValueError('备用招呼语里不能有联系方式（网址、微信、微博、邮箱、电话）')
   if text!=main and text not in result:result.append(text)
  if len(result)>ALTERNATES_MAX:raise ValueError(f'备用招呼语最多 {ALTERNATES_MAX} 句')
@@ -59,6 +60,16 @@ def greeting_choices(case):
  if not main:return []
  off=case.get(UNAVAILABLE) or []
  return [main,*[t for t in (case.get('job_sourcing') or {}).get(ALTERNATES) or [] if isinstance(t,str) and t and t!=main and t not in off]]
+
+def todays_greeting(case,now=None):
+ """BOSS 岗位今天用哪一句招呼语（12-09 管理员：BOSS 也轮换）。BOSS 的招呼语是平台上每个职位预设的一句、由平台发出，所以按天轮：
+ 有备用句时每天在主句和备用句里随机取一句（按岗位 + 日期取稳定值，同一天不变；管理员定：随机，不按固定顺序），首聊前由 greeting_policy.ensure 写到平台并读回核对；没有备用句、或不是 BOSS 岗位，就是主句。"""
+ choices=greeting_choices(case)
+ if not choices:return ''
+ if len(choices)==1 or (case.get('platform') or 'boss')!='boss':return choices[0]
+ from .autonomy import day_key
+ from .pacing import stable_fraction
+ return choices[min(len(choices)-1,int(stable_fraction('greeting_day',case.get('id'),day_key(now))*len(choices)))]
 
 def must_haves_revision(items):
  if not items:return ''

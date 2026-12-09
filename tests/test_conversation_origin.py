@@ -77,6 +77,17 @@ async def test_candidate_started_chat_is_taken_over(world):
     assert chat.released == [1]
 
 
+async def test_selection_is_released_once_per_round_not_per_conversation_12_09(world):
+    # 12-09 检视，猎聘 12-08 现场：每处理完一个会话都点“新招呼 → 全部”，一天 135 次、约 270 次点击，占当天 707 次页面操作近四成，
+    # 当天页面操作 16:06 用完。下一个会话马上要打开，选中的本来就要换：一轮处理几个会话都只在最后取消选中一次。
+    case = world.case()
+    rows = [{'chat_id': f'g{i}', 'text': '你好', 'unread': True, 'new_greeting': True} for i in range(3)]
+    chat = _Chat(rows, {f'g{i}': {'messages': [_msg(i, 'in')], 'first_direction': 'in'} for i in range(3)})
+    world.install(chat)
+    await world.round(case['id'])
+    assert chat.opened == ['g0', 'g1', 'g2'] and len(world.conversations) == 3 and chat.released == [1]
+
+
 async def test_admin_started_chat_stays_untouched_after_candidate_replies(world):
     # 12-01 3a Review Focus 1，现场：12-01 周先生会话——管理员手动打的招呼，候选人后来回了消息；最早一条仍是我方、本机没有系统发送记录。
     # → admin_manual：不回复（不进决策），计入日报事件；下一轮列表上再出现（摘要已变）也不再打开。

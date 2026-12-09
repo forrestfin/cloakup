@@ -299,7 +299,7 @@ async def greeting_settings(manager,task_id):
         raise ValueError(reason)
     titles={c['job']['label'] for c in cases}
     return {'task_id':task_id,'platform_enabled':settings['enabled'],'open_editor':settings['open_editor'],'rows':[r for r in settings['rows'] if r.get('title') in titles],
-            'expected':[{'case_id':c['id'],'title':c['job']['label'],'text':render(c.get('job_sourcing',{}).get('greeting',c.get('desired_greeting','')),c)} for c in cases],'business_writes':0,'settings_writes':0}
+            'expected':[{'case_id':c['id'],'title':c['job']['label'],'text':__import__('cloakup.job_sourcing',fromlist=['todays_greeting']).todays_greeting(c) if (c.get('job_sourcing') or {}).get('greeting_alternates') else render(c.get('job_sourcing',{}).get('greeting',c.get('desired_greeting','')),c)} for c in cases],'business_writes':0,'settings_writes':0}
 
 
 @_exclusive

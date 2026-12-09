@@ -197,3 +197,21 @@ async def test_dialog_job_check_still_rejects_other_or_ambiguous_jobs_and_says_w
  with pytest.raises(gp.GreetingUnavailable) as err:await gp.synchronize(session,'招聘顾问','新话术',snapshot('旧'),AsyncMock(),lambda:None)
  session.type_text.assert_not_awaited();click.assert_not_awaited()
  assert '编辑窗口未唯一核实当前岗位' in str(err.value) and ('选中 %d 个' % len(selected)) in str(err.value)
+
+async def test_boss_greeting_rotates_by_day_through_the_settings_write_12_09(env,monkeypatch):
+ # 12-09 管理员：BOSS 招呼语也要轮换。BOSS 的招呼语是平台上每个职位预设的一句、由平台发出，所以按天换：岗位有备用招呼语时，
+ # 每天在主句和备用句里随机取一句，首聊前照旧走“读设置 → 不一致就改写 → 读回核对”，一天最多改写一次；没有备用句的岗位与原来一字不差。
+ import cloakup.job_sourcing as js
+ m,j,s,c=env;main=c['desired_greeting'];base=1796800000.0
+ assert js.todays_greeting(c,base)==main
+ c.setdefault('job_sourcing',{})[js.ALTERNATES]=['备用一句','备用二句'];m.cases.save(c);c=m.cases.load(c['id'])
+ month=[js.todays_greeting(c,base+86400*i) for i in range(30)]   # 每天随机取一句（不按固定顺序），同一天不变
+ assert set(month)=={main,'备用一句','备用二句'} and js.todays_greeting(c,base)==js.todays_greeting(c,base+3600)
+ assert js.todays_greeting({**c,'platform':'liepin'},base)==main   # 猎聘按候选人选（autopilot.pick_greeting），不按天
+ today=js.todays_greeting(c);monkeypatch.setattr(gp,'read_settings',AsyncMock(side_effect=[snapshot(main if today!=main else '备用一句'),snapshot(today)]))
+ wrote=[]
+ async def sync(session,title,text,before,guard,before_save):wrote.append(text);await guard();before_save()
+ monkeypatch.setattr(gp,'synchronize',sync)
+ assert await gp.ensure(m,j,s,c) and wrote==[today]
+ state=m.db.list('greeting_readiness')[0]
+ assert state['status']=='verified' and state['expected_text']==today and m.cases.load(c['id'])['platform_greeting_text']==today

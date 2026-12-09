@@ -324,8 +324,9 @@ def current_greeting(session,title,text,job_id):
 def greeting_reusable(manager,job,session,case):
     """11-28 第三批 D：首聊前能否复用招呼语凭证、不再打开设置页。凭证在 GREETING_TTL 内、岗位和话术没变、本任务上次核对已成功
     （不是写入失败、不是保存结果待核实）才返回凭证；否则返回 None，照旧重读。"""
-    from .greeting_policy import key,render,stamp
-    try:text=render(case.get('desired_greeting',''),case)
+    from .greeting_policy import key,stamp
+    from .job_sourcing import todays_greeting
+    try:text=todays_greeting(case)
     except ValueError:return None
     if not text:return None
     task_id=case.get('task_policy',{}).get('task_id') or job.get('task_id') or 'legacy'
