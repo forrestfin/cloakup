@@ -368,3 +368,19 @@ def test_liepin_view_cap_follows_level(db):
     liepin['config']['execution']['profile_view_cap'] = 10;assert jq.views_remaining(s, liepin, 'l', DAY, db=db) == 0
     liepin['config']['execution']['profile_view_cap'] = 12;assert jq.views_remaining(s, liepin, 'l', DAY, db=db) == 2
     boss = _task([{'case_id': 'a', 'weight': 1, 'outreach': 'active'}]);assert jq.views_remaining(s, boss, 'a', DAY, db=db) == 20
+
+
+def test_daily_cap_varies_by_day_within_85_to_100_percent_12_09(monkeypatch, db):
+    """12-09 管理员：每天首聊上限在当前级别的 85%–100% 里取（设计第 9 项，收窄后），只会更少；同一天同一平台不变，不同天有起伏。"""
+    monkeypatch.setattr(jq, 'DAILY_VOLUME_SPREAD', (0.85, 1.0))
+    base = 1796800000.0
+    for cap in (5, 8, 20, 50):
+        seen = {jq.todays_cap('liepin', cap, base + 86400 * i) for i in range(60)}
+        assert min(seen) >= max(1, round(cap * 0.85)) and max(seen) <= cap and (len(seen) > 1 or cap == 5)
+    assert jq.todays_cap('liepin', 50, base) == jq.todays_cap('liepin', 50, base + 60)
+    assert any(jq.todays_cap('liepin', 50, base + 86400 * i) != jq.todays_cap('boss', 50, base + 86400 * i) for i in range(10))
+    assert jq.todays_cap('boss', 0, base) == 0 and jq.todays_cap('boss', 1, base) == 1
+    db.put('outreach_level', 'liepin', {'id': 'liepin', 'level': 5})
+    assert 43 <= jq.account_cap(db, 'liepin') <= 50 and jq.cap_kw(db, 'liepin') == {'cap': jq.account_cap(db, 'liepin')}
+    monkeypatch.setattr(jq, 'DAILY_VOLUME_SPREAD', None)
+    assert jq.account_cap(db, 'liepin') == 50 and jq.todays_cap('liepin', 50, base) == 50

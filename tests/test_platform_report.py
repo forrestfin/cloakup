@@ -132,14 +132,17 @@ def test_repeated_opens_of_one_conversation_are_reported_12_09(env):
     case = manager.cases.load(lp['id']);pid = next(iter(case['candidates']))
     for i in range(7):manager.cases.audit(case, 'conversation_visit', candidate_id=pid, chat_id='c1', triggers=['追聊到期'], result='verified', at=at(10, i))
     manager.cases.audit(case, 'conversation_visit', candidate_id='other', chat_id='c2', triggers=['新未读', '列表摘要变化'], result='verified', at=at(10, 9))
+    # 夹具里这位当天有发出的消息，不算没有结果；另一位当天什么都没发，只因待核验被打开 3 次。
+    for i in range(3):manager.cases.audit(case, 'conversation_visit', candidate_id='quiet', chat_id='c3', triggers=['资料或回执待核验'], result='verified', at=at(10, i))
     case = manager.cases.load(lp['id'])
     for a in case['audit']:
         if a.get('kind') == 'conversation_visit':a['at'] = at(10, 5)
     manager.cases.save(case)
     r = pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'liepin', now=at(22, 0))
     m = r['behaviour']['metrics']
-    assert m['conversation_opens'] == 8 and m['max_opens_one_conversation'] == 7 and m['open_reasons'] == {'追聊到期': 7, '新未读': 1, '列表摘要变化': 1}
+    assert m['conversation_opens'] == 11 and m['max_opens_one_conversation'] == 7 and m['open_reasons'] == {'追聊到期': 7, '资料或回执待核验': 3, '新未读': 1, '列表摘要变化': 1}
     assert m['first_action'] == '10:00' and m['last_action'] == '10:04'
+    assert m['idle_opens'] == 3   # 只因追聊到期／待核验打开、当天没发出任何消息的次数（设计日报配套“无结果打开次数”）
     assert any(f['name'] == '同一会话反复打开' and f['level'] == 'medium' for f in r['behaviour']['flags'])
     text = pr.render_markdown(r)
-    assert '共打开 8 次，同一会话最多 7 次' in text and '追聊到期 7' in text and '第一次操作 10:00' in text and '张三丰' not in text
+    assert '共打开 11 次，同一会话最多 7 次，没有结果的打开 3 次' in text and '追聊到期 7' in text and '第一次操作 10:00' in text and '张三丰' not in text

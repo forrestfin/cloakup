@@ -848,3 +848,30 @@ def test_row_hash_ignores_the_time_label_12_08():
     # 旧算法存下的哈希：内容没变时认得出，不因换算法把所有会话打开一遍（12-04 现场：二十多个会话逐个打开、预算用完）。
     assert A._row_hash_v1(row) != A._row_hash(row) and A.row_unchanged(A._row_hash_v1(row), row) and A.row_unchanged(A._row_hash(row), row)
     assert not A.row_unchanged(A._row_hash_v1(row), {**row, 'unread': True}) and not A.row_unchanged('', row)
+
+
+async def test_liepin_greeting_rotates_and_a_missing_alternate_is_switched_off_12_09(liepin_env, monkeypatch):
+    # 12-09 管理员：猎聘招呼语轮换（12-08 日报：同一句招呼语当天 5 次首聊里用了 4 次）。每位候选人在主句和备用句里稳定地选一句；
+    # 选中的备用句在开聊弹窗里找不到全等且唯一的一条：这次不发、停用这一句并生成待办，岗位不放下，继续用其余句子首聊。
+    from cloakup import daily_report, job_sourcing, liepin_contact
+    from cloakup.attention import AttentionStore
+    env = liepin_env;_auto(monkeypatch)
+    case = env.case();case['job_sourcing'][job_sourcing.ALTERNATES] = ['备用一句', '备用二句'];env.store.save(case)
+    assert {ap.pick_greeting(env.case(), f'c{i}') for i in range(60)} == {GREETING, '备用一句', '备用二句'}
+    assert ap.pick_greeting(env.case(), 'c1') == ap.pick_greeting(env.case(), 'c1')
+    assert ap.pick_greeting({**env.case(), 'platform': 'boss'}, 'c1') == GREETING   # BOSS 的招呼语由平台发出，不轮换
+    monkeypatch.setattr(ap, 'stable_fraction', lambda *key: 0.5)   # 三句里取中间一句；停用后两句里取后一句
+    env.seen.fail[('contact_once', 'res0000')] = liepin_contact.ContactSetupMismatch('greeting')
+    job = env_job()
+    assert await ap.first_contact(env.m, job, env.session, env.case()) == 'contacted'
+    texts = {p['profile'].get('geek_id'): (m['text'], m['status']) for p, m in _first_contacts(env)}
+    assert texts['res0000'] == ('备用一句', 'stale') and texts['res0001'][0] == '备用二句' and texts['res0001'][1] not in ('stale', 'delivery_unknown')
+    case = env.case()
+    assert case[job_sourcing.UNAVAILABLE] == ['备用一句'] and 'first_contact_hold' not in case and not job.get('outreach_exhausted')
+    [event] = [e for e in env.seen.events if '备用招呼语' in e]
+    assert '备用一句' not in event and daily_report._classify({'kind': 'step', 'message': event}) == ('contact_setup', 'manual')
+    s = AttentionStore(env.db)
+    [todo] = [t for t in s.reconcile([], [env.case()]) if t['kind'] == 'liepin_greeting_alternate']
+    assert todo['status'] == 'pending' and '备用一句' in todo['detail'] and '测试职位A' in todo['detail']
+    case = env.case();case.pop(job_sourcing.UNAVAILABLE);env.store.save(case)
+    assert [t['status'] for t in s.reconcile([], [env.case()]) if t['kind'] == 'liepin_greeting_alternate'] == ['resolved']

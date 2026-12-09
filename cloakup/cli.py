@@ -458,6 +458,8 @@ def main(argv: list[str] | None = None) -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
     if a.cmd == "web":
         from .workbench import serve
+        from .process_dirs import start as start_pruning
+        start_pruning(Path(a.root))  # 12-09：模型调用和验收留下的过程目录只留 7 天（后台线程，启动时一次，之后约每天一次）
         serve(Path(a.root), a.port)
         return
     if a.cmd == "report":

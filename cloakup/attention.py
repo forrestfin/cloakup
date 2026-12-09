@@ -730,6 +730,16 @@ class AttentionStore:
             # 12-02 猎聘第 3b 批 Task 5：猎聘首聊被放下的两种岗位级原因（autopilot.first_contact 记在 case['first_contact_hold']，核对通过后清掉，待办随之自动关闭）。
             from . import liepin_contact as LC
             held=case.get('first_contact_hold') or {}
+            # 12-09 招呼语轮换：开聊弹窗里找不到的备用招呼语（autopilot.first_contact 记在 case['greeting_unavailable']）。管理员重新保存备用招呼语后清掉，待办随之关闭。
+            from .job_sourcing import ALTERNATES,UNAVAILABLE
+            missing=[t for t in case.get(UNAVAILABLE) or [] if t in ((case.get('job_sourcing') or {}).get(ALTERNATES) or [])]
+            if missing:
+                label=case.get('job',{}).get('label','')
+                add('liepin_greeting_alternate:'+case['id'],'liepin_greeting_alternate','猎聘上找不到岗位「'+label+'」的备用招呼语，已停用',
+                    '发生了什么：系统给岗位「'+label+'」开聊时，开聊弹窗的打招呼语里没有与下面的备用招呼语原文完全相同且唯一的一条：'+'；'.join('「'+t+'」' for t in missing)+'。'
+                    '已做：那一次没有点“立即开聊”、没有发出消息，发送占位已释放；这句备用招呼语已停用，岗位继续用主句和其余备用句首聊，回复和追聊照常。'
+                    '需要：请在猎聘的打招呼语设置里预存这段原文（要完全一致），然后在岗位页重新保存备用招呼语；不想用这一句就在岗位页删掉它再保存。保存生效后此待办自动关闭。',
+                    case_id=case['id'],job_label=label,count=len(missing))
             if held.get('kind')=='greeting_contact':
                 # 岗位的首聊招呼语里有联系方式：只写类别，不写原文。岗位话术改好（现在的话术查不出联系方式）就关闭，不必等下一批。
                 from .contact_filter import LABELS,CATEGORIES,find

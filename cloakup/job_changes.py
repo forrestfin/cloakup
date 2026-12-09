@@ -19,7 +19,7 @@ from .sourcing import TERMINAL
 from .sourcing_platform import busy_on
 
 KIND='job_change'
-ACTIONS={'add':'加入岗位','withdraw':'撤下岗位','resume':'恢复首聊','remove':'移除岗位','weights':'调整岗位权重','limit':'调整每日首聊总额','must_haves':'更新必须项','search_preset':'更新搜索条件'}
+ACTIONS={'add':'加入岗位','withdraw':'撤下岗位','resume':'恢复首聊','remove':'移除岗位','weights':'调整岗位权重','limit':'调整每日首聊总额','must_haves':'更新必须项','search_preset':'更新搜索条件','greeting_alternates':'更新备用招呼语'}
 OPEN=('testing','pending')
 UNCONFIGURED='请先确认该岗位的问候语、事实和寻访条件'
 
@@ -83,7 +83,12 @@ def request(manager,task_id,body):
     if action=='add':
         payload={'weight':_weight(body.get('weight',1))}
         case=_check_addable(manager,task_id,members,cid)
-    elif action in ('withdraw','resume','remove','must_haves','search_preset') and not member:raise ValueError('岗位不在任务中')
+    elif action in ('withdraw','resume','remove','must_haves','search_preset','greeting_alternates') and not member:raise ValueError('岗位不在任务中')
+    elif action=='greeting_alternates':
+        # 12-09 管理员：猎聘招呼语轮换。原文由管理员在猎聘预存，系统只选用；不进发布快照，安全点换上。
+        if _platform(manager,task_id)!='liepin':raise ValueError('只有猎聘岗位可以设备用招呼语（BOSS 的招呼语由平台按职位预设的一句发出）')
+        from .job_sourcing import checked_alternates
+        payload={'greeting_alternates':checked_alternates(body.get('greeting_alternates'),manager.cases.load(cid))}
     elif action=='search_preset':
         # 12-04 管理员：岗位页“猎聘搜索条件”。只影响找到哪些人（初筛仍按必须项），不进发布快照、不验收，安全点换上。
         if _platform(manager,task_id)!='liepin':raise ValueError('只有猎聘岗位可以设搜索条件')
@@ -250,6 +255,22 @@ def apply_pending(manager,params=None,platform=None):
             _fail(record,str(exc) or type(exc).__name__);db.put(KIND,record['id'],record)
     return applied
 
+def _apply_greeting_alternates(manager,record):
+    """12-09：只写本机岗位的 job_sourcing.greeting_alternates（空列表即清除），并清掉“平台上找不到”的停用记录；不碰发布版本与任务绑定。"""
+    from .job_sourcing import ALTERNATES,UNAVAILABLE
+    from .logbook import log
+    if record['case_id'] not in (manager.definitions.get(record['task_id'])['config'].get('case_ids') or []):raise ValueError('岗位不在任务中，备用招呼语未生效')
+    case=manager.cases.load(record['case_id']);texts=list(record['payload']['greeting_alternates'])
+    profile=copy.deepcopy(case.get('job_sourcing') or {})
+    if texts:profile[ALTERNATES]=texts
+    else:profile.pop(ALTERNATES,None)
+    case['job_sourcing']=profile;case.pop(UNAVAILABLE,None);manager.cases.save(case)
+    manager.cases.audit(manager.cases.load(record['case_id']),'greeting_alternates_applied',count=len(texts))
+    record={**record,'status':'applied','applied_at':time.time()};manager.db.put(KIND,record['id'],record)
+    log('state',type='job_change',task_id=record['task_id'],case_id=record['case_id'],action='greeting_alternates',step='applied',actor='admin',reason='job_change:greeting_alternates',count=len(texts))
+    return record
+
+
 
 def apply(manager,record):
     """基于当前生效版本重新组装并原子提交：发布包、生效版本、任务、受影响岗位、运行中任务的绑定。"""
@@ -258,6 +279,7 @@ def apply(manager,record):
     from .task_policy import overlay
     if record.get('release_exempt'):return _apply_exempt_must_haves(manager,record)
     if record['action']=='search_preset':return _apply_search_preset(manager,record)
+    if record['action']=='greeting_alternates':return _apply_greeting_alternates(manager,record)
     db=manager.db;now=time.time();task_id=record['task_id'];action=record['action'];cid=record.get('case_id')
     release,base=_current(manager,task_id);task=manager.definitions.get(task_id)
     bundle=copy.deepcopy(base['bundle']);cfg=bundle['config'];members=job_members.normalize(copy.deepcopy(cfg))

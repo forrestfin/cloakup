@@ -26,6 +26,7 @@ def _pinned_limits(request, monkeypatch):
     monkeypatch.setattr('cloakup.task_policy.WINDOW_EDGE', None)
     monkeypatch.setattr('cloakup.account_execution.POLL_DAY_SPREAD', None)
     monkeypatch.setattr('cloakup.account_execution.DUTY_WORK_SPREAD', None)
+    monkeypatch.setattr('cloakup.job_quota.DAILY_VOLUME_SPREAD', None)   # 12-09：每天首聊上限取 85%–100% 另有用例
     if request.node.get_closest_marker('real_limits'):return
     from cloakup import autopilot
     monkeypatch.setattr(autopilot, 'FIRST_CONTACT_REVIEWS_PER_BATCH', (autopilot.FIRST_CONTACT_REVIEWS_PER_BATCH[1],) * 2)

@@ -295,6 +295,16 @@ CONTACT_BLOCKED='发给候选人的文字里有联系方式，本条未发送'
 FIRST_CONTACT_HANDED='猎聘首聊交给管理员代点'
 GREETING_CONTACT='首聊招呼语里有联系方式'
 CONTACT_SETUP_MISMATCH='猎聘开聊弹窗与岗位记录对不上'
+
+
+def pick_greeting(case,cid):
+    """这位候选人首聊用哪一句招呼语。12-09 管理员：猎聘在主句和管理员预存的备用句里按候选人稳定地选一句（重试还是同一句，停用的不选）；
+    BOSS 的招呼语由平台按职位预设的一句发出，只有主句。没有主句时沿用平台上读到的招呼语。"""
+    from .job_sourcing import greeting_choices
+    choices=greeting_choices(case)
+    if not choices:return case.get('platform_greeting_text')
+    if job_quota.case_platform(case)!='liepin' or len(choices)==1:return choices[0]
+    return choices[min(len(choices)-1,int(stable_fraction('greeting',case['id'],cid)*len(choices)))]
 # 首聊记录的这些状态都不是“已发出”，但这位不再由系统开聊：等管理员代点、代点作废、在平台上已沟通过。
 FIRST_CONTACT_SETTLED=('admin_pending','expired','contacted_elsewhere')
 
@@ -1509,6 +1519,14 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
             say(person['profile'].get('display_name','候选人')+' 在'+P.label+'上已沟通过，没有点击、没有发出消息；继续查看下一位')
             return True
         store.save(current)
+        from .job_sourcing import ALTERNATES,UNAVAILABLE
+        if isinstance(exc,LC.ContactSetupMismatch) and exc.kind=='greeting' and m.get('text') in ((current.get('job_sourcing') or {}).get(ALTERNATES) or []):
+            # 12-09 招呼语轮换：对不上的是一句备用招呼语（平台上没有预存、改过或不唯一）。停用这一句、生成待办，岗位不放下，接着用其余句子首聊。
+            if m['text'] not in (current.get(UNAVAILABLE) or []):current[UNAVAILABLE]=[*(current.get(UNAVAILABLE) or []),m['text']]
+            store.save(current);store.audit(current,'greeting_alternate_unavailable',candidate_id=cid,message_id=mid,reason='开聊弹窗里没有与这句备用招呼语全等且唯一的一条，未点“立即开聊”、未发出')
+            log('state',type='first_contact_refused',case_id=case['id'],candidate_id=cid,actor='executor',reason='greeting_alternate_unavailable',mismatch=exc.kind,platform=P.platform)
+            manager.event(job,'step',f'{CONTACT_SETUP_MISMATCH}（一句备用招呼语在猎聘上找不到全等且唯一的一条）：没有发出消息，发送占位已释放；已停用这句备用招呼语并生成待办，岗位「{current["job"]["label"]}」继续用其余招呼语首聊')
+            return True
         if isinstance(exc,LC.ContactSetupMismatch):
             hold({'kind':'contact_setup','mismatch':exc.kind});park('contact_setup_mismatch')
             log('state',type='first_contact_refused',case_id=case['id'],candidate_id=cid,actor='executor',reason='contact_setup_mismatch',mismatch=exc.kind,platform=P.platform)
@@ -1661,7 +1679,7 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
                 pool,index=await move_on(case,card);continue
             store.save(case)
         # 11-26 管理员决定“照写不拦”：首聊记录用本任务的问候语；BOSS 实际发出的是该岗位现有招呼语（写入成功时二者一致）。
-        text=greeting_text(case)
+        text=pick_greeting(case,cid) if LC is not None else greeting_text(case)
         if not text and rehearsal is None:raise SourcingError('任务尚未配置首聊话术')  # 演练不发送，招呼语读自平台设置（run_outreach_rehearsal）
         from .decision_runtime import initial_contact_decision
         harness_id=await initial_contact_decision(manager,job,case,c)
@@ -2628,7 +2646,7 @@ def _outreach_hour_cap(manager,members,now,platform='boss'):
     时段取各运行中任务里最长的一天（时段未知按 7 小时），得到的上限最严。与当天已用多少无关，傍晚不加速。
     12-02 猎聘第 3b 批：有级别的平台，账号上限和每小时封顶取当前级别（account_cap、Level.hourly）；12-03 起 BOSS 也有级别（第 1 级仍是 8 和 2）。"""
     day=day_key(now);total=0;legacy=False;hours=[]
-    level=job_quota.level_limits(getattr(manager,'db',None),platform);cap=job_quota.ACCOUNT_DAILY_CAP if level is None else level.daily;tkw={} if level is None else {'cap':cap}
+    level=job_quota.level_limits(getattr(manager,'db',None),platform);cap=job_quota.ACCOUNT_DAILY_CAP if level is None else job_quota.todays_cap(platform,level.daily,now);tkw={} if level is None else {'cap':cap}
     for member in members:
         try:cfg=manager.definitions.get(member['id'])['config']
         except Exception:cfg={}

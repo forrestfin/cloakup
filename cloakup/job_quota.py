@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from . import job_members, outreach_level
 from .autonomy import day_key
 from .logbook import log
+from .pacing import stable_fraction
 
 # 11-28 警告后降强度（管理员选定低强度自动）：账号每天首聊 20 → 8，任务配置的 daily_new_limit 更大时按 8 算（现有配置不用改）；只能调小（更严）。
 # 12-03 起 BOSS 也按级别表（outreach_level.LEVELS['boss']：8 → 12 → 20）；这里只在没有级别表的平台上用到，与 BOSS 第 1 级相同。
@@ -25,6 +26,9 @@ HOURLY_CAP_MULTIPLIER=1.5
 HOURLY_CAP_MAX=2
 # 执行时段未知（未配置、未启用时段或今天不在执行日）时按 7 小时算（9:30–12:00、13:30–18:00；11-30 下午起点从 14:00 提前到 13:30 前为 6.5，11-28 警告后降强度前为 13 小时）。
 FALLBACK_WINDOW_HOURS=7
+# 12-09 管理员（设计 2026-12-09 第 9 项，由 70%–100% 收窄）：每天首聊上限在当前级别的 85%–100% 里取，按平台 + 日期取稳定值，同一天不变；只会更少。
+# None 表示不起伏（测试默认，见 tests/conftest.py）。
+DAILY_VOLUME_SPREAD=(0.85,1.0)
 HOUR_TZ=ZoneInfo('Asia/Shanghai')
 # 平台自己显示的“主动沟通”额度记录（autopilot.read_platform_quota 每天读一次存库，kind 同 autopilot.QUOTA_KIND）。
 PLATFORM_QUOTA_KIND='platform_quota'
@@ -49,9 +53,16 @@ def level_limits(db,platform:str):
     return outreach_level.LEVELS[platform][0] if db is None else outreach_level.limits(db,platform)
 
 
+def todays_cap(platform:str,cap:int,now=None)->int:
+    """当天实际用的首聊上限：级别值 cap 乘以当天的比例（DAILY_VOLUME_SPREAD），四舍五入，不超过 cap、cap 大于 0 时至少 1。"""
+    if not DAILY_VOLUME_SPREAD or cap<=0:return max(0,cap)
+    low,high=DAILY_VOLUME_SPREAD
+    return max(1,min(cap,round(cap*(low+(high-low)*stable_fraction('daily_volume',platform,day_key(now))))))
+
+
 def account_cap(db,platform:str)->int:
-    """账号每天首聊上限：有级别的平台取当前级别的每天首聊数，否则 ACCOUNT_DAILY_CAP。"""
-    level=level_limits(db,platform);return ACCOUNT_DAILY_CAP if level is None else level.daily
+    """账号每天首聊上限：有级别的平台取当前级别的每天首聊数，否则 ACCOUNT_DAILY_CAP；再按当天比例收一点（todays_cap）。"""
+    level=level_limits(db,platform);return todays_cap(platform,ACCOUNT_DAILY_CAP if level is None else level.daily)
 
 
 def limit_ceiling(platform:str,default:int)->int:
@@ -67,7 +78,7 @@ def level_kw(db,platform:str)->dict:
 
 def cap_kw(db,platform:str)->dict:
     """给 task_target、pick_case 的关键字参数：有级别的平台带上当前级别的每天首聊数；BOSS 为空，沿用 ACCOUNT_DAILY_CAP。"""
-    level=level_limits(db,platform);return {} if level is None else {'cap':level.daily}
+    level=level_limits(db,platform);return {} if level is None else {'cap':todays_cap(platform,level.daily)}
 
 
 def view_cap(db,platform:str)->int:

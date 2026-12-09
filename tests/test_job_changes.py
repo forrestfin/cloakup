@@ -535,3 +535,23 @@ async def test_job_change_on_a_paused_task_keeps_the_pause_reason_12_07(setup):
     s.m.account_execution.set_task(s.task['id'],[s.a['id']],'running',actor='admin',reason='start_or_resume')
     assert jc.request(s.m,s.task['id'],{'action':'limit','limit':6})['status']=='applied'
     assert _member(s)['history'][-1]['reason']=='job_change:limit'
+
+
+async def test_greeting_alternates_change_applies_at_the_safe_point_12_09(setup):
+    # 12-09 管理员：猎聘招呼语轮换。保存备用招呼语＝岗位变更“更新备用招呼语”：与搜索条件一样不改发布版本，执行器安全点换上；只有猎聘任务能设
+    # （BOSS 的招呼语是平台上每个职位预设的一句，由平台发出）。重新保存会清掉“平台上找不到”的停用记录。
+    from cloakup import job_sourcing
+    s=setup;task,case=_liepin_released(s);release=s.m.db.get('agent_release',task['id'])['version_id']
+    with pytest.raises(ValueError,match='最多 2 句'):jc.request(s.m,task['id'],{'action':'greeting_alternates','case_id':case['id'],'greeting_alternates':['a','b','c']})
+    with pytest.raises(ValueError,match='只有猎聘'):jc.request(s.m,s.task['id'],{'action':'greeting_alternates','case_id':s.a['id'],'greeting_alternates':['甲']})
+    live=s.m.cases.load(case['id']);live[job_sourcing.UNAVAILABLE]=['旧的一句'];s.m.cases.save(live)
+    s.busy['job']={'id':'run','mode':'liepin_autopilot'}
+    record=jc.request(s.m,task['id'],{'action':'greeting_alternates','case_id':case['id'],'greeting_alternates':['看到您的经历，想和您聊聊']})
+    assert record['status']=='pending' and 'test_id' not in record
+    assert jc.apply_pending(s.m,platform='liepin')[0]['status']=='applied'
+    live=s.m.cases.load(case['id'])
+    assert live['job_sourcing'][job_sourcing.ALTERNATES]==['看到您的经历，想和您聊聊'] and job_sourcing.UNAVAILABLE not in live
+    assert s.m.db.get('agent_release',task['id'])['version_id']==release and jc.describe(s.m,record).startswith('更新备用招呼语')
+    s.busy['job']=None
+    assert jc.request(s.m,task['id'],{'action':'greeting_alternates','case_id':case['id'],'greeting_alternates':[]})['status']=='applied'
+    assert job_sourcing.ALTERNATES not in s.m.cases.load(case['id'])['job_sourcing']

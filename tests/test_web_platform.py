@@ -268,7 +268,7 @@ let fetched=0;const api0=api;api=async(path,body)=>{if(path.includes('/rehearsal
 assert(rehearsalPanel(state.cases[0])==='','boss job shows rehearsal');await new Promise(r=>setTimeout(r,0));assert(fetched===0,'boss job fetched rehearsals');
 ''', with_sourcing=True)
     js = Path('cloakup/web/sourcing.js').read_text()
-    assert "(c.platform||'boss')!=='boss'?platformMustHaves(c)+(typeof searchPresetPanel==='function'?searchPresetPanel(c):'')+rehearsalPanel(c):''" in js
+    assert "(c.platform||'boss')!=='boss'?platformMustHaves(c)+(typeof searchPresetPanel==='function'?searchPresetPanel(c):'')+(typeof greetingAlternatesPanel==='function'?greetingAlternatesPanel(c):'')+rehearsalPanel(c):''" in js
 
 
 def test_writable_liepin_task_uses_publish_flow_and_reply_only_labels():

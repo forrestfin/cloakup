@@ -8,7 +8,15 @@ DRAFTS='must_have_drafts'
 # 12-04 管理员：岗位页“猎聘搜索条件”（liepin_search_plan.checked_preset），只存在本机岗位上，由岗位变更在安全点换上。
 PRESET='search_preset'
 # 只存在本机岗位上、不进寻访配置与发布快照的键：保存配置、按生效版本加载岗位时都原样保留。
-LOCAL_KEYS=(DRAFTS,PRESET)
+# 12-09 管理员：猎聘招呼语轮换。备用招呼语（最多 ALTERNATES_MAX 句）由管理员在猎聘预存、原文填到岗位页，系统只在主句和备用句里选用；
+# 与搜索条件一样只存在本机岗位上，由岗位变更 greeting_alternates 在安全点换上。BOSS 的招呼语是平台上每个职位预设的一句、由平台发出，不轮换。
+ALTERNATES='greeting_alternates'
+ALTERNATES_MAX=2
+# 岗位上的键：开聊弹窗里找不到（全等且唯一）的备用句，停用到管理员重新保存备用招呼语为止。
+UNAVAILABLE='greeting_unavailable'
+LOCAL_KEYS=(DRAFTS,PRESET,ALTERNATES)
+# 发布、按生效版本加载、保存必须项时仍留在本机岗位上的键（必须项草稿在这几处原来就不保留）。
+KEPT=(PRESET,ALTERNATES)
 
 def local(value,keys=LOCAL_KEYS):
  """job_sourcing 里只属于本机岗位的部分（见 LOCAL_KEYS）。按生效版本加载、发布时只带 (PRESET,)：必须项草稿在这两处原来就不保留，不改。"""
@@ -30,6 +38,27 @@ def checked_must_haves(items):
   result.append({'id':ident,'text':text,'source':item['source'],'note':note.strip(),'added_at':float(added) if isinstance(added,(int,float)) and not isinstance(added,bool) else time.time()})
  if len(result)>10:raise ValueError('每个岗位最多10条必须项')
  return result
+
+def checked_alternates(items,case):
+ """备用招呼语：最多 ALTERNATES_MAX 句、每句 1 至 100 字、不含联系方式；去掉重复的和与主句相同的。"""
+ from .contact_filter import find
+ if not isinstance(items,list):raise ValueError('备用招呼语需为列表')
+ main=str(case.get('desired_greeting') or '').strip();result=[]
+ for item in items:
+  if not isinstance(item,str):raise ValueError('每句备用招呼语必须为文字')
+  text=item.strip()
+  if not 1<=len(text)<=100:raise ValueError('每句备用招呼语为 1 至 100 字')
+  if find(text):raise ValueError('备用招呼语里不能有联系方式（网址、微信、微博、邮箱、电话）')
+  if text!=main and text not in result:result.append(text)
+ if len(result)>ALTERNATES_MAX:raise ValueError(f'备用招呼语最多 {ALTERNATES_MAX} 句')
+ return result
+
+def greeting_choices(case):
+ """这个岗位首聊可以选用的招呼语原文：主句在前，后面是没被停用的备用句。没有主句返回空列表。"""
+ main=render(case['desired_greeting'],case) if case.get('desired_greeting') else ''
+ if not main:return []
+ off=case.get(UNAVAILABLE) or []
+ return [main,*[t for t in (case.get('job_sourcing') or {}).get(ALTERNATES) or [] if isinstance(t,str) and t and t!=main and t not in off]]
 
 def must_haves_revision(items):
  if not items:return ''

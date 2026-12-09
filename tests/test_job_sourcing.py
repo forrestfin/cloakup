@@ -148,3 +148,21 @@ def test_search_preset_stays_local_and_survives_saves_and_release_loads(jobs):
  assert all(js.PRESET not in (s.get('sourcing') or {}) for s in d['bundle']['sources'])
  test=passing_test(lab,d);lab.publish(t['id'],{'draft_id':d['id'],'expected_revision':d['revision'],'test_id':test['id']})
  assert m.cases.load(a['id'])['job_sourcing'][js.PRESET]==preset and js.PRESET not in m.cases.load(b['id'])['job_sourcing']
+
+
+def test_greeting_alternates_are_checked_and_stay_local_12_09(jobs):
+ # 12-09 管理员：猎聘招呼语轮换。备用招呼语（job_sourcing.greeting_alternates，最多 2 句）由管理员在猎聘预存、原文填到岗位页；
+ # 与搜索条件一样只存在本机岗位上，保存配置、发布、按生效版本加载都不冲掉。
+ lab,m,t,a,b=jobs
+ case={'job':{'label':'研发岗位'},'desired_greeting':'您好，方便聊聊吗'}
+ assert js.checked_alternates([' 看到您的经历，想和您聊聊 ','看到您的经历，想和您聊聊','您好，方便聊聊吗'],case)==['看到您的经历，想和您聊聊']
+ for bad,match in [('x','列表'),(['a','b','c'],'最多 2 句'),([''],'1 至 100 字'),(['字'*101],'1 至 100 字'),([1],'文字'),(['加我微信 abc12345 聊'],'联系方式')]:
+  with pytest.raises(ValueError,match=match):js.checked_alternates(bad,case)
+ assert js.ALTERNATES in js.LOCAL_KEYS and js.KEPT==(js.PRESET,js.ALTERNATES)
+ assert js.greeting_choices({**case,'job_sourcing':{js.ALTERNATES:['甲','乙']},js.UNAVAILABLE:['乙']})==['您好，方便聊聊吗','甲']
+ assert js.greeting_choices(case)==['您好，方便聊聊吗'] and js.greeting_choices({'job':{'label':'x'}})==[]
+ live=m.cases.load(a['id']);live['job_sourcing'][js.ALTERNATES]=['甲'];m.cases.save(live)
+ d=lab.draft(t['id'],{})
+ assert all(js.ALTERNATES not in (s.get('sourcing') or {}) for s in d['bundle']['sources'])
+ test=passing_test(lab,d);lab.publish(t['id'],{'draft_id':d['id'],'expected_revision':d['revision'],'test_id':test['id']})
+ assert m.cases.load(a['id'])['job_sourcing'][js.ALTERNATES]==['甲']

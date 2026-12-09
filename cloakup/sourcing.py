@@ -136,7 +136,7 @@ class CaseStore:
                                 conversation_prompt=bundle['conversation_prompt'],agent_release_id=release['version_id'])
                     if 'sourcing' in snapshot:
                         from .job_sourcing import local as local_sourcing
-                        case['job_sourcing']={**copy.deepcopy(snapshot['sourcing']),**local_sourcing(case.get('job_sourcing'),('search_preset',))}  # 12-04：本机岗位上的搜索条件不被快照冲掉
+                        case['job_sourcing']={**copy.deepcopy(snapshot['sourcing']),**local_sourcing(case.get('job_sourcing'),('search_preset','greeting_alternates'))}  # 12-04：本机岗位上的搜索条件（12-09 起还有备用招呼语）不被快照冲掉
                     overlay(case,task)
             except FileNotFoundError:pass
         return case

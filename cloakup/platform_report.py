@@ -31,6 +31,7 @@ INTERVAL_MECHANICAL_CV = 0.35      # 相邻操作间隔的变异系数低于它�
 INTERVAL_FAST_MEDIAN = 8.0          # 秒
 BURST_PER_5MIN = 40                 # 5 分钟内的页面操作
 READ_WITHOUT_REPLY_RATIO = 0.5      # 当天打开的会话里没有我方新消息的比例
+IDLE_OPEN_REASONS = frozenset({'追聊到期', '资料或回执待核验'})   # 与 autopilot.IDLE_OPEN_REASONS 相同（日报不导入执行器）
 REOPEN_ONE_CONVERSATION = 6         # 同一会话当天被打开的次数
 GREETING_REPEAT = 20                # 同一句招呼语当天发出次数
 PATH_REPEAT_SHARE = 0.35            # 最常见的 6 步操作序列占比
@@ -188,12 +189,14 @@ def behaviour_section(events, cases, platform, attr, start, end, tz):
     # 行为模式：打开的会话里没有我方新消息的比例；看资料与开聊；同一句招呼语重复。
     pcases = [c for c in cases if (c.get('platform') or 'boss') == platform]
     visited, replied, viewed, contacted, greetings = set(), set(), 0, 0, Counter()
+    idle = Counter()  # 只因“追聊到期”“资料或回执待核验”打开的次数；当天这条会话没发出任何消息的算没有结果的打开
     opens, open_reasons = Counter(), Counter()  # 12-09：同一会话当天打开几次、因为什么（12-08 现场：两个会话因“追聊到期”各 13 次，日报看不出来）
     for c in pcases:
         for a in c.get('audit') or []:
             if start <= a.get('at', 0) < end and a.get('kind') == 'conversation_visit' and (a.get('details') or {}).get('result') == 'verified':
                 visited.add((c['id'], a.get('candidate_id')));opens[(c['id'], a.get('candidate_id'))] += 1
                 open_reasons.update(str(t) for t in (a.get('details') or {}).get('triggers') or [])
+                if (a.get('details') or {}).get('triggers') and set((a.get('details') or {}).get('triggers')) <= IDLE_OPEN_REASONS:idle[(c['id'], a.get('candidate_id'))] += 1
         for p in (c.get('candidates') or {}).values():
             if start <= (p.get('profile_reviewed_at') or 0) < end:viewed += 1
             for m in p.get('outbox') or []:
@@ -207,7 +210,7 @@ def behaviour_section(events, cases, platform, attr, start, end, tz):
                'peak_per_5min': max(per5.values()) if per5 else 0, 'peak_hour': max(per_hour.items(), key=lambda kv: kv[1]) if per_hour else None,
                'outside_window_actions': outside, 'maintenance_outside_window': len(maintenance), 'rests': rests, 'path_repeat_share': round(path_share, 2),
                'conversations_opened': len(visited), 'opened_without_reply': read_no_reply,
-               'conversation_opens': sum(opens.values()), 'max_opens_one_conversation': max(opens.values()) if opens else 0, 'open_reasons': dict(open_reasons.most_common(6)),
+               'conversation_opens': sum(opens.values()), 'max_opens_one_conversation': max(opens.values()) if opens else 0, 'open_reasons': dict(open_reasons.most_common(6)), 'idle_opens': sum(n for k, n in idle.items() if k not in replied),
                'first_action': _clock(times[0], tz) if times else None, 'last_action': _clock(times[-1], tz) if times else None,
                'profiles_viewed': viewed, 'first_contacts': contacted, 'same_greeting_max': max(greetings.values()) if greetings else 0,
                'hours': {f'{h:02d}': n for h, n in sorted(per_hour.items())}}
@@ -323,7 +326,7 @@ def render_markdown(r):
           f"- 相邻操作间隔中位 {m['median_gap_seconds']} 秒，变异系数 {m['gap_cv'] if m['gap_cv'] is not None else '—'}；5 分钟内最多 {m['peak_per_5min']} 次；最忙的小时 " + (f"{m['peak_hour'][0]:02d} 点 {m['peak_hour'][1]} 次" if m['peak_hour'] else '—'),
           f"- 执行时段外的页面操作 {m['outside_window_actions']} 次（另有岗位维护 {m['maintenance_outside_window']} 次，时段外允许）",
           f"- 打开会话 {m['conversations_opened']} 个，其中没有我方新消息 {m['opened_without_reply']} 个；看资料 {m['profiles_viewed']}、开聊 {m['first_contacts']}；同一句招呼语最多重复 {m['same_greeting_max']} 次；最常见 6 步操作序列占比 {m['path_repeat_share']:.0%}",
-          f"- 会话共打开 {m['conversation_opens']} 次，同一会话最多 {m['max_opens_one_conversation']} 次；打开原因：" + ('、'.join(f'{k} {n}' for k, n in m['open_reasons'].items()) or '—'),
+          f"- 会话共打开 {m['conversation_opens']} 次，同一会话最多 {m['max_opens_one_conversation']} 次，没有结果的打开 {m.get('idle_opens', 0)} 次；打开原因：" + ('、'.join(f'{k} {n}' for k, n in m['open_reasons'].items()) or '—'),
           f"- 第一次操作 {m['first_action'] or '—'}，最后一次操作 {m['last_action'] or '—'}",
           "- 每小时操作量：" + ('、'.join(f'{h} 点 {n}' for h, n in m['hours'].items()) or '—'), '']
     if b['flags']:
