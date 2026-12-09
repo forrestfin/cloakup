@@ -1512,3 +1512,68 @@ def test_workbench_gives_attention_its_root(tmp_path):
     m=Workbench(tmp_path)
     try:assert m.attention.root==tmp_path.resolve()
     finally:m.close()
+
+
+def test_windows_todos_point_to_desk_windows_not_novnc(tmp_path,monkeypatch):
+    # 12-09 Windows 专用机不提供 VNC 画面：待办改为指向专用机桌面上的浏览器窗口（BOSS 左侧、猎聘右侧），不出 noVNC 链接、不提 noVNC 剪贴板。
+    import time
+    from cloakup import attention,browser_view
+    from cloakup.sourcing import CaseStore
+    monkeypatch.setattr(browser_view,'viewer_available',lambda platform_name=None:False)
+    db=Database(tmp_path);store=CaseStore(tmp_path,db);s=AttentionStore(db)
+    case=store.create('https://h.liepin.com/job/showlistpage','测试职位A');store.bind_job(case,{'title':'测试职位A','requirements':'职业要求'});case=store.load(case['id'])
+    person=store.add_candidate(case,'liepin-res:res0001','https://h.liepin.com/search/getConditionItem',{'geek_id':'res0001','display_name':'候选人 3','summary':'资料'})
+    msg=store.draft(case,person['id'],'first_contact','您好，看到您的经历想聊聊')
+    store._message(store.candidate(case,person['id']),msg['id']).update(status='admin_pending',admin_pending_at=time.time(),admin_task={'job_title':'测试职位A','greeting':'您好，看到您的经历想聊聊','detail_url':'https://h.liepin.com/resume/showresumedetail?res_id_encode=res0001'});store.save(case)
+    [todo]=[t for t in s.reconcile([],[store.load(case['id'])]) if t['kind']=='liepin_first_contact']
+    assert '专用机桌面上右侧的猎聘浏览器窗口' in todo['detail'] and 'vnc' not in todo['detail'].lower() and '剪贴板' not in todo['detail']
+    assert '左侧的BOSS浏览器窗口' in attention.browser_control('boss') and attention.browser_view_url('boss')=='专用机桌面上左侧的BOSS浏览器窗口'
+
+
+def test_browser_isolation_todo_opens_and_closes(tmp_path):
+    # 12-09 Windows 去掉 VNC Task 2：猎聘的浏览器资料和 BOSS 的指纹种子相同（复制了资料目录），启动前拒绝并出待办；下一次校验通过后自动关闭。
+    # Fix round 1（I1）：种子相同按平台对出一条，写出两个目录，只让删复制出来的那一个，不能两个都删；要人在任务页点继续。
+    db=Database(tmp_path);store=AttentionStore(db)
+    db.put('browser_isolation','liepin',{'id':'liepin','status':'conflict','conflicts':[{'other':'boss','why':'same_seed'}],'at':1.0})
+    db.put('browser_isolation','boss',{'id':'boss','status':'conflict','conflicts':[{'other':'liepin','why':'same_seed'}],'at':1.5})
+    [todo]=[t for t in store.reconcile([],[]) if t['kind']=='browser_isolation']
+    assert todo['status']=='pending' and not todo['manual_close']
+    d=todo['detail']
+    assert '猎聘' in d and 'BOSS' in d and '资料目录' in d and '指纹种子相同' in d
+    assert 'data\\profiles\\liepin' in d and 'data\\profiles\\boss' in d
+    assert '只删掉其中复制出来的那一个' in d and '不要两个都删' in d and '删掉猎聘的资料目录' not in d and '删掉BOSS的资料目录' not in d
+    assert '在任务页点“继续”' in d and '如有运行中的' in d
+    db.put('browser_isolation','liepin',{'id':'liepin','status':'ok','at':2.0})
+    assert [t['status'] for t in store.reconcile([],[]) if t['kind']=='browser_isolation']==['pending']
+    db.put('browser_isolation','boss',{'id':'boss','status':'ok','at':2.0})
+    [closed]=[t for t in store.reconcile([],[]) if t['kind']=='browser_isolation']
+    assert closed['status']=='resolved' and closed['auto_resolved']
+
+
+def test_browser_isolation_dir_and_unreadable_wording(tmp_path):
+    db=Database(tmp_path);store=AttentionStore(db)
+    db.put('browser_isolation','liepin',{'id':'liepin','status':'conflict','conflicts':[{'other':'boss','why':'nested_dir'}],'at':1.0})
+    db.put('browser_isolation','boss',{'id':'boss','status':'conflict','conflicts':[{'other':None,'why':'unreadable','error':'PermissionError'}],'at':1.0})
+    todos={t['detail'][:6]:t['detail'] for t in store.reconcile([],[]) if t['kind']=='browser_isolation'}
+    nested=next(d for d in todos.values() if '互相包含' in d);unreadable=next(d for d in todos.values() if '读不了' in d)
+    assert '不要删除其他平台正在用的 `data\\profiles\\boss`' in nested and '在任务页点“继续”' in nested and 'BOSS' in nested
+    assert '先检查这个目录的权限' in unreadable and '最后才删掉这个目录' in unreadable and '在任务页点“继续”' in unreadable
+
+
+def test_browser_isolation_run_gets_no_generic_failure_todo(tmp_path):
+    # Fix round 1（I2）：执行器撞上隔离冲突只出浏览器资料待办，不再出“任务异常待处理”（猎聘还会被换字变成“猎聘…和猎聘”）。
+    db=Database(tmp_path);store=AttentionStore(db)
+    run={'id':'r'*32,'mode':'liepin_autopilot','account_runner':True,'status':'failed','restart_blocked':True,'created':1.0,'params':{},
+         'error':'BrowserIsolationError: 启动猎聘浏览器前发现……','error_class':{'level':'page','code':'browser_isolation'}}
+    login={'id':'l'*32,'mode':'login','status':'failed','created':2.0,'params':{'platform':'liepin'},'error':'BrowserIsolationError: 启动猎聘浏览器前发现……重新登录'}
+    assert not [t for t in store.reconcile([run,login],[]) if t['kind']=='execution']
+
+
+def test_liepin_login_todo_carries_platform_for_the_browser_hint(tmp_path):
+    # 12-09 终审 #3：登录／校验待办要带上所属平台，页面据此给猎聘自己的浏览器窗口或链接；BOSS 的照旧不加字段。
+    s=AttentionStore(Database(tmp_path))
+    runs=[{'id':'l'*32,'mode':'login','params':{'platform':'liepin'},'status':'waiting','interaction':{'kind':'browser_access','reason':'login','prompt':'请登录'}},
+          {'id':'b'*32,'mode':'login','params':{},'status':'waiting','interaction':{'kind':'browser_access','reason':'login','prompt':'请登录'}}]
+    todos={t['run_id']:t for t in s.reconcile(runs,[]) if t['kind']=='login'}
+    assert todos['l'*32]['platform']=='liepin' and todos['l'*32]['title'].startswith('【猎聘】')
+    assert 'platform' not in todos['b'*32]

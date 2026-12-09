@@ -14,6 +14,7 @@ import re
 import select
 import socket
 import struct
+import sys
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -34,14 +35,32 @@ def public_base() -> str:
     return 'http://127.0.0.1:' + os.environ.get('CLOAKUP_PUBLIC_PORT', '8766')
 
 
-def browser_url(adapter: PlatformAdapter, *, control: bool = False) -> str:
-    """该平台执行浏览器的画面链接（工作台端口下）；control=True 为可操作模式（noVNC 默认只能看）。"""
+def viewer_available(platform_name: str = sys.platform) -> bool:
+    """有没有执行浏览器画面（noVNC）：12-09 Windows 专用机不提供，管理员直接在专用机桌面上操作；Docker（Linux）照旧。"""
+    return platform_name != 'win32'
+
+
+def browser_url(adapter: PlatformAdapter, *, control: bool = False, platform_name: str = sys.platform) -> str | None:
+    """该平台执行浏览器的画面链接（工作台端口下）；control=True 为可操作模式（noVNC 默认只能看）。没有画面（Windows）返回 None。"""
+    if not viewer_available(platform_name):return None
     prefix = 'browser/' + adapter.platform
     return f'{public_base()}/{prefix}/vnc.html?autoconnect=1&resize=scale&path={prefix}/{SOCKET_PATH}' + ('&view_only=0' if control else '')
 
 
-def route(path: str) -> tuple[str, str] | None:
-    """/browser/<平台>/<文件> → (平台, 文件)；平台没有登记或路径不合法返回 None。"""
+def desk_hint(adapter: PlatformAdapter) -> str:
+    """专用机桌面上该平台浏览器窗口的位置（PlatformAdapter.window：BOSS 在 (0,0) 左侧，猎聘在 (1440,0) 右侧）。"""
+    return '专用机桌面上' + ('左侧' if adapter.window[0] == 0 else '右侧') + '的' + adapter.label + '浏览器窗口'
+
+
+def where_to_operate(adapter: PlatformAdapter, *, control: bool = False, platform_name: str = sys.platform) -> str:
+    """告诉管理员在哪里操作执行浏览器：有画面时给 noVNC 链接，Windows 上指向专用机桌面上的窗口。"""
+    if not viewer_available(platform_name):return '在' + desk_hint(adapter) + '里操作'
+    return '打开执行浏览器 ' + str(browser_url(adapter, control=control, platform_name=platform_name)) + ' 操作（如果画面只能看不能点，在 noVNC 左侧设置里关掉 View Only）'
+
+
+def route(path: str, platform_name: str = sys.platform) -> tuple[str, str] | None:
+    """/browser/<平台>/<文件> → (平台, 文件)；平台没有登记、路径不合法或没有画面（Windows）返回 None。"""
+    if not viewer_available(platform_name):return None
     m = _ROUTE.match(unquote(path.split('?', 1)[0]))
     if not m or not has_adapter(m.group(1)):return None
     rel = m.group(2)
@@ -61,9 +80,8 @@ def static_file(platform: str, rel: str, *, root: Path | None = NOVNC_ROOT) -> t
 
 
 def vnc_port(platform: str) -> int:
-    """该平台画面的 VNC 端口；Windows 上一块桌面一个 VNC，设了 CLOAKUP_VNC_PORT 就两个平台共用它。"""
-    shared = os.environ.get('CLOAKUP_VNC_PORT')
-    return int(shared) if shared else adapter_for(platform).vnc_port
+    """该平台画面的 VNC 端口（Docker 里每块虚拟屏幕一个）；12-09 起 Windows 上不提供画面，不再有共用端口。"""
+    return adapter_for(platform).vnc_port
 
 
 def _refuse(handler: Any, status: int, text: str) -> None:

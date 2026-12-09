@@ -130,10 +130,19 @@ def test_environment_view_and_todo_links_use_the_generated_link(tmp_path, platfo
     assert AccountExecution(Database(tmp_path)).view(None, False, env=env)['browser_url'] == bv.browser_url(sp.adapter_for(platform))
 
 
-# 12-03 Windows 本机迁移：一块桌面、一个 VNC，两个平台的画面链接都转接到 CLOAKUP_VNC_PORT；没设时照旧按平台的端口。
-def test_shared_vnc_port_from_env(monkeypatch):
-    from cloakup import browser_view
+# 12-09 Windows 专用机不再提供 VNC 画面：管理员直接在专用机桌面上操作；CLOAKUP_VNC_PORT 不再让两个平台共用一个端口，vnc_port 只按平台登记（Docker 用）。
+def test_vnc_port_is_per_platform_and_ignores_the_old_shared_env(monkeypatch):
     monkeypatch.setenv('CLOAKUP_VNC_PORT', '5900')
-    assert browser_view.vnc_port('boss') == browser_view.vnc_port('liepin') == 5900
-    monkeypatch.delenv('CLOAKUP_VNC_PORT')
-    assert browser_view.vnc_port('liepin') == 5901
+    assert (bv.vnc_port('boss'), bv.vnc_port('liepin')) == (5900, 5901)
+
+
+def test_windows_has_no_viewer_links_or_routes():
+    boss, liepin = sp.adapter_for('boss'), sp.adapter_for('liepin')
+    assert bv.viewer_available('win32') is False and bv.viewer_available('linux') is True
+    assert bv.browser_url(boss, platform_name='win32') is None
+    assert bv.browser_url(boss, control=True, platform_name='linux').endswith('&view_only=0')
+    assert bv.route('/browser/boss/vnc.html', platform_name='win32') is None
+    assert bv.desk_hint(boss) == '专用机桌面上左侧的BOSS浏览器窗口'
+    assert bv.desk_hint(liepin) == '专用机桌面上右侧的猎聘浏览器窗口'
+    assert bv.where_to_operate(liepin, control=True, platform_name='win32') == '在专用机桌面上右侧的猎聘浏览器窗口里操作'
+    assert bv.where_to_operate(boss, control=True, platform_name='linux') == '打开执行浏览器 ' + bv.browser_url(boss, control=True, platform_name='linux') + ' 操作（如果画面只能看不能点，在 noVNC 左侧设置里关掉 View Only）'

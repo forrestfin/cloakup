@@ -57,10 +57,7 @@ def load_env(root: Path) -> dict[str, str]:
     if not password.exists():raise SystemExit('找不到 ' + str(password) + '：没有数据库密码，工作台无法连接本机 Postgres。请先按迁移文档建好数据库并放入密码文件，再运行启动器。')
     values.setdefault('CLOAKUP_SCHEME_SOURCE', '0')  # 12-04：Windows 机器默认跟随仓库里的方案；调方案的那台在 runtime.env 写 CLOAKUP_SCHEME_SOURCE=1
     values['DATABASE_URL'] = 'postgresql+psycopg://cloakup:' + quote(password.read_text(encoding='utf-8').strip(), safe='') + '@127.0.0.1:5432/cloakup'
-    values.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8', CLOAKUP_BIND_HOST='127.0.0.1', CLOAKUP_PUBLIC_PORT=PORT, CLOAKUP_NOVNC_ROOT=str(root / 'vendor' / 'novnc'))
-    vnc = values.get('CLOAKUP_VNC_PORT') or '5900'
-    if not (vnc.isdigit() and 1 <= int(vnc) <= 65535):raise SystemExit('runtime.env 里的 CLOAKUP_VNC_PORT 必须是 1–65535 的整数（现在是「' + vnc + '」）；工作台没有启动，请改正后在任务计划程序里重新运行 cloakup-workbench。')
-    values['CLOAKUP_VNC_PORT'] = vnc
+    values.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8', CLOAKUP_BIND_HOST='127.0.0.1', CLOAKUP_PUBLIC_PORT=PORT)  # 12-09 Windows 上不提供 VNC 画面：不再设 noVNC 目录和 VNC 端口
     return {k: v for k, v in values.items() if v}
 
 

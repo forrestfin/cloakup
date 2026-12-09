@@ -31,7 +31,7 @@ with sync_playwright() as p:
     expect(page.get_by_role('link',name='导出完整记录',exact=True)).to_be_visible()
     page.get_by_role('button',name='登录并恢复此任务',exact=True).click()
     expect(page.get_by_role('heading',name='等待登录 BOSS',exact=True)).to_be_visible()
-    assert page.get_by_role('link',name='打开登录浏览器',exact=True).get_attribute('href').startswith('http://127.0.0.1:6080/')
+    assert page.get_by_role('link',name='打开登录浏览器',exact=True).get_attribute('href').startswith('http://127.0.0.1:8766/browser/boss/vnc.html')
     assert page.locator('#human-reply').count()==0
     page.get_by_role('button',name='已登录，检测并继续',exact=True).click()
     expect(page.locator('#toast')).to_contain_text('尚未核验')

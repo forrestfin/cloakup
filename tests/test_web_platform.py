@@ -429,3 +429,46 @@ assert(html.includes('岗位还没加入任务')&&html.includes('直接编辑')&
 (async()=>{await mustHaveSubmit('', 'cn', [{id:'mh_1',text:'本科及以上学历',source:'jd',note:''}], '更新必须项');
  assert(calls.some(([p,b])=>p==='/api/cases/cn/must-haves'&&b.must_haves[0].text==='本科及以上学历'),'saved through the case endpoint: '+JSON.stringify(calls));})().catch(e=>{console.error(e);process.exit(1);});
 ''', with_sourcing=True, with_agents=True)
+
+
+def test_platform_panel_without_browser_url_shows_desk_hint():
+    # 12-09 Windows 专用机不提供 VNC 画面：browser_url 为 null 时不出“打开执行浏览器”链接，改为显示桌面上哪个窗口（browser_hint）。
+    run_js(r'''
+const hint='专用机桌面上左侧的BOSS浏览器窗口';
+Object.assign(boss,{browser_url:null,browser_hint:hint,browser_alive:true,owner_run_id:'r9'});Object.assign(liepin,{browser_url:null,browser_hint:'专用机桌面上右侧的猎聘浏览器窗口',browser_alive:true});
+state.runtime_status={browser_url:null,browser_hint:hint,browser_alive:true,task_id:'r9'};
+const html=[taskControls(null,'tb'),taskControls({id:'r9',account_runner:true,status:'running'},null),environmentsView()].join('\\n');
+for(const bad of ['href="null"','打开执行浏览器</a>','查看执行浏览器</a>'])assert(!html.includes(bad),'still links: '+bad);
+assert(html.includes(hint)&&html.includes('专用机桌面上右侧的猎聘浏览器窗口'),'missing desk hint');
+state.attention=[{id:'a1',kind:'login',title:'登录失效',detail:'d',status:'pending',created_at:1,history:[]}];const todo=attentionView();assert(!todo.includes('6080')&&!todo.includes('vnc.html')&&todo.includes(hint),'login todo still links noVNC');
+''')
+
+
+def app_interaction_js():
+    # 12-09 终审：app.js 的 interaction()（等待登录／校验面板）连同 platform.js 一起跑，换掉 PRELUDE 里的桩。
+    line = next(ln for ln in Path('cloakup/web/app.js').read_text().split('\n') if ln.startswith('function interaction(job)'))
+    return 'interaction=undefined;\n' + line.replace('function interaction(job)', 'interaction=function(job)', 1) + '\n'
+
+
+def test_login_panels_and_todos_point_to_the_right_platform_without_vnc():
+    # 12-09 终审 #1–#3：Windows 专用机没有画面（browser_url 为 null）时，等待登录面板、“登录并恢复此任务”旁、登录／校验待办都不出 6080／vnc.html，
+    # 改为该平台在专用机桌面上的窗口；猎聘的待办指向猎聘窗口，不指向 BOSS。
+    run_js(app_interaction_js() + r'''
+const bh='专用机桌面上左侧的BOSS浏览器窗口',lh='专用机桌面上右侧的猎聘浏览器窗口';
+Object.assign(boss,{browser_url:null,browser_hint:bh});Object.assign(liepin,{browser_url:null,browser_hint:lh});
+const base={id:'r1',task_id:'tb',status:'waiting',created:1,phase:'readiness',params:{},phases:[],task_snapshot:{revision:1,config:{name:'n',scenario:'s'}}};
+const access={...base,interaction:{id:'q1',kind:'browser_access',reason:'login',prompt:'p'}};
+const panel=interaction(access),run=platformRun({...base,status:'failed',can_recover_login:true});
+for(const h of [panel,run])assert(!h.includes('6080')&&!h.includes('vnc.html')&&!h.includes('Docker'),'still noVNC/Docker: '+h);
+assert(panel.includes(bh)&&run.includes(bh),'missing BOSS desk hint');
+assert(interaction({...access,params:{platform:'liepin'}}).includes(lh),'liepin login panel not pointing to liepin window');
+state.attention=[{id:'a2',kind:'login',platform:'liepin',title:'【猎聘】需要重新登录',detail:'d',status:'pending',created_at:1,history:[]}];
+let todo=attentionView();assert(todo.includes(lh)&&!todo.includes(bh),'liepin todo points to BOSS window');
+// Docker：有画面时给该平台自己的链接。
+Object.assign(boss,{browser_url:'http://127.0.0.1:8766/browser/boss/vnc.html'});Object.assign(liepin,{browser_url:'http://127.0.0.1:8766/browser/liepin/vnc.html'});
+todo=attentionView();assert(todo.includes('/browser/liepin/vnc.html')&&!todo.includes('/browser/boss/'),'liepin todo links BOSS view');
+const dock=interaction(access)+platformRun({...base,status:'failed',can_recover_login:true});
+assert(dock.includes('href="http://127.0.0.1:8766/browser/boss/vnc.html"')&&!dock.includes('6080'),'docker link not the generated one');
+state.runtime='docker';state.runtime_status={browser_alive:true,task_id:'r9'};
+const envs=environmentsView()+taskControls({id:'r9',status:'running'},null);assert(!envs.includes('6080')&&envs.includes('/browser/boss/vnc.html'),'environment page still links 6080');
+''')

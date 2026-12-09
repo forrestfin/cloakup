@@ -47,7 +47,7 @@ python scripts/docker_up.py --reuse-runtime
 模型凭据通过环境变量传入：`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN` 或 `ANTHROPIC_API_KEY`、`CLOAKUP_MODEL`。飞书凭据可放在 `data/docker/lark.env`。
 
 - 工作台：<http://127.0.0.1:8766>（`CLOAKUP_PUBLIC_PORT`）
-- 浏览器实时画面（noVNC）：与工作台同一端口，按平台区分链接——BOSS <http://127.0.0.1:8766/browser/boss/vnc.html?autoconnect=1&resize=scale&path=browser/boss/websockify>，猎聘把 `boss` 换成 `liepin`；工作台页面上的“打开执行浏览器”按钮会自动带上对应链接。每个平台的执行浏览器各在一块虚拟屏幕上，互不覆盖
+- 浏览器实时画面（noVNC，只适用于 Mac + Docker；Windows 专用机不提供，直接在专用机桌面上操作，见 `docs/windows-install.md`）：与工作台同一端口，按平台区分链接——BOSS <http://127.0.0.1:8766/browser/boss/vnc.html?autoconnect=1&resize=scale&path=browser/boss/websockify>，猎聘把 `boss` 换成 `liepin`；工作台页面上的“打开执行浏览器”按钮会自动带上对应链接。每个平台的执行浏览器各在一块虚拟屏幕上，互不覆盖
 
 `data/` 下的数据库密码和凭据文件已在 `.gitignore` 中，不要提交。
 

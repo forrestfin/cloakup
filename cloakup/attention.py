@@ -51,14 +51,15 @@ def answered(person,reply_id):
 
 # 让管理员在执行浏览器里点击、输入时，说明怎样拿到控制权（noVNC 默认只读）。
 # 12-02 管理员：执行浏览器画面经工作台端口查看，链接按平台生成（browser_view.browser_url）。
+# 12-09 Windows 专用机不提供画面：改为指向专用机桌面上该平台的浏览器窗口（browser_view.where_to_operate／desk_hint）。
 def browser_control(platform='boss'):
-    from .browser_view import browser_url
+    from .browser_view import where_to_operate
     from .sourcing_platform import adapter_for
-    return '打开执行浏览器 '+browser_url(adapter_for(platform),control=True)+' 操作（如果画面只能看不能点，在 noVNC 左侧设置里关掉 View Only）'
+    return where_to_operate(adapter_for(platform),control=True)
 def browser_view_url(platform='boss',*,control=False):
-    from .browser_view import browser_url
+    from .browser_view import browser_url,desk_hint
     from .sourcing_platform import adapter_for
-    return browser_url(adapter_for(platform),control=control)
+    return browser_url(adapter_for(platform),control=control) or desk_hint(adapter_for(platform))
 
 # 会话被隔离超过这么久仍打不开，才提醒管理员（之前一直由系统自动重试）。
 ISOLATED_TODO_SECONDS = 24 * 3600
@@ -95,7 +96,7 @@ def _env_platform(member):
 
 
 def label_platform_todos(desired,members,cases,runs,errands):
-    """11-29 猎聘第 2 批 Task 9：属于其他平台（猎聘）的待办，标题加前缀【猎聘】、正文里的“BOSS”换成平台显示名；BOSS 待办一字不动。
+    """11-29 猎聘第 2 批 Task 9：属于其他平台（猎聘）的待办，标题加前缀【猎聘】、正文里的“BOSS”换成平台显示名、记上 platform；BOSS 待办一字不动。
     平台按待办的引用判断：显式 platform、任务成员（task_id）、岗位（case_id）、运行（run_id）、浏览器代办（errand_id）；判断不出的按 BOSS。可重复调用（不会叠加前缀）。"""
     from .sourcing_platform import has_adapter
     by_member={m['id']:_env_platform(m) for m in members}
@@ -110,6 +111,7 @@ def label_platform_todos(desired,members,cases,runs,errands):
         platform=(item.get('platform') or by_member.get(item.get('task_id')) or (run_platform(item['run_id']) if item.get('run_id') else None)
                   or by_errand.get(item.get('errand_id')) or by_case.get(item.get('case_id')) or 'boss')
         if platform=='boss' or not has_adapter(platform):continue
+        item['platform']=platform  # 12-09 终审：页面按待办所属平台给浏览器窗口或画面链接（登录／校验待办原来一律指向 BOSS）
         label=adapter_for(platform).label or platform;prefix='【'+label+'】'
         title=str(item.get('title') or '')
         if not title.startswith(prefix):
@@ -118,7 +120,7 @@ def label_platform_todos(desired,members,cases,runs,errands):
         if isinstance(item.get('detail'),str):item['detail']=item['detail'].replace('BOSS',label)
 
 
-AUTO_CLOSE_ONLY=('schedule_never_runs','launcher_halted','platform_report_failed','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift',
+AUTO_CLOSE_ONLY=('schedule_never_runs','launcher_halted','platform_report_failed','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift','browser_isolation',
                  # 12-02 猎聘第 3b 批 Task 5：招呼语含联系方式的待办只随岗位话术改好关闭。fix round 1：代点待办、开聊弹窗对不上的待办可以写说明手动关闭
                  # （分别是决定不联系这一位、让下一批在页面上重新核对；执行器在安全点照此处理记录）。
                  'liepin_greeting_contact')
@@ -377,6 +379,7 @@ class AttentionStore:
                 # 重启进行期间不发给管理员，到上限另有“任务多次自动重启仍失败”待办。看护判定不能自动重启的（restart_blocked）和带下列字样的才在这里生成待办。
                 if not (r.get('restart_blocked') or failure_needs_admin(r)):continue
                 if r.get('platform_risk_notice'):continue  # 已有“平台出现风险提示”待办，不重复出“任务异常”
+                if (r.get('error_class') or {}).get('code')=='browser_isolation' or 'BrowserIsolationError' in r['error']:continue  # 12-09：已有浏览器资料共用的待办，不重复出“任务异常”
                 from .selection_recovery import page_problem
                 marked=next((m for m in members if (m.get('page_pause') or {}).get('run_id')==r['id'] and page_problem(m)),None)
                 if (r.get('error_class') or {}).get('code')=='platform_write_disabled':
@@ -811,7 +814,7 @@ class AttentionStore:
                         action_id=a['id'],**refs)
                 # 12-02 猎聘第 3b 批 Task 5（设计 4.3）：猎聘首聊人工阶段，Harness 决定联系后系统没点任何按钮，记了一条等管理员代点的首聊记录（autopilot.first_contact）。
                 # 系统在“我发起的”里对上后记录转 sent，或 7 天没人处理作废（liepin_contact.expire_admin_pending），待办随之自动关闭。
-                from . import liepin_contact as LC
+                from . import liepin_contact as LC,browser_view as BV
                 for _p,m in LC.admin_handoffs({'candidates':{c['id']:c}}):
                     if m.get('status')!='admin_pending' or time.time()-m['admin_pending_at']>LC.ADMIN_PENDING_DAYS*86400:continue
                     who=c.get('profile',{}).get('display_name') or '一位候选人';info=m.get('admin_task') or {}
@@ -819,8 +822,9 @@ class AttentionStore:
                         '发生了什么：系统在猎聘上逐条核对后决定联系'+who+'（岗位「'+case['job']['label']+'」）。猎聘的开聊弹窗系统还没在真实页面上点过，第一次先由人来点。'
                         '已做：系统没有点击任何按钮、没有发出消息，只记下“等管理员代点”，并关掉了这位的简历详情页；在这条处理完、维护方核对好页面之前不再开新的首聊批次，回复和追聊照常。'
                         '需要（请按顺序）：① 先告知维护方，由维护方暂停猎聘任务（猎聘只能单机登录，维护方要在你操作的几个停顿只读采集页面）。'
-                        '② 用可操作模式打开猎聘的执行浏览器：'+browser_view_url('liepin',control=True)+'（默认的 noVNC 只能看）。'
-                        '在执行浏览器里新开一个标签页（不要在沟通页标签里操作）；打开 noVNC 左侧工具栏的“剪贴板”，把下面的详情页地址粘贴进去，再点进新标签页的地址栏按 Ctrl+V、回车：'
+                        +(('② 用可操作模式打开猎聘的执行浏览器：'+browser_view_url('liepin',control=True)+'（默认的 noVNC 只能看）。'
+                        '在执行浏览器里新开一个标签页（不要在沟通页标签里操作）；打开 noVNC 左侧工具栏的“剪贴板”，把下面的详情页地址粘贴进去，再点进新标签页的地址栏按 Ctrl+V、回车：')
+                          if BV.viewer_available() else '② 在'+BV.desk_hint(adapter_for('liepin'))+'里新开一个标签页（不要在沟通页标签里操作），把下面的详情页地址粘贴到地址栏、回车：')
                         +str(info.get('detail_url') or '（地址未记到，请按简历标识在猎聘找人页查找）')+'（简历标识 '+str(info.get('resume_no') or '未记到')+'，即详情页地址里的 res_id_encode；详情页上的“简历编号”与它相同）。'
                         '③ 点“立即沟通”，弹窗出现后停一下，等维护方采集。'
                         '④ 开聊职位选「'+str(info.get('job_title') or '')+'」，打招呼语选与这段原文完全一致的那一条：「'+str(info.get('greeting') or m.get('text') or '')+'」，然后点“立即开聊”。'
@@ -897,6 +901,11 @@ class AttentionStore:
                         add('question:'+case['id']+':'+c['id']+':'+last['external_id'],'question','候选人问题需顾问确认','请在沟通记录中查看原问题，补充已确认的岗位事实或由顾问接续；系统不会猜测具体条件。',planning_request_id=feedback['id'] if feedback else None,question=last.get('text',''),reply_id=last['external_id'],topic=question_topic(last.get('text','')),**refs)
                 # 已取得简历后转顾问接续属于正常流程：简历已由飞书简历群交付，不再生成“待顾问接续”待办，也不推送给管理员。
                 # 候选人上的 handoff 标记保留，用于阻止后续追聊；异常（发送失败、问题待答等）仍照常生成待办。
+        # 12-09 Windows 去掉 VNC Task 2：平台浏览器资料和另一个平台共用目录或种子相同，启动前被拒绝（browser_isolation.prepare 记库）；下一次启动校验通过（记 ok）自动关闭。
+        from .browser_isolation import KIND as BI_KIND, todos as bi_todos
+        for item in bi_todos(self.db.list(BI_KIND)):
+            # 不用 platform 引用：正文里同时写着两个平台，不能被 label_platform_todos 换掉。
+            add(item['key'],'browser_isolation',item['title'],item['detail'])
         # 12-03 Windows 本机迁移 Task 3：启动器 1 小时内满 5 次意外退出后停止自动重启（scripts/windows_run.py 写 halted.json），
         # 标记在就出待办，不在就自动关闭（管理员手动重启后，启动器等工作台连续运行满 10 分钟才删掉标记）。
         from datetime import datetime

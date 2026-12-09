@@ -267,7 +267,7 @@ class AccountExecution:
     def view(self,owner,browser_alive,*,env=BOSS_ENV):
         members=self.members(env)
         from .sourcing_platform import adapter_for, registered
-        from .browser_view import browser_url
+        from .browser_view import browser_url,desk_hint
         adapter=next((a for a in registered() if a.environment_id==env),None)  # 显示名取自该环境的平台适配（BOSS 为“BOSS · 当前招聘账号”）
         return {'id':env,'label':(adapter.label or adapter.platform)+' · 当前招聘账号' if adapter else env,'owner_run_id':owner.get('id') if owner else None,
                 'active_case_id':owner.get('active_case_id') if owner else None,
@@ -275,5 +275,5 @@ class AccountExecution:
                 'last_business_action_at':owner.get('events',[])[-1]['at'] if owner and owner.get('events') else None,
                 'session_policy':'保留窗口与登录资料；恢复前核验，过期转登录待办',
                 'status':'standby' if owner and not owner.get('manual_takeover') and not any(m['status']=='running' for m in members) else 'manual' if owner and owner.get('manual_takeover') else 'running' if owner and owner.get('status') in ('running','waiting') else 'idle',
-                'browser_alive':browser_alive,'browser_url':browser_url(adapter or adapter_for('boss')),
+                'browser_alive':browser_alive,'browser_url':browser_url(adapter or adapter_for('boss')),'browser_hint':desk_hint(adapter or adapter_for('boss')),
                 'members':[{**m,'availability':self.round_availability(m['case_ids'][0],**_env_kw(env)) if m['case_ids'] else None} for m in members]}

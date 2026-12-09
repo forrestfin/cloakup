@@ -10,6 +10,7 @@ import pytest
 from cloakup import sourcing_platform as sp
 from cloakup.browser import BrowserSession
 from cloakup.config import BrowserConfig, PacingConfig
+from cloakup.storage import Database  # 12-09 Task 2：WebSession 启动前做浏览器隔离校验，要用库
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -60,7 +61,7 @@ def test_platform_sessions_use_their_platform_display(tmp_path, platform):
     from types import SimpleNamespace
     from cloakup.workbench import WebSession
     mode = 'boss_autopilot' if platform == 'boss' else 'liepin_autopilot'
-    session = WebSession(SimpleNamespace(root=tmp_path), {'mode': mode, 'params': {}})
+    session = WebSession(SimpleNamespace(root=tmp_path, db=Database(tmp_path)), {'mode': mode, 'params': {}})
     assert session.platform == platform and session.cfg.display == sp.adapter_for(platform).display
 
 
@@ -123,8 +124,8 @@ def test_liepin_browser_reports_beijing_time_and_the_parser_agrees_12_02(tmp_pat
     from types import SimpleNamespace
     from cloakup import liepin_contact
     from cloakup.workbench import WebSession
-    lp = WebSession(SimpleNamespace(root=tmp_path), {'mode': 'liepin_autopilot', 'params': {}})
-    boss = WebSession(SimpleNamespace(root=tmp_path), {'mode': 'boss_autopilot', 'params': {}})
+    lp = WebSession(SimpleNamespace(root=tmp_path, db=Database(tmp_path)), {'mode': 'liepin_autopilot', 'params': {}})
+    boss = WebSession(SimpleNamespace(root=tmp_path, db=Database(tmp_path)), {'mode': 'boss_autopilot', 'params': {}})
     assert lp.cfg.timezone == 'Asia/Shanghai' == str(liepin_contact.TZ) and boss.cfg.timezone is None
     seen = {}
 

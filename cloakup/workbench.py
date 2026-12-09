@@ -361,6 +361,13 @@ class WebSession(BrowserSession):
         self.manager, self.job = manager, job
         self.instance_id = uuid.uuid4().hex
 
+    async def start(self):
+        # 12-09 Windows 去掉 VNC Task 2：平台浏览器启动前校验资料目录和指纹种子不和其他平台共用（复制资料目录会被看成同一台设备）；不通过就不启动，按页面问题暂停。
+        if self.platform:
+            from .browser_isolation import prepare
+            prepare(self.manager.root,self.platform,self.manager.db)
+        await super().start()
+
     def is_sourcing_task(self):
         return self.platform is not None
 
@@ -1401,7 +1408,7 @@ class Workbench:
                 'task_id':current['id'] if current else recent['id'] if recent else None,
                 'task_status':current['status'] if current else recent.get('status') if recent else None,
                 'task_error':recent.get('error') if stopped else current.get('error') if current else None,
-                'browser_alive':alive,'browser_url':__import__('cloakup.browser_view',fromlist=['x']).browser_url(adapter_for('boss')),
+                'browser_alive':alive,'browser_url':__import__('cloakup.browser_view',fromlist=['x']).browser_url(adapter_for('boss')),'browser_hint':__import__('cloakup.browser_view',fromlist=['x']).desk_hint(adapter_for('boss')),
                 'last_event_at':last,'next_check_at':current.get('next_check_at') if current else None,
                 'selection_recovery':selection_recovery,
                 'needs_attention':bool(blocked_selection or stopped or current and (current['status']=='waiting' or current.get('autopilot_stage')=='release_changed')),

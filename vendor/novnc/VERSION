@@ -1,4 +1,0 @@
-noVNC 1.3.0
-source: https://github.com/novnc/noVNC/archive/refs/tags/v1.3.0.tar.gz
-sha256 (tarball): ee8f91514c9ce9f4054d132f5f97167ee87d9faa6630379267e569d789290336
-contents: app/ core/ vendor/ vnc.html vnc_lite.html LICENSE.txt, copied unchanged

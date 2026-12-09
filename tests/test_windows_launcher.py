@@ -43,19 +43,10 @@ def test_env_builds_database_url_and_utf8(tmp_path):
     env = launcher()['load_env'](tmp_path)
     assert env['DATABASE_URL'] == 'postgresql+psycopg://cloakup:' + quote('p@ss:/w rd', safe='') + '@127.0.0.1:5432/cloakup'
     assert env['PYTHONUTF8'] == '1' and env['PYTHONIOENCODING'] == 'utf-8'
-    assert env['CLOAKUP_BIND_HOST'] == '127.0.0.1' and env['CLOAKUP_PUBLIC_PORT'] == '8766' and env['CLOAKUP_VNC_PORT'] == '5900'
-    assert env['CLOAKUP_NOVNC_ROOT'] == str(tmp_path / 'vendor' / 'novnc')
+    assert env['CLOAKUP_BIND_HOST'] == '127.0.0.1' and env['CLOAKUP_PUBLIC_PORT'] == '8766'
+    assert 'CLOAKUP_NOVNC_ROOT' not in env and 'CLOAKUP_VNC_PORT' not in env  # 12-09 Windows 上不提供 VNC 画面
     assert env['CLOAKUP_MODEL'] == 'deepseek' and env['CLOAKBROWSER_LICENSE_KEY'] == 'lic=with=eq' and env['LARK_APP_ID'] == 'cli_x'
     assert 'ANTHROPIC_API_KEY' not in env and 'LARK_APP_SECRET' not in env
-
-
-def test_env_keeps_runtime_vnc_port_and_rejects_a_bad_one(tmp_path):
-    write_runtime(tmp_path, runtime='CLOAKUP_VNC_PORT=5901\n')
-    assert launcher()['load_env'](tmp_path)['CLOAKUP_VNC_PORT'] == '5901'
-    for bad in ('abc', '0', '70000'):
-        write_runtime(tmp_path, runtime='CLOAKUP_VNC_PORT=' + bad + '\n')
-        with pytest.raises(SystemExit) as result:launcher()['load_env'](tmp_path)
-        assert 'CLOAKUP_VNC_PORT' in str(result.value.code) and '1–65535' in str(result.value.code)
 
 
 def test_env_without_database_password_explains(tmp_path):

@@ -21,7 +21,7 @@ with sync_playwright() as p:
  row.get_by_role('button',name='继续',exact=True).click()
  expect(row.get_by_role('button',name='暂停',exact=True)).to_be_visible(timeout=6000)
  assert all('/api/runs/'+'b'*32+'/action' in url for url,_ in writes)
- assert row.get_by_role('link',name='打开执行浏览器').get_attribute('href').startswith('http://127.0.0.1:6080/')
+ assert row.get_by_role('link',name='打开执行浏览器').get_attribute('href').startswith('http://127.0.0.1:8766/browser/boss/vnc.html')
  s['runs'][0]['status']='succeeded';s['busy']=None
  expect(row.get_by_role('button',name='启动',exact=True)).to_be_visible(timeout=6000)
  row.get_by_role('button',name='启动',exact=True).click();page.wait_for_timeout(300)

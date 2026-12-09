@@ -69,10 +69,10 @@ MENU_JS = r'''((labels,skip,dialogs)=>{const vis=e=>{const r=e.getBoundingClient
 
 
 def _view_url():
-    """BOSS 执行浏览器画面链接（工作台端口下，browser_view.browser_url）；page_health 只用于 BOSS（猎聘 self_heal=False）。"""
-    from .browser_view import browser_url
-    from .sourcing_platform import adapter_for
-    return browser_url(adapter_for('boss'))
+    """BOSS 执行浏览器画面链接（工作台端口下，browser_view.browser_url）；page_health 只用于 BOSS（猎聘 self_heal=False）。
+    12-09 Windows 专用机没有画面（browser_url 为 None）：改为专用机桌面上 BOSS 窗口的位置（attention.browser_view_url）。"""
+    from .attention import browser_view_url
+    return browser_view_url('boss')
 
 def verdict(kind, url, frames):
     """根据各 frame 的只读状态判断页面是否可用。返回 healthy、reason、needs_admin、has_draft。"""

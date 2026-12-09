@@ -2,6 +2,8 @@
 
 日期：2026-12-03　状态：待管理员确认
 
+> **2026-12-09 更新（不装 VNC、平台浏览器隔离）**：管理员决定“Windows 环境不需要 VNC”，本机可以现场操作也可以远程操作，只要不同平台的 CloakBrowser 互相隔离。下文 §1（远程看浏览器画面）、§2、§4、§5.2、§6 第 10 步、§8、§9 里关于 TightVNC、本机 VNC 5900、`CLOAKUP_VNC_PORT`、`vendor/novnc`／`CLOAKUP_NOVNC_ROOT` 和“经 noVNC 画面扫码登录”的内容已不适用：Windows 上 `browser_view.browser_url` 为空、`/browser/...` 返回 404，`vendor/novnc` 已删，启动器不再设这两个变量；管理员在专用机桌面上（现场或经不锁屏、不换会话的远程工具）左侧 BOSS 窗口、右侧猎聘窗口里操作。另加 `cloakup/browser_isolation.py`：每次启动平台浏览器前校验资料目录不共用、指纹种子不相同，新目录预写不同的种子，不通过就拒绝启动、暂停该平台任务并生成待办。Mac + Docker（回滚用）的虚拟屏幕和 noVNC 不变。计划见 `docs/superpowers/plans/2026-12-09-windows-no-vnc-browser-isolation.md`，手册见 `docs/windows-install.md` §0、§3、§10.6。
+
 ## 1. 为什么、要达到什么
 
 管理员要把整套寻访工作台从 Mac + Docker 迁到一台 **Windows 专用机**：无人值守，**不能用虚拟化**（没有 Docker Desktop、WSL2、Hyper-V）。迁移后要和现在一样自己跑：开机自己起来，执行器出错自己重启，管理员远程看工作台和浏览器画面。
