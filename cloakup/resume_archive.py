@@ -15,9 +15,14 @@ IMAGE_PNG=b'\x89PNG\r\n\x1a\n'
 IMAGE_JPEG=b'\xff\xd8\xff'
 RESUME_CONTENT_TYPES=('application/pdf','image/png','image/jpeg')
 
-def save_file(store,case,person,source,data,filename):
+def save_file(store,case,person,source,data,filename,*,text=False,**extra):
+ """text=True：猎聘在线简历读出的正文（12-08），按 UTF-8 文本存 .txt；extra 原样记进文件记录（如 kind、text_file_id）。"""
  if not data or len(data)>MAX_BYTES:raise SourcingError('简历为空或超过20MB，未归档')
- if data.startswith(b'%PDF-'):ext='pdf';mime='application/pdf'
+ if text:
+  try:data.decode('utf-8')
+  except UnicodeDecodeError:raise SourcingError('在线简历正文不是有效文本，未归档')
+  ext='txt';mime='text/plain; charset=utf-8'
+ elif data.startswith(b'%PDF-'):ext='pdf';mime='application/pdf'
  elif data.startswith(b'PK'):
   with zipfile.ZipFile(io.BytesIO(data)) as z:
    if 'word/document.xml' not in z.namelist():raise SourcingError('附件不是可识别的Word简历')
@@ -33,7 +38,7 @@ def save_file(store,case,person,source,data,filename):
  dest=directory/(ident+'.'+ext);tmp=dest.with_suffix('.tmp');tmp.write_bytes(data);tmp.replace(dest);dest.chmod(0o600)
  name=Path(filename.replace('\\','/')).name
  if not name.lower().endswith('.'+ext):name='简历.'+ext
- record={'id':ident,'case_id':case['id'],'candidate_id':person['id'],'source_ref':source,'filename':name,'extension':ext,'mime':mime,'size':len(data),'sha256':digest,'archived_at':time.time(),'status':'archived'}
+ record={'id':ident,'case_id':case['id'],'candidate_id':person['id'],'source_ref':source,'filename':name,'extension':ext,'mime':mime,'size':len(data),'sha256':digest,'archived_at':time.time(),'status':'archived',**extra}
  store.db.put('resume_file',ident,record)
  person.setdefault('resume_files',[]).append(record)
  person.setdefault('resume_archives',{})[source]={'status':'archived','file_id':ident,'at':time.time()}
@@ -100,6 +105,14 @@ async def capture(manager,job,session,case_id,candidate_id,snapshot):
   current=await reader.read_conversation(session,**person['conversation'])
   target=next((m for m in current['messages'] if m['external_id']==message['external_id'] and m.get('resume') and m['direction']=='in'),None)
   if not target or not target.get('resume_selector'):raise SourcingError('当前会话无法唯一定位该附件')
+  if liepin and target.get('resume_kind')=='online':
+   # 12-08 张先生：在线简历在新标签页里（liepin_resume.read_online 点开、核对是这位候选人、读正文、整页截图、关掉）；存一份文本、一份截图。
+   got=await liepin_resume.read_online(session,target['resume_selector'],candidate_id)
+   case=store.load(case_id);person=store.candidate(case,candidate_id)
+   person.pop('resume_archive_requested',None)
+   txt=save_file(store,case,person,source,got['text'].encode('utf-8'),'在线简历.txt',text=True,kind='online_resume')
+   save_file(store,case,person,source,got['png'],'在线简历.png',kind='online_resume',text_file_id=txt['id'])
+   return
   if liepin:
    await liepin_resume.open_preview(session,target['resume_selector'])
    for _ in range(6):

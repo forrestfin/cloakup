@@ -1020,7 +1020,18 @@ def unreviewed_card(person,snapshot):
 def hold_for_card(manager,job,case_id,candidate_id,snapshot):
     """有未处理的 manual_review（或这次看到新的候选人卡片就记上）→ True，本轮不进决策；否则 False。"""
     store=manager.cases;case=store.load(case_id);person=store.candidate(case,candidate_id)
-    if person.get('manual_review'):return True
+    review=person.get('manual_review')
+    if review:
+        # 12-08 候选人 34、107：修复前转人工的卡片复核一次——现在认成简历（附件或在线简历）就解除转人工（待办随之自动关闭），由归档、致谢接手；否则记下已复核，不再为它打开。
+        held=next((m for m in snapshot.get('messages') or [] if m.get('external_id')==review.get('message_id')),None)
+        if not (held and held.get('direction')=='in' and held.get('resume')):
+            if not review.get('rechecked'):review['rechecked']=True;store.save(case)
+            return True
+        person.pop('manual_review',None)
+        store.audit(case,'manual_review_cleared',candidate_id=candidate_id,message_id=review.get('message_id'),reason='转人工的卡片复核后认出是候选人发来的简历，由系统归档并致谢，待办自动关闭')
+        from .logbook import log
+        log('state',type='manual_review',case_id=case_id,candidate_id=candidate_id,kind='card',actor='system',reason='held_card_is_resume')
+        case=store.load(case_id);person=store.candidate(case,candidate_id)
     card=unreviewed_card(person,snapshot)
     if not card:return False
     person['manual_review']={'kind':'card','at':time.time(),'message_id':card['external_id']}
@@ -1164,6 +1175,7 @@ async def sync_and_follow(manager,job,session,case):
             ('建立同步基线',not c or not c.get('list_preview_hash')),
             ('列表摘要变化',c and c.get('list_preview_hash') and c['list_preview_hash']!=row_hash),
             ('追聊到期',nudge_due),('附件待归档',archive_pending),
+            ('卡片复核',reviewing and not c['manual_review'].get('rechecked')),  # 12-08：修复前转人工的卡片打开复核一次（hold_for_card），认出是简历就解除转人工
             ('同意接收简历',_resume_offer_pending(c,P.platform)),
             ('资料或回执待核验',contact_pending or receipt_due or resume_due or consent_pending or delivery_due),
             ('来信待处理',(pending_reply or pending_ack) and not cooling),

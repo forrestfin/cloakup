@@ -128,6 +128,11 @@ def extract_text(record: dict, data: bytes) -> str:
             root = ET.fromstring(z.read('word/document.xml'))
         text = '\n'.join(''.join(t.text or '' for t in p.findall('.//w:t', DOCX_NS))
                          for p in root.findall('.//w:p', DOCX_NS))
+    elif record['extension'] == 'txt':
+        # 12-08：猎聘在线简历读出的正文（resume_archive 按 UTF-8 存）。
+        text = data.decode('utf-8', errors='replace')
+    elif record['extension'] == 'png' and record.get('kind') == 'online_resume':
+        raise ScoringUnavailable('在线简历截图不单独评分，评分见同时推送的文本版')
     elif record['extension'] in ('png', 'jpg'):
         # 图片没有文字层；在未确认 OCR 与隐私规则前不把图片交给模型。
         raise ScoringUnavailable('图片简历暂不自动评分，需人工查看')

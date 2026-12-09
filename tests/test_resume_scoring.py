@@ -169,7 +169,7 @@ def test_scanned_or_unsupported_file_is_reported_not_guessed(env):
     with pytest.raises(rs.ScoringUnavailable, match='未抽取到足够文字'):
         rs.extract_text({'extension': 'docx'}, make_docx(['短']))
     with pytest.raises(rs.ScoringUnavailable, match='不支持'):
-        rs.extract_text({'extension': 'txt'}, b'plain')
+        rs.extract_text({'extension': 'rtf'}, b'plain')  # 12-08 起 txt 是在线简历正文，可以评分
 
 
 def test_blank_pdf_is_treated_as_unreadable_without_model_call(env):

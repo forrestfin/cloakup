@@ -124,11 +124,14 @@ SNAPSHOT_JS = inject(r'''(()=>{
   // 简历标记不进 external_id（正文不变，已存的历史不会变成新消息）；带附件卡片却不是简历文件的（只有在线简历）按卡片转人工。
   const card=e.querySelector('@@chat.attachment_card@@');const hits=card&&direction==='in'?Array.from(card.querySelectorAll('@@chat.attachment_item@@')).filter(i=>itemText(i)==='附件简历'):[];
   const resume=hits.length===1;
+  // 12-08 张先生：我方要简历、对方点头后发来的卡片只有“在线简历”一项＝收到在线简历（resume_kind='online'，入口是这一项，由 liepin_resume.read_online 点开新标签页读取）。
+  const its=card&&direction==='in'?Array.from(card.querySelectorAll('@@chat.attachment_item@@')):[];const online=!resume&&its.length===1&&itemText(its[0])==='在线简历';
+  const entry=resume?hits[0]:online?its[0]:null;
   // 12-08 候选人 34、107：来信卡片没认成简历时留一份诊断（card_probes，read_conversation 取走记日志）：只有平台固定用词原样，其余记“文件”或“其他”，另记项数、文字长度与样式名，不带候选人写的文字。
-  if(direction==='in'&&(!textNode||(!!card&&!resume))){const its=card?Array.from(card.querySelectorAll('@@chat.attachment_item@@')):[];
+  if(direction==='in'&&(!textNode||(!!card&&!resume&&!online))){
    probes.push({index:messages.length,has_text_node:!!textNode,has_card:!!card,item_count:its.length,labels:its.map(i=>{const t=itemText(i);return ['附件简历','在线简历'].includes(t)?t:/\.(pdf|docx?|jpe?g|png|txt|rtf|wps)$/i.test(t)?'文件':'其他'}),
     lengths:its.map(i=>itemText(i).length),classes:Array.from(new Set(Array.from(e.querySelectorAll('*')).flatMap(x=>Array.from(x.classList)))).slice(0,30).map(c=>c.slice(0,60))});}
-  messages.push({platform_id:'',platform_control:false,direction,text,...status,timestamp:'',resume_selector:resume?'liepin-attachment:'+attachItems.indexOf(hits[0]):'',attachment:false,resume,card:!textNode||(!!card&&!resume)});
+  messages.push({platform_id:'',platform_control:false,direction,text,...status,timestamp:'',resume_selector:entry?'liepin-attachment:'+attachItems.indexOf(entry):'',attachment:false,resume:resume||online,resume_kind:resume?'attachment':online?'online':'',card:!textNode||(!!card&&!resume&&!online)});
  }
  const first_direction=messages.length&&messages[0].direction!=='unknown'?messages[0].direction:null;
  const editors=Array.from(document.querySelectorAll('@@chat.editor@@')).filter(e=>{const r=e.getBoundingClientRect();return r.width&&r.height});

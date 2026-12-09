@@ -196,7 +196,7 @@ async def test_read_snapshot_shape_matches_boss():
     snap = await lc.read_conversation(s, JIA, '候选人甲', '测试职位A')
     assert set(snap) == BOSS_SNAPSHOT_KEYS | {'first_direction', 'first_time', 'header_info'}  # 12-07：头部的城市、年龄、学历、工作年限（header_info，只在本机分辨同姓的首聊记录）； 12-01 3a 设计 5.3：猎聘另带会话来源判定用的 first_direction；12-02 3b Task 6：最早一条消息的时间提示原文 first_time（不进消息和指纹）
     assert snap['first_time'] == '昨天 10:00' and all('first_time' not in m and m['timestamp'] == '' for m in snap['messages'])
-    for m in snap['messages']:assert BOSS_MESSAGE_KEYS | {'card'} <= set(m) <= BOSS_MESSAGE_KEYS | {'status_evidence', 'card'}, m
+    for m in snap['messages']:assert BOSS_MESSAGE_KEYS | {'card', 'resume_kind'} <= set(m) <= BOSS_MESSAGE_KEYS | {'status_evidence', 'card', 'resume_kind'}, m  # 12-08：简历是附件还是在线简历（resume_kind）
     assert all(m['platform_id'] == '' and m['external_id'].startswith('observed:') for m in snap['messages'])
     # external_id 与 BOSS 同一种内容哈希：同一会话、方向、正文、时间、附件 + 第几次出现。
     import json
@@ -901,11 +901,13 @@ async def test_inbound_resume_card_is_marked_as_resume_with_stable_message_id(wr
     msg = (await lc.read_conversation(s, BING, '候选人丙', '测试职位A'))['messages'][-1]
     assert msg['resume'] is True and msg['resume_selector'] == 'liepin-attachment:1' and msg['card'] is False and msg['text'] == '这是我的简历'
     assert msg['external_id'] == plain['external_id']  # 已存的历史不因补上简历标记而变成“新消息”
-    # 只有“在线简历”、没有附件的卡片不算收到简历文件（仍按卡片转人工）；我方发出的卡片不算。
+    assert msg['resume_kind'] == 'attachment'
+    # 12-08 张先生：只有“在线简历”一项的卡片记为收到在线简历（resume_kind='online'，入口是这一项），不再按卡片转人工；我方发出的卡片不算。
     s = session_for(fixture('chat_inbound.html'))
     add(s.page, resume_card('', items=('在线简历',)));add(s.page, resume_card('x').replace('im-ui-message-item-body"', 'im-ui-message-item-body im-ui-message-item-send"', 1))
     last = (await lc.read_conversation(s, BING, '候选人丙', '测试职位A'))['messages'][-2:]
-    assert [(m['direction'], m['resume'], m['card']) for m in last] == [('in', False, True), ('out', False, True)]
+    assert [(m['direction'], m['resume'], m['card'], m['resume_kind']) for m in last] == [('in', True, False, 'online'), ('out', False, True, '')]
+    assert last[0]['resume_selector'] == 'liepin-attachment:0'
 
 
 async def test_unrecognized_inbound_card_leaves_a_content_free_probe_12_08(writable, monkeypatch):
@@ -913,6 +915,7 @@ async def test_unrecognized_inbound_card_leaves_a_content_free_probe_12_08(writa
     # 当时没留下卡片里列了哪几项、几项、结构如何，查不出原因。之后读到认不出的来信卡片就记一条诊断：只记平台固定用词、项数、文字长度与样式名，不记候选人写的文字和文件名。
     logged = []
     monkeypatch.setattr('cloakup.logbook.log', lambda category, **kw: logged.append((category, kw)))
+    monkeypatch.setattr(lc, '_PROBED', set())  # 进程内去重：别的用例读过同一条消息不影响这里
     s = session_for(fixture('chat_inbound.html'))
     add(s.page, resume_card('这是我的简历', items=('在线简历', '候选人丙简历.pdf')))
     add(s.page, resume_card('这是我的简历', items=('附件简历', '附件简历')))

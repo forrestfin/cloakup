@@ -493,8 +493,11 @@ async def test_inbound_card_holds_the_chat_and_raises_a_todo(card_world):
     from cloakup.attention import AttentionStore
     assert not any(t['kind'] == 'question' and t.get('reply_id') == 'm2' for t in AttentionStore(w.db).reconcile([], [w.store.load(w.case_id)]))
     assert '请人工查看并下载归档' in todo['detail'] and '由顾问处理' in todo['detail'] and '没有自动回复' in todo['detail']
+    # 12-08：转人工的卡片复核一次（看它现在是不是认得出的简历），仍认不出就记下已复核，之后不再为它打开。
     await w.round()
-    assert w.chat.opened == ['k1'] and w.conversations == []
+    assert w.chat.opened == ['k1', 'k1'] and w.conversations == [] and w.person('k1')['manual_review']['rechecked'] is True
+    await w.round()
+    assert w.chat.opened == ['k1', 'k1'] and w.conversations == []
 
 
 async def test_closing_the_todo_resumes_the_chat(card_world):
