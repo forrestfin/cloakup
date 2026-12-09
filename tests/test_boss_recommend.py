@@ -163,8 +163,27 @@ async def test_dispatch_reuses_verified_text_without_navigation_and_rejects_expi
     adapter.case={'job':{'url':'https://www.zhipin.com/web/chat/job/edit?encryptId=job-1','label':'交付顾问'}}
     assert (await adapter.configure('交付顾问',text))['text_sha256']==proof['text_sha256']
     with pytest.raises(SourcingError):await adapter.configure('交付顾问','不同正文')
-    proof['checked_monotonic']=time.monotonic()-br.GREETING_TTL-1
+    proof['checked_at']=time.time()-86400   # 12-09：凭证当天有效，隔天作废
+    session._boss_greeting_day={}
     with pytest.raises(SourcingError):await adapter.configure('交付顾问',text)
+
+
+def test_greeting_proof_lasts_the_day_and_is_kept_per_job_12_09():
+    # 12-09 管理员：BOSS 每批首聊前都打开招呼语设置页（12-08 现场：8 批首聊打开 7 次；凭证只管 5 分钟，两批至少隔 15 分钟，
+    # 而且凭证只有一格，两个岗位轮流首聊时互相顶掉）。改为每个职位每天核对一次：凭证当天有效，按职位各存一份。
+    import time,hashlib
+    sha=lambda t:hashlib.sha256(t.encode()).hexdigest()
+    a={'job_title':'岗位甲','job_id':'job-a','text_sha256':sha('甲句'),'checked_at':time.time()-3600,'checked_monotonic':time.monotonic()-3600,'action':'verified'}
+    b={'job_title':'岗位乙','job_id':'job-b','text_sha256':sha('乙句'),'checked_at':time.time(),'checked_monotonic':time.monotonic(),'action':'verified'}
+    session=NS(_boss_greeting=dict(a))
+    assert br.current_greeting(session,'岗位甲','甲句','job-a')==a          # 一小时前核对的，当天仍有效
+    session._boss_greeting=dict(b)                                          # 轮到岗位乙，核对后凭证换成乙的
+    assert br.current_greeting(session,'岗位乙','乙句','job-b')==b
+    session._boss_greeting=None                                             # 首聊前清掉当前凭证（autopilot）
+    assert br.current_greeting(session,'岗位甲','甲句','job-a')==a and session._boss_greeting==a   # 再轮到岗位甲：不用重读
+    assert br.current_greeting(session,'岗位甲','另一句','job-a') is None    # 话术变了（如每天随机取到另一句）要重读
+    session._boss_greeting_day['job-a']['checked_at']-=86400;session._boss_greeting=None
+    assert br.current_greeting(session,'岗位甲','甲句','job-a') is None      # 隔天作废
 
 
 async def test_review_retry_preserves_the_current_recommendation_list(monkeypatch):

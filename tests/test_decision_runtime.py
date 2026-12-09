@@ -970,9 +970,9 @@ async def test_first_contact_click_refused_by_the_budget_is_released_not_deliver
 
 @pytest.mark.parametrize('scene,reread',[('fresh',False),('expired',True),('job_changed',True),('write_failed',True),('save_uncertain',True),('no_record',True)])
 async def test_first_contact_reuses_greeting_proof_within_ttl(env,monkeypatch,scene,reread):
- # 11-28 第三批 D：每批首聊前清掉招呼语凭证，强制重新打开招呼语设置页；凭证在 GREETING_TTL 内、岗位没变、上次写入已核实就复用。
+ # 11-28 第三批 D：每批首聊前清掉招呼语凭证，强制重新打开招呼语设置页；凭证当天有效（12-09 由 5 分钟改为当天）、岗位没变、上次写入已核实就复用。
  import hashlib,cloakup.greeting_policy as gp,cloakup.autopilot as ap
- from cloakup.boss_recommend import job_identity,GREETING_TTL
+ from cloakup.boss_recommend import job_identity
  m,c,seen=_first_contact_env(env,monkeypatch,1,lambda geek:'contact')
  text=gp.render(c['desired_greeting'],c);calls=[]
  async def ensure(manager,job,session,case):calls.append(getattr(session,'_boss_greeting',None));return True
@@ -981,7 +981,7 @@ async def test_first_contact_reuses_greeting_proof_within_ttl(env,monkeypatch,sc
  if scene=='write_failed':state['status']='unverified'
  if scene=='save_uncertain':state['save_uncertain']=True
  if scene!='no_record':m.db.put('greeting_readiness',gp.key('legacy',c['id']),state)
- proof={'job_title':c['job']['label'],'job_id':job_identity(c),'text_sha256':hashlib.sha256(text.encode()).hexdigest(),'checked_at':time.time(),'checked_monotonic':time.monotonic()-(GREETING_TTL+5 if scene=='expired' else 10),'action':'verified'}
+ proof={'job_title':c['job']['label'],'job_id':job_identity(c),'text_sha256':hashlib.sha256(text.encode()).hexdigest(),'checked_at':time.time()-(86400 if scene=='expired' else 10),'checked_monotonic':time.monotonic()-10,'action':'verified'}
  if scene=='job_changed':proof['job_id']='另一岗位'
  session=NS(_boss_greeting=dict(proof))
  with pytest.raises(_Contacted):await ap.first_contact(m,{'account_runner':True},session,c)

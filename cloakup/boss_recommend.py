@@ -18,7 +18,6 @@ from .sourcing import SourcingError
 RECOMMEND_URL = 'https://www.zhipin.com/web/chat/recommend'
 RECOMMEND_FRAME = '/web/frame/recommend/'
 ALLOWED_FILTERS = {'本科', '硕士', '博士', '5-10年', '10年以上'}
-GREETING_TTL = 300
 # 11-25 只读诊断：岗位下拉在推荐页 frame 的 .job-selecter-wrap，选项 li.job-item 的 value 即 encryptJobId（docs/design/boss-job-pages.md）
 SWITCH_LABEL = inject('@@recommend.job_switch@@')  # 经 inject 生成：第四批 Task 3 换用替换写法时随之重新生成
 JOB_ID = re.compile(r'[A-Za-z0-9_~-]{6,80}')
@@ -313,16 +312,29 @@ def card_fingerprint(card):
 
 
 def current_greeting(session,title,text,job_id):
+    """这个职位的招呼语今天是否已核对过（核对过返回凭证）。12-09 管理员：每个职位每天核对一次。
+    12-08 现场：8 批首聊打开招呼语设置页 7 次——凭证只管 5 分钟（两批首聊至少隔 15 分钟），而且只有一格，两个岗位轮流首聊时互相顶掉。
+    现在凭证当天有效（上海日期），按职位各存一份（session._boss_greeting_day）；话术变了、隔天、换了会话（服务重启）都要重读。"""
+    from .autonomy import day_key
+    sha=hashlib.sha256(text.encode()).hexdigest();kept=getattr(session,'_boss_greeting_day',None)
+    if not isinstance(kept,dict):
+        kept={}
+        try:session._boss_greeting_day=kept
+        except Exception:pass
+    def valid(proof):
+        return bool(proof and proof.get('job_title')==title and proof.get('job_id')==job_id and proof.get('text_sha256')==sha
+                    and isinstance(proof.get('checked_at'),(int,float)) and day_key(proof['checked_at'])==day_key())
     proof=getattr(session,'_boss_greeting',None)
-    if (proof and proof.get('job_title')==title and proof.get('job_id')==job_id
-        and proof.get('text_sha256')==hashlib.sha256(text.encode()).hexdigest()
-        and 0 <= time.monotonic()-proof.get('checked_monotonic',0) <= GREETING_TTL):
-        return proof
+    if valid(proof):
+        kept[job_id]=proof;return proof
+    proof=kept.get(job_id)
+    if valid(proof):
+        session._boss_greeting=proof;return proof
     return None
 
 
 def greeting_reusable(manager,job,session,case):
-    """11-28 第三批 D：首聊前能否复用招呼语凭证、不再打开设置页。凭证在 GREETING_TTL 内、岗位和话术没变、本任务上次核对已成功
+    """11-28 第三批 D：首聊前能否复用招呼语凭证、不再打开设置页。凭证当天有效（12-09 起；原为 GREETING_TTL 5 分钟）、岗位和话术没变、本任务上次核对已成功
     （不是写入失败、不是保存结果待核实）才返回凭证；否则返回 None，照旧重读。"""
     from .greeting_policy import key,stamp
     from .job_sourcing import todays_greeting

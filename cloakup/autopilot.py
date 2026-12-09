@@ -1561,7 +1561,7 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
     if views_left is not None and views_left<=0:return views_exhausted()
     # 11-29 Fix round 2：执行器给的整批审阅额度已用完：在核对招呼语、进入推荐页之前就返回，不为一次必然空手的调用花整页跳转。
     if isinstance(job.get('outreach_review_budget'),int) and job['outreach_review_budget']<=0:return 'blocked'
-    # 11-28 第三批 D：招呼语凭证在 GREETING_TTL 内、岗位和话术没变、上次写入已核实就复用，不再每批打开设置页；
+    # 11-28 第三批 D：招呼语凭证有效（12-09 起每个职位当天有效）、岗位和话术没变、上次写入已核实就复用，不再每批打开设置页；
     # 否则清掉旧凭证再重读。自动首聊不要求凭证（照写不拦），凭证在本批中途过期只影响记录里的核对时间。
     from .greeting_policy import ensure as ensure_greeting
     if rehearsal is None and not P.recommend.greeting_reusable(manager,job,session,case):

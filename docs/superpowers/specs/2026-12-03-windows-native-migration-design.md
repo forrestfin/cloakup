@@ -92,7 +92,7 @@
 - PostgreSQL 17（EDB 安装包）：只监听 `localhost`，作为服务开机自启。建用户 `cloakup` 和库 `cloakup`，密码用现在的 `data/docker/postgres-password`。
 - VNC 服务端（TightVNC Server 或 UltraVNC，以服务方式运行）：只监听 `127.0.0.1:5900`，设访问密码，管理员在 noVNC 页面弹出时自己输入。它显示的是**整个桌面**，不像 Linux 上只显示一个浏览器。我的选择：保留可操作（管理员要靠它处理验证码），靠“只监听本机 + SSH 密钥 + VNC 密码”三层挡住外人；这台专用机上不放其他程序。
 - Windows Defender：为 `<仓库>\data` 和 `%USERPROFILE%\.cloakbrowser` 添加排除项，避免扫描中途锁住文件、隔离浏览器程序。（这会降低这两个目录的防护，请管理员确认。）
-- Windows 更新：设置“使用时段”覆盖执行时段（9:00–23:30），自动重启只放在夜里或周末。
+- Windows 更新：设置“使用时段”覆盖执行时段（12-05 起 BOSS、猎聘每天 9:30–12:00、13:30–20:00，20:30 生成平台日报），自动重启只放在夜里。
 
 **目录约定**
 - 仓库：`D:\cloakup`（git clone 私有仓库，分支同线上）。
@@ -135,7 +135,7 @@
 
 ## 6. 切换步骤（迁移当天）
 
-时间选在**周末**（执行时段只有周一到周五，切换窗口最宽）。前一天先确认 §4 和 §5 都已完成，Windows 上用空库跑通单测和 `api/health`。空库验证会让工作台在库里建默认文档，而导入只往空库导：验证完要删库重建（`DROP DATABASE cloakup WITH (FORCE)` 再 `CREATE DATABASE`），之后到导入前不再启动工作台（2026-12-04 更正）。操作手册见 `docs/windows-install.md`。
+时间选在执行时段外（原定周末；12-05 起两个平台每天都运行，改为 20:30 以后开始、次日 9:30 前做完）。前一天先确认 §4 和 §5 都已完成，Windows 上用空库跑通单测和 `api/health`。空库验证会让工作台在库里建默认文档，而导入只往空库导：验证完要删库重建（`DROP DATABASE cloakup WITH (FORCE)` 再 `CREATE DATABASE`），之后到导入前不再启动工作台（2026-12-04 更正）。操作手册见 `docs/windows-install.md`。
 
 **A. Mac 上停机（只读收尾）**
 1. 工作台里**管理员暂停**所有任务（BOSS、猎聘），管理员暂停不会被自动恢复。等执行器到安全点，确认没有正在发送的动作：只读查询 `action_operations` 里 `state in ('claimed','executing')` 应为 0 行（超过 10 分钟仍有就停下找维护方；与 `docs/windows-install.md` §2 步骤 1 一致，2026-12-04 更正）。
