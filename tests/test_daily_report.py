@@ -446,6 +446,8 @@ def test_action_budget_events_are_classified():
     from cloakup import autopilot as ap   # 12-03 回复优先
     assert dr._classify({'kind': 'step', 'message': ap.INBOX_FIRST_MESSAGE}) == ('action_budget', 'waiting')
     assert dr._classify({'kind': 'step', 'message': ap.REPLY_FIRST_MESSAGE}) == ('action_budget', 'waiting')
+    # 12-10：只读轮之后先收件、暂不首聊（autopilot.INBOX_AFTER_RESTART_MESSAGE）同样归入等待，不算异常。
+    assert dr._classify({'kind': 'step', 'message': ap.INBOX_AFTER_RESTART_MESSAGE}) == ('action_budget', 'waiting')
     # 11-29 Fix round 2（M3）：开始多步操作前余量不够（还没到上限）的说法是“剩下的页面操作不够”，原来没有规则、不进日报。
     from cloakup.account_execution import ActionBudgetExhausted
     for scope in ('hour', 'day'):

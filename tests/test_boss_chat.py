@@ -1073,3 +1073,31 @@ async def test_recovery_never_navigates_uncounted_when_the_page_left_chat_during
  result=await bc.recover_chat_selection(session)
  assert (result['status'],result['reason'],result['page_reloaded'])==('blocked','page_changed',False)
  assert kinds==['recheck'] and 'reload' not in calls
+
+
+def test_import_mismatch_only_for_one_readable_other_job_12_10():
+    # 12-10 现场的头部证据：header_jobs 里第一项是标签“沟通职位”本身，第二项才是职位。
+    from cloakup import boss_chat as bc
+    def error(jobs, reason='header_job_unverified', selected=1):
+        e = bc.ChatSelectionUnavailable('x', stage='verify_identity', reason=reason)
+        e.diagnostics['identity_evidence'] = {'evidence': {'selected_rows': selected, 'target_row_present': True, 'header_jobs': jobs}}
+        return e
+    assert bc.import_mismatch(error(['沟通职位', '岗位b']), '岗位B') == '岗位b'
+    assert bc.import_mismatch(error(['沟通职位', '岗位 B']), '岗位B') is None
+    assert bc.import_mismatch(error(['沟通职位']), '岗位B') is None and bc.import_mismatch(error(['岗位A', '岗位C']), '岗位B') is None
+    assert bc.import_mismatch(error(['岗位A'], reason='detail_not_open'), '岗位B') is None and bc.import_mismatch(error(['岗位A'], selected=0), '岗位B') is None
+
+
+def test_import_gate_days_tries_and_streak_12_10(tmp_path):
+    from cloakup import boss_chat as bc
+    from cloakup.storage import Database
+    day = ['d1']; db = Database(tmp_path); gate = bc.import_gate(db, today=lambda: day[0], previous_day=lambda: {'d2': 'd1', 'd3': 'd2', 'd5': 'd4'}.get(day[0]))
+    assert gate('1-0', '岗位A')
+    gate.note('1-0', ''); assert gate('1-0', '岗位A')            # 认不出：当天还能再试一次
+    gate.note('1-0', ''); assert not gate('1-0', '岗位A')        # 两次后今天不再点开
+    gate.note('2-0', '岗位B'); assert not gate('2-0', '岗位A') and gate('2-0', '岗位B')
+    day[0] = 'd2'; assert gate('1-0', '岗位A') and gate('2-0', '岗位A')
+    gate.note('1-0', ''); assert db.get(bc.IMPORT_SKIP_KIND, '1-0')['streak'] == 2 and bc.unreadable_streaks(db, today=lambda: 'd2') == 1
+    gate.note('2-0', ''); assert db.get(bc.IMPORT_SKIP_KIND, '2-0')['streak'] == 1   # 昨天是“别的职位”，不算连续认不出
+    day[0] = 'd5'; gate.note('1-0', ''); assert db.get(bc.IMPORT_SKIP_KIND, '1-0')['streak'] == 1   # 中间隔了天，重新数
+    gate.clear('1-0'); assert gate('1-0', '岗位A') and bc.unreadable_streaks(db, today=lambda: 'd5') == 0

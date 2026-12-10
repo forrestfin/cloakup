@@ -24,7 +24,7 @@ ROWS_JS = inject(r'''(()=>{const rows=Array.from(document.querySelectorAll('@@ch
 
 # 12-09 诊断：列表里被判为未读的行数，以及命中未读标记的是哪种元素（类名｜标签｜文字长度）。只有计数，不读行文字、称呼、会话标识。
 # 单独一段脚本，不改 ROWS_JS（tests/test_boss_selectors.py 逐字校验）。
-UNREAD_PROBE_JS = inject(r'''(()=>{const vis=n=>{const r=n.getBoundingClientRect();return r.width>0&&r.height>0};const rows=Array.from(document.querySelectorAll('@@chat.row@@')).filter(vis);const out={};let unread=0;for(const e of rows){const hit=Array.from(e.querySelectorAll('@@chat.row_unread@@')).filter(vis);if(hit.length)unread++;for(const n of hit){const k=String(n.className||'').slice(0,60)+'|'+(n.tagName||'').toLowerCase()+'|'+((n.innerText||'').trim().length);out[k]=(out[k]||0)+1;}}return {rows:rows.length,unread,classes:out};})()''')
+UNREAD_PROBE_JS = inject(r'''(()=>{const vis=n=>{const r=n.getBoundingClientRect();return r.width>0&&r.height>0};const rows=Array.from(document.querySelectorAll('@@chat.row@@')).filter(vis);const out={};const counted=[];let unread=0;for(const e of rows){const hit=Array.from(e.querySelectorAll('@@chat.row_unread@@')).filter(vis);if(hit.length)unread++;if(hit.some(n=>/^\d+\+?$/.test((n.innerText||'').trim()))&&e.getAttribute('data-id'))counted.push(e.getAttribute('data-id'));for(const n of hit){const k=String(n.className||'').slice(0,60)+'|'+(n.tagName||'').toLowerCase()+'|'+((n.innerText||'').trim().length);out[k]=(out[k]||0)+1;}}return {rows:rows.length,unread,classes:out,counted};})()''')
 
 
 async def unread_probe(session):
@@ -171,6 +171,71 @@ async def _checked_menu(session):
 def importable(case, row):
     """列表上一条还没接手的会话能不能导入这个岗位（12-01 3a 设计 5.3 的平台入口）：BOSS 照旧看行文字里有没有岗位名。"""
     return case['job']['label'] in row['text']
+
+
+# 12-10 BOSS 现场（管理员确认，设计 docs/superpowers/specs/2026-12-10-boss-reply-first-design.md）：还没建档的新会话点开后核不上
+# （14:16 一条定位超时当场中断这一轮，一条头部是别的职位让岗位进选中恢复、停首聊），列表里 8 条带未读数字的来信没人看。
+# 本机没有这个人、也没有要发给它的消息：只放下这一条，与猎聘 12-04 同一口径。已建档会话的核验不变。
+IMPORT_SKIP_KIND='chat_import_job_boss'
+IMPORT_UNREADABLE_TRIES=2   # 单条原因认不出的新会话，当天最多点开这么多次
+IMPORT_TIMEOUT_REASON='timeout'
+
+
+def _norm_job(value):
+    return re.sub(r'\s+','',str(value or ''))
+
+
+def import_mismatch(exc, job_title):
+    """还没建档的会话点开后，选中的正是这一行、头部只显示一个沟通职位且不是本岗位 → 返回头部职位；其余（读不出、多个职位）返回 None。"""
+    diagnostics=getattr(exc,'diagnostics',None) or {}
+    evidence=(diagnostics.get('identity_evidence') or {}).get('evidence') or {}
+    jobs={_norm_job(v) for v in evidence.get('header_jobs') or [] if _norm_job(v) and not _norm_job(v).startswith('沟通职位')}
+    if diagnostics.get('reason')!='header_job_unverified' or evidence.get('selected_rows')!=1 or not evidence.get('target_row_present') or len(jobs)!=1:return None
+    shown=next(iter(jobs))
+    return shown if shown!=_norm_job(job_title) else None
+
+
+def import_gate(db, today=None, previous_day=None):
+    """还没建档的会话每个本地日记下看到的结果（数据库 IMPORT_SKIP_KIND，跨重启保留）：
+    gate(chat_id, job_title)：今天看过、是别的职位 → False；今天认不出已满 IMPORT_UNREADABLE_TRIES 次 → False；其余 True。
+    gate.note(chat_id, shown)：记下看到的职位，shown 为空表示认不出（当天次数加一；连续几个自然日都认不出记在 streak，供待办用）。
+    gate.clear(chat_id)：接手成功后清掉。"""
+    if today is None:
+        from .autonomy import day_key as today
+    def yesterday():
+        if previous_day is not None:return previous_day()
+        from .autonomy import day_key
+        return day_key(time.time()-86400)
+    def prior_of(chat_id):
+        try:return db.get(IMPORT_SKIP_KIND,chat_id)
+        except FileNotFoundError:return {}
+    def gate(chat_id, job_title):
+        prior=prior_of(chat_id)
+        if prior.get('day')!=today():return True
+        if prior.get('job'):return prior['job']==_norm_job(job_title)
+        return int(prior.get('tries') or 0)<IMPORT_UNREADABLE_TRIES
+    def note(chat_id, shown):
+        prior=prior_of(chat_id);day=today();same=prior.get('day')==day;blank=not _norm_job(shown)
+        streak=0 if not blank else int(prior.get('streak') or 1) if same and not prior.get('job') else int(prior.get('streak') or 0)+1 if prior.get('day')==yesterday() and not prior.get('job') else 1
+        db.put(IMPORT_SKIP_KIND,chat_id,{'chat_id':chat_id,'day':day,'job':_norm_job(shown),'tries':(int(prior.get('tries') or 0) if same else 0)+1,'streak':streak,'at':time.time()})
+    def clear(chat_id):
+        if prior_of(chat_id):db.delete(IMPORT_SKIP_KIND,chat_id)
+    gate.note=note;gate.clear=clear
+    return gate
+
+
+def import_noted(db, chat_id):
+    """这条会话有没有被导入闸记过（别的职位或认不出，不论哪天）：有就是本机没接手的会话，留在选中恢复里的旧待核验记录可以释放。"""
+    try:return bool(db.get(IMPORT_SKIP_KIND,chat_id))
+    except FileNotFoundError:return False
+
+
+def unreadable_streaks(db, today=None, least=2):
+    """今天仍认不出、且已连续 least 个自然日都认不出的新会话有几条（attention 用；只给条数，不给会话标识）。"""
+    if today is None:
+        from .autonomy import day_key as today
+    day=today()
+    return sum(1 for r in db.list(IMPORT_SKIP_KIND) if r.get('day')==day and not r.get('job') and int(r.get('streak') or 0)>=least)
 
 
 async def open_menu(session):

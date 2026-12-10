@@ -920,6 +920,18 @@ class AttentionStore:
             add('launcher_halted:'+str(at),'launcher_halted','工作台多次意外退出，启动器已停止自动重启',
                 '工作台 1 小时内意外退出 '+str(info.get('restarts','多'))+' 次（最近一次退出码 '+str(info.get('last_exit','未知'))+'），启动器已停止自动重启，期间没有操作网站。'
                 '请查看 data/logs/error-'+day+'.jsonl（以及同日的 data/logs/workbench-console-'+day+'.log）找到原因，处理后在任务计划程序里手动运行 cloakup-workbench；重新运行后工作台连续正常运行约 10 分钟，此待办自动关闭。')
+        # 12-10 BOSS 现场改动 2：还没建档的新来信认不出只放下这一条（autopilot.sync_and_follow），连续两个自然日都认不出才请管理员看一眼。
+        # 只写条数：会话标识和称呼不进待办。接手成功（记录清掉）或今天没再看到这条会话后自动关闭。
+        from .autonomy import day_key as _today
+        from .sourcing_platform import registered
+        for adapter in registered():
+            streaks=getattr(adapter.chat,'unreadable_streaks',None);unreadable=streaks(self.db) if streaks else 0
+            if not unreadable:continue
+            add('new_chat_unreadable:'+adapter.platform+':'+_today(),'new_chat_unreadable',adapter.label+' 上有新来信连续两天认不出岗位',
+                '发生了什么：'+adapter.label+' 沟通列表里有 '+str(unreadable)+' 条本机还没接手的新会话，系统昨天和今天点开后都没能核实它属于哪个岗位（列表里定位超时、详情没打开或头部读不出沟通职位）。'
+                '已做：这几条没有接手、没有回复，今天不再点开；其他来信、回复和首聊照常，任务没有暂停。'
+                '需要：请在 '+adapter.label+' 沟通页看一下带未读的新会话，属于在招岗位的由顾问直接回复；系统明天还会再试，接手成功后此待办自动关闭，也可以写一句说明后关闭。',
+                count=unreadable,platform=adapter.platform)
         # 12-07 管理员：平台日报用飞书发给管理员；重试用完仍没发出就生成待办，之后发出或关掉自动发送即自动关闭。
         from .platform_report import KIND as PR_KIND, settings as pr_settings
         if pr_settings(self.db)['enabled']:

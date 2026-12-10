@@ -764,3 +764,84 @@ async def test_platform_job_title_differing_from_the_label_is_still_reconciled_1
     assert lc._failed(fresh, *_record(world, case['id'], 'res1'), {'receiver': '对方', 'job_title': 'A（杭州）'}, time.time()) != 'job'
     sys_msg = {'id': 'x', 'text': GREETING, 'claimed_at': time.time()}
     assert lc._failed(fresh, {'profile': {'platform_label': '对**'}}, sys_msg, {'receiver': '对方', 'job_title': 'A（杭州）'}, time.time()) != 'job'
+
+
+# ---- 12-10 BOSS 现场：还没建档的新会话核不上只放下这一条（设计 docs/superpowers/specs/2026-12-10-boss-reply-first-design.md 改动 2）----
+class _BossNewChat(_Chat):
+    """BOSS 沟通页替身：fails[chat_id] 给出点开这条未建档会话时的放下原因（'timeout'、'other_job'、'no_header'），没有就正常读出。"""
+    def __init__(self, rows, snapshots, fails):
+        from cloakup import boss_chat
+        super().__init__(rows, snapshots, importable=boss_chat.importable, release=False)
+        self.fails = fails; self.looks = []
+        self.import_gate, self.import_mismatch, self.IMPORT_TIMEOUT_REASON = boss_chat.import_gate, boss_chat.import_mismatch, boss_chat.IMPORT_TIMEOUT_REASON
+    async def inspect_row(self, session, row, job_title):
+        from cloakup import boss_chat
+        self.looks.append(row['chat_id']); why = self.fails.get(row['chat_id'])
+        if why == 'timeout': raise boss_chat.ChatSelectionUnavailable('会话选择超时，下轮重新读取；未执行发送', stage='locate', reason='timeout', exception_type='TimeoutError')
+        if why:
+            error = boss_chat.ChatSelectionUnavailable('历史会话的收件人或岗位尚未核实，未发送', stage='verify_identity', reason='header_job_unverified')
+            probe = {'reason_code': 'header_job_unverified', 'evidence': {'selected_rows': 1, 'target_row_present': True, 'header_candidates': 1, 'job_matched': 0, 'name_matched': 0,
+                                                                         'header_jobs': ['沟通职位', '别的岗位'] if why == 'other_job' else []}}
+            error.diagnostics['identity_evidence'] = probe; boss_chat._note_header_jobs(error, probe['evidence'])
+            raise error
+        return await super().inspect_row(session, row, job_title)
+
+
+def _boss_world(world, fails, extra=()):
+    boss = world.case('https://www.zhipin.com/web/chat/job/edit?encryptId=o9', '招聘顾问')
+    rows = [{'chat_id': c, 'text': '招聘顾问 你好', 'unread': True} for c in ('11-0', '22-0', *extra)]
+    chat = _BossNewChat(rows, {c: {'messages': [_msg(1, 'in')], 'first_direction': 'in'} for c in ('11-0', '22-0', *extra)}, fails)
+    world.install(chat, 'boss')
+    return boss, chat
+
+
+async def test_boss_new_chat_that_times_out_is_set_aside_and_the_rest_are_handled_12_10(world):
+    # 12-10 14:16:08 现场：“高端猎聘交付达人”第 2 条新会话在列表里定位超时，这一轮当场中断，后面带未读数字的来信都没看。
+    # 现在：只放下这一条，继续看后面的；当天最多点开 2 次，之后今天不再点。
+    boss, chat = _boss_world(world, {'11-0': 'timeout'})
+    for _ in range(3): await world.round(boss['id'], 'boss')
+    assert chat.looks.count('11-0') == 2 and _person(world.store, boss['id'], '22-0')
+    assert not [p for p in world.store.load(boss['id'])['candidates'].values() if p.get('conversation', {}).get('chat_id') == '11-0']
+
+
+async def test_boss_second_timeout_in_one_round_still_stops_the_round_12_10(world):
+    # 同一轮第二条也超时就不是单条问题（页面可能卡住）：照旧抛出，不把一串新来信都记成认不出。
+    from cloakup import boss_chat
+    boss, chat = _boss_world(world, {'11-0': 'timeout', '22-0': 'timeout'})
+    with pytest.raises(boss_chat.ChatSelectionUnavailable): await world.round(boss['id'], 'boss')
+    assert boss_chat.import_gate(world.store.db)('22-0', '招聘顾问')
+
+
+async def test_boss_new_chat_of_another_job_is_not_reopened_today_and_does_not_hold_the_job_12_10(world, monkeypatch):
+    # 12-10 14:16:16 现场（12-08 也有 4 次）：一个岗位点开一条头部写着另一个职位的新会话，“岗位对不上”让整个岗位进选中恢复、停首聊。
+    # 现在：记“今天看过，是别的职位”，今天不再为本岗位点开，不抛；日志只有布尔诊断，没有行文字。
+    logs = []; monkeypatch.setattr('cloakup.logbook.log', lambda category, **fields: logs.append((category, fields)))
+    boss, chat = _boss_world(world, {'11-0': 'other_job'})
+    for _ in range(2): await world.round(boss['id'], 'boss')
+    assert chat.looks.count('11-0') == 1 and _person(world.store, boss['id'], '22-0')
+    noted = [f for c, f in logs if c == 'action' and f.get('type') == 'import_other_job']
+    assert len(noted) == 1 and noted[0]['label_in_text'] is True and noted[0]['row_job_present'] is False and '你好' not in str(noted[0])
+
+
+async def test_boss_new_chat_unreadable_two_days_running_is_counted_until_it_is_taken_over_12_10(world, monkeypatch):
+    # 连续两个自然日都认不出：attention 用这个条数生成一条待办；接手成功后清掉。
+    from cloakup import boss_chat
+    days = ['d1']; monkeypatch.setattr(boss_chat, 'import_gate', lambda db, real=boss_chat.import_gate: real(db, today=lambda: days[0], previous_day=lambda: 'd1'))
+    boss, chat = _boss_world(world, {'11-0': 'no_header'}); chat.import_gate = boss_chat.import_gate
+    await world.round(boss['id'], 'boss')
+    assert boss_chat.unreadable_streaks(world.store.db, today=lambda: 'd1') == 0
+    days[0] = 'd2'; await world.round(boss['id'], 'boss')
+    assert boss_chat.unreadable_streaks(world.store.db, today=lambda: 'd2') == 1
+    chat.fails.clear(); days[0] = 'd3'; await world.round(boss['id'], 'boss')
+    assert _person(world.store, boss['id'], '11-0') and boss_chat.unreadable_streaks(world.store.db, today=lambda: 'd3') == 0
+
+
+@pytest.mark.parametrize('counted,first', [(['22-0'], '22-0'), (None, '11-0'), ([], '11-0')])
+async def test_rows_with_a_numbered_unread_badge_are_handled_first_12_10(world, counted, first):
+    # 12-10 诊断：BOSS 每一行都有一个空角标，40 行里 40 行被判成未读，“有未读的先处理”排序形同虚设；真带未读数字的只有 4–8 行。
+    # 另读“角标里有数字”的行只用来排序：有数字的排前面；读不出（None）时顺序与原来一致。是否打开、是否算“新未读”都不看它。
+    boss, chat = _boss_world(world, {})
+    async def probe(session): return {'rows': 2, 'unread': 2, 'classes': {'badge|span|0': 2}, **({} if counted is None else {'counted': counted})}
+    chat.unread_probe = probe
+    await world.round(boss['id'], 'boss')
+    assert chat.looks[0] == first and sorted(chat.looks) == ['11-0', '22-0']

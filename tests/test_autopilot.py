@@ -706,7 +706,8 @@ def test_reply_due_marks_unhandled_incoming_ahead_of_follow_ups_12_03():
     assert not ap._reply_due({'status': 'waiting_reply', 'inbox': []})
     import inspect
     src = inspect.getsource(ap.sync_and_follow)
-    assert "not row.get('unread',False),not _reply_due(person,P.platform),not needs" in src
+    # 12-10：未读一项改为“角标里有数字”优先（读不出时仍按行上的未读标记），来信待回仍紧随其后。
+    assert "not fresh,not _reply_due(person,P.platform),not needs" in src and "row.get('unread',False)" in src
 
 
 def test_unanswered_replies_are_revealed_from_the_virtual_list_12_03():
@@ -768,8 +769,20 @@ def test_liepin_recovery_releases_chats_that_were_never_imported_12_04():
     case, job = setup('liepin')
     m = NS(cases=NS(load=lambda cid: case), account_execution=NS(members=lambda: []))
     assert ap.reveal_targets(m, job, case)[1] == set() and job['selection_recovery']['c']['status'] == 'recovered'
-    case, job = setup('boss')
-    assert ap.reveal_targets(m, job, case)[1] == {'ghost'}
+    # 12-10 15:00 现场：BOSS 新会话也改为只放下这一条后，14:16 留下的那条未建档会话的待核验记录还在（“待恢复会话仍未从当前列表核验”2/3），
+    # 岗位继续停首聊、再失败一次就要生成待办。BOSS 只释放导入闸记过的会话；没记过的未建档失败照旧核验。
+    import tempfile
+    from pathlib import Path
+    from cloakup import boss_chat
+    from cloakup.storage import Database
+    db = Database(Path(tempfile.mkdtemp())); m = NS(cases=NS(load=lambda cid: case, db=db), account_execution=NS(members=lambda: []))
+    for platform in ('boss', None):
+        case, job = setup(platform)
+        assert ap.reveal_targets(m, job, case)[1] == {'ghost'}
+    boss_chat.import_gate(db).note('ghost', '别的岗位')
+    for platform in ('boss', None):
+        case, job = setup(platform)
+        assert ap.reveal_targets(m, job, case)[1] == set() and job['selection_recovery']['c']['status'] == 'recovered'
 
 
 def test_read_only_round_opens_only_what_it_must_verify_12_03():
@@ -888,3 +901,12 @@ def test_unread_probe_summarises_marker_classes_without_row_content_12_09():
     # 页面脚本只取计数、类名、标签和文字长度，不取行文字。
     js = boss_chat.UNREAD_PROBE_JS
     assert 'innerText||\'\').trim().length' in js and 'chat_id' not in js and 'receiver' not in js and '@@' not in js
+
+
+def test_counted_unread_is_only_a_set_of_rows_and_never_logged_12_10():
+    # 12-10：带未读数字的行只用来排序；诊断日志（unread_probe）里不出现会话标识。
+    from cloakup import boss_chat
+    assert ap.counted_unread({'counted': ['1-0', '2-0', 7, None]}) == frozenset({'1-0', '2-0'})
+    assert ap.counted_unread({'rows': 3}) is None and ap.counted_unread(None) is None and ap.counted_unread({'counted': []}) == frozenset()
+    assert 'counted' not in ap.unread_probe({'rows': 2, 'unread': 2, 'classes': {'badge|span|1': 1}, 'counted': ['1-0']})
+    assert "getAttribute('data-id')" in boss_chat.UNREAD_PROBE_JS and 'counted' in boss_chat.UNREAD_PROBE_JS

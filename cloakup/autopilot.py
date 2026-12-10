@@ -148,6 +148,22 @@ def adopt_platform_identity(store, case, candidate, snapshot):
     return store.candidate(store.load(case['id']), candidate['id'])
 
 
+def counted_unread(data):
+    """12-10：未读角标里有数字的行（P.chat.unread_probe 的 counted）。只用来排处理顺序，不进日志；读不出返回 None，顺序照旧。
+    现场：BOSS 每一行都有一个空角标，40 行全被判成未读，“有未读的先处理”排不出先后；真带数字的只有几行。
+    是否打开、是否算“新未读”都不看它（管理员 12-10：手机上点掉未读的来信仍要处理）。"""
+    counted=(data or {}).get('counted') if isinstance(data,dict) else None
+    return frozenset(c for c in counted if isinstance(c,str)) if isinstance(counted,list) else None
+
+
+def import_row_facts(case,row):
+    """12-10 诊断：一条没接手的列表行为什么被当成本岗位的行（BOSS 上有两个只差大小写的岗位，“岗位对不上”12-08 四次、12-10 一次都出在其中一个）。
+    只有布尔值：行文字里是否原样含岗位名、忽略大小写后是否含；行上读出的职位是否存在、是否与岗位名相同（原样／忽略大小写）。不记行文字。"""
+    label=str((case.get('job') or {}).get('label') or '');text=str(row.get('text') or '');shown=str(row.get('job_title') or '').strip()
+    return {'label_in_text':bool(label) and label in text,'label_in_text_nocase':bool(label) and label.casefold() in text.casefold(),
+            'row_job_present':bool(shown),'row_job_same':bool(shown) and shown==label,'row_job_same_nocase':bool(shown) and shown.casefold()==label.casefold()}
+
+
 def import_chat_identity(store,case,identity,platform:str='boss'):
     bound=bind_chat(case,identity)
     if bound:return bound
@@ -864,8 +880,15 @@ def reveal_targets(manager,job,case):
         if not record['failures']:record.update(status='recovered',next_check_at=None)
         from .logbook import log
         log('state',type='selection_failure_released',case_id=case['id'],chat_ids=stale,actor='executor',reason='no_contact_7d')
-    # 12-04 现场：猎聘还没建档的会话点开后认不出岗位改为当天跳过、不进选中恢复；之前留下的这类待核验记录一并释放（本机没有这个人，没有要发的消息）。BOSS 不变。
-    unbound=[chat_id for chat_id in record.get('failures',[]) if chat_id not in by_chat] if case.get('platform')=='liepin' else []
+    # 12-04 现场：猎聘还没建档的会话点开后认不出岗位改为当天跳过、不进选中恢复；之前留下的这类待核验记录一并释放（本机没有这个人，没有要发的消息）。
+    # 12-10 15:00 现场：BOSS 的未建档新会话也改为只放下这一条后，14:16 留下的那条待核验记录还在（2/3），岗位继续停首聊。
+    # BOSS 只释放导入闸记过的会话（P.chat.import_noted：今天或以前被记成“别的职位／认不出”），其余未建档的失败照旧核验。
+    unbound=[chat_id for chat_id in record.get('failures',[]) if chat_id not in by_chat]
+    if unbound and case.get('platform')!='liepin':
+        from .sourcing_platform import adapter_for,has_adapter
+        name=case.get('platform') or 'boss';noted=getattr(adapter_for(name).chat,'import_noted',None) if has_adapter(name) else None
+        db=getattr(manager.cases,'db',None)
+        unbound=[chat_id for chat_id in unbound if noted and db is not None and noted(db,chat_id)]
     if unbound:
         record['failures']=[item for item in record['failures'] if item not in unbound]
         for chat_id in unbound:(record.get('chat_attempts') or {}).pop(chat_id,None)
@@ -1172,11 +1195,11 @@ async def sync_and_follow(manager,job,session,case):
             from .logbook import log
             log('state',type='first_contact_check',case_id=case['id'],chat_id=chat_id,actor='executor',reason='gone')
     rows=await P.chat.include_chat_rows(session,rows,reveal)
-    probe=None
+    probe=None;counted=None
     if hasattr(P.chat,'unread_probe'):
         # 诊断读取不能影响这一轮：会话对象不完整等读不出的情况直接跳过；风险提示、页面级问题照常抛出。
-        try:probe=unread_probe(await P.chat.unread_probe(session))
-        except (AttributeError,TypeError,ValueError):probe=None
+        try:raw=await P.chat.unread_probe(session);probe=unread_probe(raw);counted=counted_unread(raw)
+        except (AttributeError,TypeError,ValueError):probe=None;counted=None
     if probe:
         from .logbook import log
         log('state',type='row_unread_probe',platform=P.platform,case_id=case['id'],actor='executor',**probe)
@@ -1189,11 +1212,13 @@ async def sync_and_follow(manager,job,session,case):
         # 候选人主动申请发简历优先于未读和追聊；原会话核验仍先做，避免点到未核实的会话。
         offer=_row_resume_offer(person,row,P.platform)
         # 12-03 现场：已读进来、还没回的来信排在追聊等其他事之前（原来只看“新未读”，读过一次就排到后面，预算总在轮到它们之前用完）。
-        return (row['chat_id'] not in pending_chat_ids,not offer,not row.get('unread',False),not _reply_due(person,P.platform),not needs)
+        # 12-10：读得出“角标里有数字”时按它排（真有未读的在前）；读不出时仍按行上的未读标记。
+        fresh=row['chat_id'] in counted if counted is not None else row.get('unread',False)
+        return (row['chat_id'] not in pending_chat_ids,not offer,not fresh,not _reply_due(person,P.platform),not needs)
     # 12-01 3a 设计 5.3：已判为管理员手动发起的会话不接手，列表上再出现也不再打开（排序前就跳过）。
     if P.origin_gate:rows=[row for row in rows if (bind_chat(case,row) or {}).get('conversation_origin')!='admin_manual']
     rows=sorted(rows,key=priority)
-    deferred_row=None
+    deferred_row=None;import_timeouts=0
     for row in rows:
         if not P.writes_enabled:
             # 11-29 猎聘第 2 批终审 Important 5（控制方裁定）：只读接入的平台执行器一条会话都不打开（不读身份、不点开、不复核放下的会话）：
@@ -1302,14 +1327,19 @@ async def sync_and_follow(manager,job,session,case):
                     # 12-04 现场：还没建档的会话点开后认不出岗位（头部读不出沟通职位、详情没打开等单条原因）：本机没有这个人、也没有要发的消息，
                     # 交给选中恢复会让整个岗位只读、停首聊；改为记“今天看过、认不出”，今天不再为它点开，明天再看。
                     from .selection_recovery import ISOLATABLE_REASONS
-                    unreadable=bool(seen) and not shown and (exc.diagnostics or {}).get('reason') in ISOLATABLE_REASONS
+                    why=(exc.diagnostics or {}).get('reason')
+                    # 12-10 BOSS 现场：未建档会话在列表里定位超时（P.chat.IMPORT_TIMEOUT_REASON）也只放下这一条；
+                    # 同一轮第二次超时就不是这一条的问题了（页面可能卡住），照旧抛出，免得把一串新来信都记成认不出。
+                    slow=bool(seen) and not shown and why is not None and why==getattr(P.chat,'IMPORT_TIMEOUT_REASON',None) and not import_timeouts
+                    if slow:import_timeouts+=1
+                    unreadable=bool(seen) and not shown and (why in ISOLATABLE_REASONS or slow)
                     if not shown and not unreadable:raise
                     # 头部只有一个沟通职位、姓名对得上，只是不是本岗位：不是本岗位的会话，不按身份未核实放下、不进选中恢复；记下今天看到的职位，取消选中。
                     seen.note(row['chat_id'],shown or '')
                     if started:note_first_contact_gate(manager,case['id'],row['chat_id'],FM,'other_job' if shown else 'job_unreadable')
                     from .logbook import log
                     log('action',type='import_other_job' if shown else 'import_unreadable',platform=P.platform,case_id=case['id'],chat_id=row['chat_id'],actor='executor',
-                        reason='header_job_mismatch' if shown else (exc.diagnostics or {}).get('reason'))
+                        reason='header_job_mismatch' if shown else why,**import_row_facts(case,row))
                     await _release_selection(P,session,row['chat_id']);continue
                 case=store.load(case['id'])
                 if started:
@@ -1318,6 +1348,7 @@ async def sync_and_follow(manager,job,session,case):
                     await claim_first_contact(manager,job,session,P,FM,case['id'],identity)
                     await _release_selection(P,session,row['chat_id']);continue
                 c=import_chat_identity(store,case,identity,platform=P.platform)
+                if seen and hasattr(seen,'clear'):seen.clear(row['chat_id'])  # 12-10：接手成功，之前“认不出”的记录作废（连续认不出的待办随之关闭）
             # 11-28 第三批 C：列表行对不上时每条会话每天最多整页重载一次，当天再对不上按单条问题放下。
             opened_as=open_signature(c)
             snap=await P.chat.open_conversation(session,**c['conversation'],reload_gate=P.chat.daily_reload_gate(store.db))
@@ -2204,6 +2235,18 @@ INBOX_FIRST_MESSAGE='收件因本小时页面操作不够还没读完，先处�
 
 
 REPLY_FIRST_MESSAGE='还有候选人的来信没回，先回复，本轮不新增开聊；来信回完后再按节奏首聊，不需要处理'
+# 12-10 BOSS 现场（管理员确认，设计 docs/superpowers/specs/2026-12-10-boss-reply-first-design.md）：登录恢复后的只读轮 13:48 结束，
+# 各岗位下一次收件按约 20 分钟排，首聊却先开了三批，第一次可写收件在 14:15。只读轮之后约 1–2 分钟做一轮正常收件，
+# 做完之前这个任务不开首聊批次；岗位一直做不了可写收件（如在选中恢复里）时最多等 INBOX_AFTER_RESTART_HOLD 秒。
+INBOX_AFTER_RESTART_SECONDS=90
+INBOX_AFTER_RESTART_HOLD=1800
+INBOX_AFTER_RESTART_MESSAGE='恢复后的只读核对刚做完，先处理来信，本轮不新增开聊；收件做完后再按节奏首聊，不需要处理'
+
+
+def outreach_waits_for_inbox(job,case_ids,now=None):
+    """这些岗位里有没有只读轮之后还没做过可写收件、且没等过头的（job['inbox_after_restart']：岗位 → 最晚等到的时刻）。只读。"""
+    now=time.time() if now is None else now;pending=job.get('inbox_after_restart') or {}
+    return any(pending.get(cid,0)>now for cid in case_ids)
 
 
 def _reply_backlog(manager,case_ids,platform='boss',now=None):
@@ -2889,11 +2932,16 @@ async def run_account_executor(manager,job,session):
                     raise ChatSelectionUnavailable('恢复后仍缺少实际会话核验证据',stage='recover_verify',reason='target_unverified')
                 selection_recovered(manager,job,cid)
                 if first:
-                    job['restart_readonly']=[k for k in job['restart_readonly'] if k!=cid];restart_pass=True;manager.persist(job)
+                    job['restart_readonly']=[k for k in job['restart_readonly'] if k!=cid];restart_pass=True
+                    job['inbox_after_restart']={**(job.get('inbox_after_restart') or {}),cid:time.time()+INBOX_AFTER_RESTART_HOLD};job.pop('inbox_after_restart_noted',None);manager.persist(job)
                     from .logbook import log
                     log('state',type='restart_read_only_pass',case_id=cid,actor='executor',reason=(job.get('restart_readonly_reasons') or {}).get(cid,'auto_restart_after_error'),loaded_conversations=count)
+                elif not recovery and cid in (job.get('inbox_after_restart') or {}):
+                    # 12-10：只读轮之后的第一轮正常收件做完了，首聊可以开了。恢复核验轮也是只读，不算。
+                    job['inbox_after_restart']={k:v for k,v in job['inbox_after_restart'].items() if k!=cid};manager.persist(job)
                 job['params']['read_only']=not enabled
-                sync_due[cid]=time.time()+jitter(20 if cid in job.get('inbound_resume_cases',[]) and _quick_resume_reread(job,cid) else poll_seconds(case))
+                # 12-10：只读轮之后不等约 20 分钟的收件基准，约 1–2 分钟后就做一轮正常收件。
+                sync_due[cid]=time.time()+jitter(INBOX_AFTER_RESTART_SECONDS if first else 20 if cid in job.get('inbound_resume_cases',[]) and _quick_resume_reread(job,cid) else poll_seconds(case))
                 held.pop(cid,None)
                 read_failures.pop(cid,None)
                 job.get('read_recovery',{}).pop(cid,None)
@@ -3007,6 +3055,12 @@ async def run_account_executor(manager,job,session):
                 if member['status']!='running':continue
                 # 自动重启后的只读轮次：本轮不首聊；任务里还有岗位没做完只读核对时也不首聊。
                 if restart_pass or set(member['case_ids'])&set(job.get('restart_readonly') or []):continue
+                # 12-10：只读轮之后先做一轮正常收件，做完之前不首聊（有上限，见 INBOX_AFTER_RESTART_HOLD）。
+                if outreach_waits_for_inbox(job,member['case_ids']):
+                    if not job.get('inbox_after_restart_noted'):  # 一次恢复只提示一次，不每轮刷一条
+                        job['inbox_after_restart_noted']=True;manager.persist(job)
+                        manager.event(job,'step',INBOX_AFTER_RESTART_MESSAGE)
+                    continue
                 if risk_notice_holds_outreach(member):
                     if (job.get('risk_outreach_held') or {}).get(member['id'])!=day:
                         job['risk_outreach_held']={**(job.get('risk_outreach_held') or {}),member['id']:day};manager.persist(job)

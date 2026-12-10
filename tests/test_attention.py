@@ -1577,3 +1577,21 @@ def test_liepin_login_todo_carries_platform_for_the_browser_hint(tmp_path):
     todos={t['run_id']:t for t in s.reconcile(runs,[]) if t['kind']=='login'}
     assert todos['l'*32]['platform']=='liepin' and todos['l'*32]['title'].startswith('【猎聘】')
     assert 'platform' not in todos['b'*32]
+
+
+def test_new_chat_unreadable_two_days_todo_opens_and_closes_12_10(tmp_path):
+    # 12-10 BOSS 现场改动 2：还没建档的新来信当天认不出只放下这一条；连续两个自然日都认不出才请管理员看一眼，接手成功后自动关闭。
+    # 待办只写条数，不写会话标识和称呼。
+    from cloakup import boss_chat
+    from cloakup.autonomy import day_key
+    import time
+    db=Database(tmp_path);store=AttentionStore(db,root=tmp_path);today=day_key();yesterday=day_key(time.time()-86400)
+    db.put(boss_chat.IMPORT_SKIP_KIND,'123-0',{'chat_id':'123-0','day':today,'job':'','tries':1,'streak':1})
+    assert not [t for t in store.reconcile([],[]) if t['kind']=='new_chat_unreadable']
+    db.put(boss_chat.IMPORT_SKIP_KIND,'123-0',{'chat_id':'123-0','day':today,'job':'','tries':1,'streak':2})
+    db.put(boss_chat.IMPORT_SKIP_KIND,'456-0',{'chat_id':'456-0','day':yesterday,'job':'','tries':2,'streak':3})   # 今天没再看到的不算
+    [todo]=[t for t in store.reconcile([],[]) if t['kind']=='new_chat_unreadable']
+    assert todo['status']=='pending' and '1 条' in todo['detail'] and '123-0' not in todo['detail']+todo['title'] and '自动关闭' in todo['detail']
+    db.delete(boss_chat.IMPORT_SKIP_KIND,'123-0')
+    [closed]=[t for t in store.reconcile([],[]) if t['kind']=='new_chat_unreadable']
+    assert closed['status']=='resolved' and closed['auto_resolved']

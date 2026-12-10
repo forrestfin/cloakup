@@ -112,7 +112,7 @@ EVENT_RULES = [
     ('action_budget', 'waiting', ('msg', '页面操作已达上限，本次未点击打招呼')),
     # 11-29 Fix round 2：开始多步页面操作前余量不够（ActionBudgetExhausted 带 need）的说法。
     ('action_budget', 'waiting', ('msg', '剩下的页面操作不够')),
-    # 12-03 回复优先（autopilot.INBOX_FIRST_MESSAGE）：收件因预算没读完，本轮不新增开聊。
+    # 12-03 回复优先（autopilot.INBOX_FIRST_MESSAGE）：收件因预算没读完，本轮不新增开聊；12-10 只读轮之后先收件（INBOX_AFTER_RESTART_MESSAGE）用同一句。
     ('action_budget', 'waiting', ('msg', '先处理来信，本轮不新增开聊')),
     # 12-03 回复优先（autopilot.REPLY_FIRST_MESSAGE）：有来信没回，本轮不新增开聊。
     ('action_budget', 'waiting', ('msg', '还有候选人的来信没回，先回复')),

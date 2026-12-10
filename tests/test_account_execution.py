@@ -548,6 +548,37 @@ async def test_first_cycle_after_an_auto_restart_is_read_only_and_the_next_is_no
  assert any(c=='state' and f.get('type')=='restart_read_only_pass' and f.get('case_id')=='case' and f.get('actor')=='executor' and f.get('reason')=='page_recovered' for c,f in logs)
 
 
+async def test_writable_inbox_runs_before_outreach_after_the_read_only_pass_12_10(tmp_path,monkeypatch):
+ # 12-10 BOSS 现场：登录恢复后的只读轮 13:48 结束，各岗位下一次收件按约 20 分钟排，首聊批次却在 13:50、13:53、14:08 先开了三批，
+ # 第一次可写收件在 14:15；列表里 8 条带未读数字的来信一直没人看。只读轮之后要先做一轮正常收件，之后才开首聊。
+ from cloakup import autopilot as ap
+ a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running',actor='system',reason='page_recovered')
+ case={'id':'case','autonomy':{'enabled':True,'poll_seconds':1200},'execution':{'new_contacts':True},'candidates':{}}
+ contacts=[];synced=[];clock=[1_800_000_000.0];events=[]
+ class EndPass(Exception):pass
+ async def checkpoint(job):pass
+ async def sync(manager,job,session,loaded):synced.append((round(clock[0]-1_800_000_000),job['params'].get('read_only')));return 1
+ async def contact(*args):contacts.append(len(synced));raise EndPass
+ async def sleep(seconds):clock[0]+=seconds
+ monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap,'first_contact',contact);monkeypatch.setattr(ap.asyncio,'sleep',sleep)
+ monkeypatch.setattr(ap.time,'time',lambda:clock[0]);monkeypatch.setattr(ap,'jitter',lambda value,*a,**k:value)
+ monkeypatch.setattr('cloakup.logbook.log',lambda category,**fields:None)
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:case,list=lambda:[case]),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda job,kind,message:events.append(message))
+ job={'params':{'new_contacts':True},'restart_readonly':['case'],'restart_readonly_reasons':{'case':'page_recovered'}}
+ with pytest.raises(EndPass):await ap.run_account_executor(manager,job,object())
+ # 只读轮之后约 1–2 分钟就是一轮可写收件（不等 20 分钟），首聊在它之后。
+ assert [r for _,r in synced]==[True,False] and synced[1][0]<=ap.INBOX_AFTER_RESTART_SECONDS+60 and contacts==[2]
+ assert events.count(ap.INBOX_AFTER_RESTART_MESSAGE)==1 and not job.get('inbox_after_restart')
+
+
+async def test_outreach_is_not_held_forever_when_the_inbox_cannot_run_after_the_read_only_pass_12_10(tmp_path,monkeypatch):
+ # 只读轮之后这个岗位一直做不了可写收件（如一直在选中恢复）：首聊最多等 INBOX_AFTER_RESTART_HOLD 秒，不无限期停。
+ from cloakup import autopilot as ap
+ assert ap.outreach_waits_for_inbox({'inbox_after_restart':{'case':1000+ap.INBOX_AFTER_RESTART_HOLD}},['case'],now=1000)
+ assert not ap.outreach_waits_for_inbox({'inbox_after_restart':{'case':1000+ap.INBOX_AFTER_RESTART_HOLD}},['case'],now=1001+ap.INBOX_AFTER_RESTART_HOLD)
+ assert not ap.outreach_waits_for_inbox({'inbox_after_restart':{'other':9e12}},['case'],now=1000) and not ap.outreach_waits_for_inbox({},['case'],now=1000)
+
+
 # ---- 11-28 第二批 D：全局页面操作预算。11-24..27 实测每天 556–1430 次浏览器操作，11-27 9 点一小时 404 次；
 # 除 _act 每分钟 18 次外没有任何每小时、每天上限，程序滚动列表和直接刷新连这一条都绕过。按账号每小时 150 次、每天 1500 次（11-28 外挂警告加固下调为 120／1000）。 ----
 def _at(text):
