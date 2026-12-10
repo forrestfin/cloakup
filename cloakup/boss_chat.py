@@ -22,6 +22,15 @@ CHAT_URL = 'https://www.zhipin.com/web/chat/index'
 # data-id is the platform's actual conversation key, distinct from geek_id.
 ROWS_JS = inject(r'''(()=>{const rows=Array.from(document.querySelectorAll('@@chat.row@@')).filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0}).filter(e=>/^[1-9]\d*-\d+$/.test(e.getAttribute('data-id')||''));return rows.map(e=>({chat_id:e.getAttribute('data-id'),text:(e.innerText||'').trim(),receiver:e.querySelector('@@chat.row_name@@')?.innerText.trim(),job_title:e.querySelector('@@chat.row_job@@')?.innerText.trim(),class_name:e.className,unread:!!Array.from(e.querySelectorAll('@@chat.row_unread@@')).find(n=>{const r=n.getBoundingClientRect();return r.width>0&&r.height>0})}));})()''')
 
+# 12-09 诊断：列表里被判为未读的行数，以及命中未读标记的是哪种元素（类名｜标签｜文字长度）。只有计数，不读行文字、称呼、会话标识。
+# 单独一段脚本，不改 ROWS_JS（tests/test_boss_selectors.py 逐字校验）。
+UNREAD_PROBE_JS = inject(r'''(()=>{const vis=n=>{const r=n.getBoundingClientRect();return r.width>0&&r.height>0};const rows=Array.from(document.querySelectorAll('@@chat.row@@')).filter(vis);const out={};let unread=0;for(const e of rows){const hit=Array.from(e.querySelectorAll('@@chat.row_unread@@')).filter(vis);if(hit.length)unread++;for(const n of hit){const k=String(n.className||'').slice(0,60)+'|'+(n.tagName||'').toLowerCase()+'|'+((n.innerText||'').trim().length);out[k]=(out[k]||0)+1;}}return {rows:rows.length,unread,classes:out};})()''')
+
+
+async def unread_probe(session):
+    """读一次未读标记的诊断数据（见 UNREAD_PROBE_JS）；只读，不算页面操作。"""
+    return await evaluate(session, UNREAD_PROBE_JS)
+
 # 列表为空时找“全部”筛选入口（只读，给出唯一的 CSS 路径），清掉残留的“未读”筛选。
 FILTER_PROBE_JS = inject(r'''(()=>{const root=document.querySelector('@@chat.filter@@');if(!root)return null;const leaves=Array.from(root.querySelectorAll('*')).filter(e=>!e.children.length&&(e.innerText||'').trim()==='全部');if(leaves.length!==1)return null;let e=leaves[0],parts=[];for(;e&&e.nodeType===1;e=e.parentElement){if(e.id){parts.unshift('#'+CSS.escape(e.id));break;}const same=e.parentElement?Array.from(e.parentElement.children).filter(n=>n.tagName===e.tagName):[];parts.unshift(e.tagName.toLowerCase()+(same.length>1?':nth-of-type('+(same.indexOf(e)+1)+')':''));}return parts.join(' > ')})()''')
 

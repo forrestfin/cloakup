@@ -664,6 +664,16 @@ def note_receipt_recheck(person,now=None):
     person['receipt_recheck']={'message_id':oldest['id'],'checks':checks,'next_at':now+jitter(RECEIPT_RECHECK_STEPS[min(checks,len(RECEIPT_RECHECK_STEPS))-1])}
 
 
+def unread_probe(data):
+    """12-09 诊断：整理平台适配读回的未读标记数据（P.chat.unread_probe）：行数、被判未读的行数、命中元素的类名｜标签｜文字长度（最多 5 种）。
+    只有计数和类名，不含行文字、称呼、会话标识；没有命中就不记。
+    现场：BOSS 80 次打开里 71 次带“新未读”，39 次其间没有新来信，要用真实页面的数据看未读标记是不是把别的角标也算了进去。"""
+    import collections
+    classes=collections.Counter({str(k)[:80]:int(v) for k,v in ((data or {}).get('classes') or {}).items() if isinstance(v,int)})
+    if not classes:return None
+    return {'rows':int(data.get('rows') or 0),'unread':int(data.get('unread') or 0),'classes':dict(classes.most_common(5))}
+
+
 def _row_hash_v1(row):
     """12-09 之前的摘要哈希（只去掉钟点、刚刚、几分钟前）；只用来认出旧算法存下的值（row_unchanged）。"""
     preview=re.sub(r'\b\d{1,2}:\d{2}\b|刚刚|\d+分钟前','',row.get('text',''))
@@ -1162,6 +1172,14 @@ async def sync_and_follow(manager,job,session,case):
             from .logbook import log
             log('state',type='first_contact_check',case_id=case['id'],chat_id=chat_id,actor='executor',reason='gone')
     rows=await P.chat.include_chat_rows(session,rows,reveal)
+    probe=None
+    if hasattr(P.chat,'unread_probe'):
+        # 诊断读取不能影响这一轮：会话对象不完整等读不出的情况直接跳过；风险提示、页面级问题照常抛出。
+        try:probe=unread_probe(await P.chat.unread_probe(session))
+        except (AttributeError,TypeError,ValueError):probe=None
+    if probe:
+        from .logbook import log
+        log('state',type='row_unread_probe',platform=P.platform,case_id=case['id'],actor='executor',**probe)
     if not rows and any(p.get('conversation') for p in case['candidates'].values() if not p.get('alias_of')):raise SourcingError('已有绑定会话但沟通列表未就绪，等待恢复；暂不新增开聊')
     def priority(row):
         person=bind_chat(case,row)

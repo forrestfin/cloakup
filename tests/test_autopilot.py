@@ -875,3 +875,16 @@ async def test_liepin_greeting_rotates_and_a_missing_alternate_is_switched_off_1
     assert todo['status'] == 'pending' and '备用一句' in todo['detail'] and '测试职位A' in todo['detail']
     case = env.case();case.pop(job_sourcing.UNAVAILABLE);env.store.save(case)
     assert [t['status'] for t in s.reconcile([], [env.case()]) if t['kind'] == 'liepin_greeting_alternate'] == ['resolved']
+
+
+def test_unread_probe_summarises_marker_classes_without_row_content_12_09():
+    # 12-09 日报：BOSS 80 次打开里 71 次带“新未读”，其中 39 次其间没有新来信。未读标记按“行里任何带 badge／unread／red-dot 类名的可见元素”判定，
+    # 可能把别的角标当成未读，但要真实页面的数据才能定论：每轮记一条诊断，只有计数和命中元素的类名｜标签｜文字长度，不含行文字、称呼、会话标识。
+    from cloakup import boss_chat
+    probe = ap.unread_probe({'rows': 4, 'unread': 3, 'classes': {'badge-count|span|1': 2, 'source-badge|i|0': 1}})
+    assert probe == {'rows': 4, 'unread': 3, 'classes': {'badge-count|span|1': 2, 'source-badge|i|0': 1}}
+    assert ap.unread_probe({'rows': 5, 'unread': 0, 'classes': {}}) is None and ap.unread_probe(None) is None
+    assert len(ap.unread_probe({'rows': 9, 'unread': 9, 'classes': {f'c{i}|span|1': i + 1 for i in range(8)}})['classes']) == 5
+    # 页面脚本只取计数、类名、标签和文字长度，不取行文字。
+    js = boss_chat.UNREAD_PROBE_JS
+    assert 'innerText||\'\').trim().length' in js and 'chat_id' not in js and 'receiver' not in js and '@@' not in js
