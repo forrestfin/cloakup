@@ -169,8 +169,11 @@ async def _checked_menu(session):
 
 
 def importable(case, row):
-    """列表上一条还没接手的会话能不能导入这个岗位（12-01 3a 设计 5.3 的平台入口）：BOSS 照旧看行文字里有没有岗位名。"""
-    return case['job']['label'] in row['text']
+    """列表上一条还没接手的会话能不能导入这个岗位（12-01 3a 设计 5.3 的平台入口）。
+    12-10：行上读得出职位时按职位名全等（只去空白，与打开后的身份核验 IDENTITY_READER_JS 同一口径）；读不出才照旧看行文字里有没有岗位名。
+    现场：两个岗位名只差大小写，行上是另一个岗位、行文字别处含本岗位名，本岗位每天把对方的会话各点开一次再放下。"""
+    shown=_norm_job(row.get('job_title'))
+    return shown==_norm_job(case['job']['label']) if shown else case['job']['label'] in row['text']
 
 
 # 12-10 BOSS 现场（管理员确认，设计 docs/superpowers/specs/2026-12-10-boss-reply-first-design.md）：还没建档的新会话点开后核不上
@@ -889,9 +892,17 @@ async def inspect_row(session, row, job_title):
 async def read_conversation(session, chat_id, receiver, job_title, *, required=True, page=None):
     expr = SNAPSHOT_JS.replace('IDENTITY_READER',IDENTITY_READER_JS).replace('STATUS_FUNCTION',MESSAGE_STATUS_JS).replace('CHAT_ID',json.dumps(chat_id)).replace('EXPECTED_NAME',json.dumps(receiver)).replace('EXPECTED_TITLE',json.dumps(job_title))
     data = await _bound_read(page,expr) if page is not None else await evaluate(session, expr)
+    if required and page is None and not data.get('valid') and data.get('reason_code')=='target_row_missing':
+        # 12-10 15:03 现场：刚发完消息这条会话跳到列表顶部、被虚拟滚动移出页面，紧接着的身份核对报“列表里找不到原目标会话”，
+        # 整个岗位进恢复。与发送后读回执同一做法：把列表滚回顶部重读一次（只一次、计页面操作、不点击）。
+        _spend_scroll(session)
+        await evaluate(session,LIST_SCROLL_JS.replace('MODE',json.dumps('top')))
+        await asyncio.sleep(1)
+        data=await evaluate(session,expr)
     if required and not data.get('valid'):
         error=ChatSelectionUnavailable(data.get('reason','会话未核实'),stage='verify_identity',reason=data.get('reason_code','header_identity_unverified'))
         _note_header_jobs(error,data.get('evidence'))
+        error.chat_id=chat_id  # 12-10：带上会话编号，调用方才能只放下这一条
         raise error
     if data.get('valid'):
         if not data.get('messages') and required:

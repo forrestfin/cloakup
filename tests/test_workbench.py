@@ -3019,3 +3019,20 @@ def test_navigation_logs_where_the_page_was_and_where_it_ended(manager, monkeypa
     asyncio.run(session._act('click', fn))
     assert len([kw for c, kw in logs if c == 'state' and kw.get('type') == 'page_navigation']) == 2
     j['status'] = 'succeeded'
+
+
+def test_slow_snapshot_logs_where_the_time_went_12_10(manager, monkeypatch):
+    # 12-10 现场：工作台状态一次要 16–18 秒（空闲时 8–9 秒），和岗位数据有关的部分单独跑只要约 3 秒，剩下的不知道花在哪一步。
+    # 快照超过 SNAPSHOT_SLOW_SECONDS 秒时记一条分步耗时（只有步骤名和秒数），两条之间至少隔 SNAPSHOT_TIMING_GAP 秒；不慢不记。
+    from cloakup import workbench as wb
+    manager.attention_monitor_future.cancel()
+    logs = []; monkeypatch.setattr('cloakup.logbook.log', lambda category, **fields: logs.append((category, fields)))
+    manager._snapshot_now()
+    assert not [f for c, f in logs if f.get('type') == 'snapshot_timing']
+    monkeypatch.setattr(wb, 'SNAPSHOT_SLOW_SECONDS', 0)
+    state = manager._snapshot_now(); manager._snapshot_now()
+    timed = [f for c, f in logs if c == 'state' and f.get('type') == 'snapshot_timing']
+    assert len(timed) == 1 and 'cases' in state
+    steps = timed[0]['steps']
+    assert {'cases_list', 'attention', 'today', 'job_overview', 'agent_workspace', 'final_copy'} <= set(steps)
+    assert all(isinstance(v, float) for v in steps.values()) and timed[0]['seconds'] >= 0

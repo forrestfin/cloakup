@@ -845,3 +845,33 @@ async def test_rows_with_a_numbered_unread_badge_are_handled_first_12_10(world, 
     chat.unread_probe = probe
     await world.round(boss['id'], 'boss')
     assert chat.looks[0] == first and sorted(chat.looks) == ['11-0', '22-0']
+
+
+async def test_identity_miss_after_a_chat_is_opened_sets_aside_that_chat_only_12_10(world, monkeypatch):
+    # 12-10 15:03 现场：“qe工程师”回复完一条后再核对身份，列表里找不到原行（target_row_missing），报错没带会话编号，
+    # 整个岗位当场中断、进恢复轮，后面 8 条新来信等了约一小时。现在：记到这一条上，继续处理后面的，轮末再交给恢复。
+    from cloakup import boss_chat, decision_runtime
+    boss, chat = _boss_world(world, {})
+    await world.round(boss['id'], 'boss')
+    first = _person(world.store, boss['id'], '11-0')['id']; handled = []
+    async def run_conversation(manager, job, session, case_id, candidate_id, snap):
+        if candidate_id == first: raise boss_chat.ChatSelectionUnavailable('会话收件人或岗位未核实', stage='verify_identity', reason='target_row_missing')
+        handled.append(candidate_id)
+    monkeypatch.setattr(decision_runtime, 'run_conversation', run_conversation)
+    for row in chat.rows: row['text'] += ' 新消息'
+    with pytest.raises(boss_chat.ChatSelectionUnavailable) as caught: await world.round(boss['id'], 'boss')
+    assert caught.value.chat_id == '11-0' and handled == [_person(world.store, boss['id'], '22-0')['id']]
+
+
+async def test_page_level_error_after_a_chat_is_opened_still_stops_the_round_12_10(world, monkeypatch):
+    # 登录失效、草稿等页面级问题不属于某一条：照旧当场抛出，后面的不处理。
+    from cloakup import boss_chat, decision_runtime
+    boss, chat = _boss_world(world, {})
+    await world.round(boss['id'], 'boss'); handled = []
+    async def run_conversation(manager, job, session, case_id, candidate_id, snap):
+        if not handled: handled.append(candidate_id); raise boss_chat.ChatSelectionUnavailable('登录已失效，未刷新页面', stage='recover_guard', reason='login_required')
+        handled.append(candidate_id)
+    monkeypatch.setattr(decision_runtime, 'run_conversation', run_conversation)
+    for row in chat.rows: row['text'] += ' 新消息'
+    with pytest.raises(boss_chat.ChatSelectionUnavailable) as caught: await world.round(boss['id'], 'boss')
+    assert len(handled) == 1 and not getattr(caught.value, 'chat_id', None)

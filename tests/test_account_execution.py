@@ -1471,3 +1471,51 @@ def test_poll_base_and_work_stretch_vary_but_never_loosen_12_09(tmp_path,monkeyp
         while t2-t<limit-300:t2+=300;assert x.duty_tick(t2) is None
         assert x.duty_tick(t+limit+1)
     assert len(limits)>=8
+
+
+def test_job_stuck_in_verification_stops_only_its_own_outreach_after_a_restart_12_10():
+ # 12-10 现场：BOSS 14:57 重启后，“QE工程师”（没有首聊额度）卡在选中恢复里，它的只读核对 16:21 才做完，整个任务的首聊停了 84 分钟。
+ # 现在：还没轮到做只读核对的岗位照旧让整个任务等；这次重启后已经试过、仍卡在选中恢复里的只停自己，其余岗位做完只读轮和一轮收件后照常首聊。
+ from cloakup import autopilot as ap
+ stuck={'status':'retrying','failures':[],'attempts':1}
+ job={'restart_readonly':['a','b'],'selection_recovery':{'b':stuck}}
+ assert ap.restart_blocks_outreach(job,['a','b','c'])==['a','b']  # b 这次重启后还没试过：照旧等
+ job['restart_readonly']=['b'];job['restart_readonly_tried']=['b']
+ assert ap.restart_blocks_outreach(job,['a','b','c'])==[] and ap.outreach_candidates_after_restart(job,['a','b','c'])==['a','c']
+ job['selection_recovery']['b']={'status':'recovered'}  # 恢复了但只读核对还没记完：仍等它
+ assert ap.restart_blocks_outreach(job,['a','b','c'])==['b']
+ assert ap.restart_blocks_outreach({},['a'])==[] and ap.outreach_candidates_after_restart({},['a'])==['a']
+ # 只读轮之后等收件：卡在选中恢复里的岗位不让别的岗位跟着等。
+ hold={'inbox_after_restart':{'b':9e12},'selection_recovery':{'b':stuck}}
+ assert ap.outreach_waits_for_inbox(hold,ap.outreach_candidates_after_restart(hold,['a','b']),now=1000) is False
+ assert ap.outreach_waits_for_inbox({'inbox_after_restart':{'b':9e12}},ap.outreach_candidates_after_restart({'inbox_after_restart':{'b':9e12}},['a','b']),now=1000) is True
+
+
+async def test_outreach_opens_for_other_jobs_while_one_job_stays_in_verification_12_10(tmp_path,monkeypatch):
+ # 12-10 现场（执行器级别）：两个岗位重启后各做只读核对，其中一个一直核不上（进选中恢复）。
+ # 另一个岗位做完只读轮和一轮正常收件后就开首聊，而且挑中的是它，不是卡住的那个。
+ from cloakup import autopilot as ap
+ a=AccountExecution(Database(tmp_path));a.set_task('task',['good','stuck'],'running',actor='system',reason='page_recovered')
+ cases={cid:{'id':cid,'autonomy':{'enabled':True,'poll_seconds':1200},'execution':{'new_contacts':True},'candidates':{}} for cid in ('good','stuck')}
+ contacted=[];synced=[];clock=[1_800_000_000.0]
+ class EndPass(Exception):pass
+ async def checkpoint(job):pass
+ async def sync(manager,job,session,loaded):
+  synced.append((loaded['id'],job['params'].get('read_only')))
+  if loaded['id']=='stuck':raise ap.ChatSelectionUnavailable('未核实',stage='verify_identity',reason='header_name_unverified')
+  return 1
+ async def contact(manager,job,session,loaded):contacted.append(loaded['id']);raise EndPass
+ async def sleep(seconds):clock[0]+=seconds
+ async def scene(*a,**k):pass
+ def failure(manager,job,case,exc):
+  job.setdefault('selection_recovery',{})[case['id']]={'status':'retrying','failures':[],'attempts':1,'next_check_at':clock[0]+1080}
+  job.setdefault('case_results',{})[case['id']]={'status':'held'};return job['selection_recovery'][case['id']]
+ monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap,'first_contact',contact);monkeypatch.setattr(ap.asyncio,'sleep',sleep)
+ monkeypatch.setattr('cloakup.selection_recovery.failure',failure);monkeypatch.setattr('cloakup.selection_recovery.preserve_scene',scene)
+ monkeypatch.setattr(ap.time,'time',lambda:clock[0]);monkeypatch.setattr(ap,'jitter',lambda value,*a,**k:value)
+ monkeypatch.setattr('cloakup.logbook.log',lambda category,**fields:None)
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:cases[cid],list=lambda:list(cases.values())),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda job,kind,message:None)
+ job={'params':{'new_contacts':True},'restart_readonly':['good','stuck'],'restart_readonly_reasons':{'good':'page_recovered','stuck':'page_recovered'}}
+ with pytest.raises(EndPass):await ap.run_account_executor(manager,job,object())
+ assert contacted==['good'] and ('good',False) in synced and job['restart_readonly']==['stuck'] and job['restart_readonly_tried']==['stuck']
+ assert clock[0]-1_800_000_000<ap.INBOX_AFTER_RESTART_HOLD

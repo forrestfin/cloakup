@@ -1101,3 +1101,42 @@ def test_import_gate_days_tries_and_streak_12_10(tmp_path):
     gate.note('2-0', ''); assert db.get(bc.IMPORT_SKIP_KIND, '2-0')['streak'] == 1   # 昨天是“别的职位”，不算连续认不出
     day[0] = 'd5'; gate.note('1-0', ''); assert db.get(bc.IMPORT_SKIP_KIND, '1-0')['streak'] == 1   # 中间隔了天，重新数
     gate.clear('1-0'); assert gate('1-0', '岗位A') and bc.unreadable_streaks(db, today=lambda: 'd5') == 0
+
+
+@pytest.mark.parametrize('second,ok',[({'valid':True,'fingerprint':'f','messages':[{'direction':'in','text':'在','timestamp':'10:00','attachment':None,'status':None,'platform_id':'m1'}]},True),({'valid':False,'reason_code':'target_row_missing','reason':'会话收件人或岗位未核实'},False)])
+async def test_required_read_scrolls_list_to_top_once_when_the_row_left_the_list_12_10(monkeypatch,second,ok):
+ # 12-10 15:03 现场：刚发完消息这条会话跳到列表顶部、被虚拟滚动移出页面，紧接着的身份核对报“列表里找不到原目标会话”，整个岗位进恢复。
+ # 现在：把列表滚回顶部重读一次（只滚一次、计页面操作）；仍找不到才抛出，并带上会话编号。别的原因不滚。
+ reads=iter([{'valid':False,'reason_code':'target_row_missing','reason':'会话收件人或岗位未核实'},second]);calls=[];spent=[]
+ async def evaluate(session,expr):
+  if '"top"' in expr:calls.append('top');return None
+  calls.append('read');return next(reads)
+ async def sleep(_):pass
+ monkeypatch.setattr(bc,'evaluate',evaluate);monkeypatch.setattr(bc.asyncio,'sleep',sleep)
+ session=NS(spend_page_action=lambda kind,**kw:spent.append((kind,kw)))
+ if ok:
+  data=await bc.read_conversation(session,'12-0','甲','岗位')
+  assert data['valid'] and calls==['read','top','read'] and spent==[('scroll',{})]
+ else:
+  with pytest.raises(bc.ChatSelectionUnavailable) as caught:await bc.read_conversation(session,'12-0','甲','岗位')
+  assert caught.value.chat_id=='12-0' and caught.value.diagnostics['reason']=='target_row_missing' and calls==['read','top','read']
+
+
+async def test_required_read_does_not_scroll_for_other_identity_problems_12_10(monkeypatch):
+ calls=[]
+ async def evaluate(session,expr):calls.append(expr);return {'valid':False,'reason_code':'header_name_unverified','reason':'会话收件人或岗位未核实'}
+ monkeypatch.setattr(bc,'evaluate',evaluate)
+ with pytest.raises(bc.ChatSelectionUnavailable):await bc.read_conversation(NS(),'12-0','甲','岗位')
+ assert len(calls)==1
+
+
+def test_importable_goes_by_the_job_shown_on_the_row_12_10():
+ # 12-10 现场：两个岗位名只差大小写，行上的职位是另一个岗位，但行文字别处（招呼语预览）含本岗位名，本岗位每天把对方的会话各点开一次再放下（当天 3 次）。
+ # 行上读得出职位时按职位名全等认领（与打开后的身份核验同一口径，只去空白）；读不出才按行文字里有没有岗位名。
+ case={'job':{'label':'岗位甲'}}
+ assert bc.importable(case,{'text':'某人 岗位甲 你好','job_title':'岗位甲'})
+ assert bc.importable(case,{'text':'某人 岗位甲 你好','job_title':' 岗位 甲 '})
+ assert not bc.importable(case,{'text':'某人 岗位乙 我们在招岗位甲','job_title':'岗位乙'})
+ assert not bc.importable({'job':{'label':'Ab岗位'}},{'text':'某人 ab岗位 Ab岗位','job_title':'ab岗位'})
+ assert bc.importable(case,{'text':'某人 岗位甲 你好'}) and bc.importable(case,{'text':'某人 岗位甲 你好','job_title':''})
+ assert not bc.importable(case,{'text':'某人 岗位乙 你好','job_title':None})

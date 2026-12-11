@@ -625,6 +625,9 @@ class TracedRunner(RecipeRunner):
         return await super()._step(st, scope)
 
 
+SNAPSHOT_SLOW_SECONDS=5  # 12-10：状态快照超过这么久就记一条分步耗时
+SNAPSHOT_TIMING_GAP=600   # 两条分步耗时日志之间至少隔这么久，页面每几秒拉一次，不刷日志
+
 class Workbench:
     def __init__(self, root: Path):
         self.root = root.resolve()
@@ -1477,22 +1480,38 @@ class Workbench:
         from .action_gateway import ActionLedger
         from .screening import stats as screening_stats
         from importlib.metadata import version,PackageNotFoundError
+        steps={};began=time.perf_counter()
+        def T(name,fn,*args):
+            # 12-10：分步计时，只在整份快照慢的时候记日志（见 _note_snapshot_timing）。
+            t=time.perf_counter()
+            try:return fn(*args)
+            finally:steps[name]=round(steps.get(name,0.0)+time.perf_counter()-t,3)
         week=time.time()-7*86400  # 任务页“近 7 天初筛”统计行
         try:harness_version=version('deepseek-harness-sdk')
         except PackageNotFoundError:harness_version=None
         # 11-30 工作台刷新慢：岗位从库里只读一遍（线上一遍约 0.7 秒，原来读两遍）；待办推导用一份深拷贝，输出用原样。
-        raw=self.cases.list();locks=locked_tasks(self.db,[c['id'] for c in raw])
-        cases=[{**c,"editable_config":view_config(c),"config_locked_by":locks.get(c['id'])} for c in copy.deepcopy(raw)]
-        todos=self.attention.reconcile(list(self.jobs.values()),cases)
+        raw=T('cases_list',self.cases.list);locks=locked_tasks(self.db,[c['id'] for c in raw])
+        cases=[{**c,"editable_config":view_config(c),"config_locked_by":locks.get(c['id'])} for c in T('cases_copy',copy.deepcopy,raw)]
+        todos=T('attention',self.attention.reconcile,list(self.jobs.values()),cases)
         executor_signature=environment_signature();browser_instance=getattr(self.boss_session,'instance_id',None) if self.browser_alive(self.boss_session) else None
         executor_checks=[{**r,'current':bool(browser_instance and r.get('browser_instance_id')==browser_instance and r.get('signature')==executor_signature)} for r in self.db.list('executor_check')[:20]]
         ready = bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
-        return copy.deepcopy({"greeting_readiness":self.db.list("greeting_readiness"),"scenario_workspace":self.scenario_workspace.catalog(),"agent_workspace":self.agent_workspace.catalog(),"notifications":__import__("cloakup.task_notifications",fromlist=["status"]).status(self),"prompt_defaults":prompt_defaults(),"planning_runtime":{"name":"DeepSeek Harness","version":harness_version,"enabled":bool(harness_version),"profile":"sdk-minimal","scope":"全场景任务规划与持续决策","tools":"disabled"},"planning_dialogues":self.db.list("planning_dialogue"),"planning_requests":self.db.list("planning_request"),"execution_metrics":self.execution_metrics(cases),"followup_policy":self.followup_policy(),"actions":ActionLedger(self.db).list(),"task_plans":self.task_plan_records(),"answer_policy":{"version":ANSWER_POLICY_VERSION,"order":ANSWER_ORDER},"browser_capacity":self.capacity_status(),"account_execution":self.account_execution.view(self.runner_of('boss'),self.browser_alive(self.boss_session)),"platforms":platform_state(self.db),"account_environments":[{**self.account_execution.view(self.runner_of(a.platform),self.browser_alive(self.session_for(a.platform)),env=a.environment_id),"budget":self.account_execution.action_budget(env=a.environment_id)} for a in registered()],"runtime_status":self.runtime_status(),"attention":todos,"sourcing_overview":sourcing_overview(cases,list(self.jobs.values()),self.db),"job_overview":self.job_overview(cases),"today":self.today_view(cases),"token": self.token, "model": default_model(), "model_ready": ready,
+        state=T('final_copy',copy.deepcopy,{"greeting_readiness":self.db.list("greeting_readiness"),"scenario_workspace":T('scenario_workspace',self.scenario_workspace.catalog),"agent_workspace":T('agent_workspace',self.agent_workspace.catalog),"notifications":__import__("cloakup.task_notifications",fromlist=["status"]).status(self),"prompt_defaults":prompt_defaults(),"planning_runtime":{"name":"DeepSeek Harness","version":harness_version,"enabled":bool(harness_version),"profile":"sdk-minimal","scope":"全场景任务规划与持续决策","tools":"disabled"},"planning_dialogues":self.db.list("planning_dialogue"),"planning_requests":self.db.list("planning_request"),"execution_metrics":T('execution_metrics',self.execution_metrics,cases),"followup_policy":self.followup_policy(),"actions":T('actions',ActionLedger(self.db).list),"task_plans":T('task_plans',self.task_plan_records),"answer_policy":{"version":ANSWER_POLICY_VERSION,"order":ANSWER_ORDER},"browser_capacity":self.capacity_status(),"account_execution":self.account_execution.view(self.runner_of('boss'),self.browser_alive(self.boss_session)),"platforms":platform_state(self.db),"account_environments":[{**self.account_execution.view(self.runner_of(a.platform),self.browser_alive(self.session_for(a.platform)),env=a.environment_id),"budget":self.account_execution.action_budget(env=a.environment_id)} for a in registered()],"runtime_status":self.runtime_status(),"attention":todos,"sourcing_overview":T('sourcing_overview',sourcing_overview,cases,list(self.jobs.values()),self.db),"job_overview":T('job_overview',self.job_overview,cases),"today":T('today',self.today_view,cases),"token": self.token, "model": default_model(), "model_ready": ready,
             "ui_version": str((ASSETS / "app.js").stat().st_mtime_ns),
             "definitions": self.definitions.list(), "readiness": self.latest_readiness(), "executor_checks": executor_checks, "database": self.db.backend, "runtime": "docker" if Path("/.dockerenv").exists() else "local",
             "capabilities": {"boss_first_contact": True, "boss_recommend": True, "boss_autopilot": True},
             "cases": [{**c,**state_audit(c),"editable_config":view_config(c),"anonymous_draft":draft_anonymous_job(c),"config_locked_by":locks.get(c['id']),"jd_review":jd_review(c),"screening_stats":screening_stats(c,week),**({"search_recent":__import__('cloakup.liepin_search_plan',fromlist=['x']).recent_searches(c)} if c.get('platform')=='liepin' else {})} for c in raw], "recipes": self.recipes(), "runs": [{"created":0,"params":{},"mode":"login","task":"历史浏览器恢复记录",**j,**state_run_events(j),"can_recover_login":can_recover_login(j)} for j in sorted(self.jobs.values(), key=lambda j: j.get("created",0), reverse=True)],
             "busy": self.busy()["id"] if self.busy() else None})
+        self._note_snapshot_timing(steps,time.perf_counter()-began)
+        return state
+
+    def _note_snapshot_timing(self,steps,seconds):
+        """12-10 现场：工作台状态一次 16–18 秒，不知道花在哪一步。慢（≥ SNAPSHOT_SLOW_SECONDS）才记，两条之间至少隔 SNAPSHOT_TIMING_GAP 秒；
+        只记步骤名和秒数，other 是没单独计时的部分（含逐岗位拼输出）。"""
+        if seconds<SNAPSHOT_SLOW_SECONDS or time.time()-getattr(self,'_snapshot_timing_at',0)<SNAPSHOT_TIMING_GAP:return
+        self._snapshot_timing_at=time.time()
+        from .logbook import log
+        log('state',type='snapshot_timing',actor='system',seconds=round(seconds,3),steps={**steps,'other':round(max(0.0,seconds-sum(steps.values())),3)})
 
     def today_view(self,cases):
         """首页“今天”的只读视图；cases 须是完整、未过滤的岗位列表（账号已用额度由它算）。算不出来只给兜底文字，不拖垮整个状态。"""
@@ -1724,6 +1743,7 @@ class Workbench:
             if reason in READONLY_RESUME_REASONS:
                 current['restart_readonly']=list(dict.fromkeys([*(current.get('restart_readonly') or []),*ids]))
                 current['restart_readonly_reasons']={**(current.get('restart_readonly_reasons') or {}),**{cid:reason for cid in ids}}
+                current['restart_readonly_tried']=[cid for cid in current.get('restart_readonly_tried') or [] if cid not in ids]  # 12-10：新一次只读核对，重新算“试过没有”
             self.persist(current)
             self.account_execution.set_task(task_id,ids,'running',actor=actor,reason=reason,**ekw)
             if lowered:Workbench.level_reset_event(self,current,platform)

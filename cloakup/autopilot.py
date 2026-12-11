@@ -1403,7 +1403,15 @@ async def sync_and_follow(manager,job,session,case):
         elif hold_for_card(manager,job,case['id'],c['id'],snap):pass  # 12-01 3a 设计 5.7：候选人卡片转人工，待办关闭前不进决策
         elif not job['params'].get('read_only'):
             from .decision_runtime import run_conversation
-            await run_conversation(manager,job,session,case['id'],c['id'],snap)
+            try:await run_conversation(manager,job,session,case['id'],c['id'],snap)
+            except ChatSelectionUnavailable as exc:
+                # 12-10 15:03 现场：会话已打开核验、处理到一半再核对身份时列表里找不到原行，报错没带会话编号，整个岗位当场中断，
+                # 后面的新来信等了约一小时。只属于这一条的原因：记到这一条上，先处理其余会话，轮末再交给恢复额度；页面级问题照旧立刻抛出。
+                from .selection_recovery import ISOLATABLE_REASONS
+                if (exc.diagnostics or {}).get('reason') not in ISOLATABLE_REASONS:raise
+                exc.chat_id=row['chat_id'];deferred_row=exc
+                store.audit(store.load(case['id']),'conversation_visit',candidate_id=c['id'],chat_id=row['chat_id'],triggers=reasons,result='identity_lost_midway')
+                continue
         elif job['params'].get('inbound_resume_accept') and _resume_offer_pending(c,P.platform):
             # 会话已经核验。同意接收是执行边界内的候选人主动沟通，恢复轮次的只读限制不挡住这一步，也不顺带发送其他消息。
             await P.resume.accept_resume_request(manager,job,session,case,c,snap)
@@ -2243,6 +2251,18 @@ INBOX_AFTER_RESTART_HOLD=1800
 INBOX_AFTER_RESTART_MESSAGE='恢复后的只读核对刚做完，先处理来信，本轮不新增开聊；收件做完后再按节奏首聊，不需要处理'
 
 
+def restart_blocks_outreach(job,case_ids):
+    """12-10（管理员确认）：重启后还没做完只读核对、要让整个任务先不首聊的岗位。还没轮到的照旧等；
+    这次重启后已经试过（restart_readonly_tried）、仍卡在选中恢复里的不算——它只停自己的首聊（见 outreach_candidates_after_restart）。
+    现场：一个没有首聊额度的岗位卡在选中恢复里，整个任务的首聊停了 84 分钟。"""
+    from .selection_recovery import unresolved
+    waiting=job.get('restart_readonly') or [];tried=job.get('restart_readonly_tried') or []
+    return [cid for cid in case_ids if cid in waiting and not (cid in tried and unresolved(job,cid))]
+def outreach_candidates_after_restart(job,case_ids):
+    """本轮可以挑去首聊的岗位：只读核对没做完的、卡在选中恢复里的都不挑。"""
+    from .selection_recovery import unresolved
+    waiting=job.get('restart_readonly') or []
+    return [cid for cid in case_ids if cid not in waiting and not unresolved(job,cid)]
 def outreach_waits_for_inbox(job,case_ids,now=None):
     """这些岗位里有没有只读轮之后还没做过可写收件、且没等过头的（job['inbox_after_restart']：岗位 → 最晚等到的时刻）。只读。"""
     now=time.time() if now is None else now;pending=job.get('inbox_after_restart') or {}
@@ -2932,7 +2952,7 @@ async def run_account_executor(manager,job,session):
                     raise ChatSelectionUnavailable('恢复后仍缺少实际会话核验证据',stage='recover_verify',reason='target_unverified')
                 selection_recovered(manager,job,cid)
                 if first:
-                    job['restart_readonly']=[k for k in job['restart_readonly'] if k!=cid];restart_pass=True
+                    job['restart_readonly']=[k for k in job['restart_readonly'] if k!=cid];job['restart_readonly_tried']=[k for k in job.get('restart_readonly_tried') or [] if k!=cid];restart_pass=True
                     job['inbox_after_restart']={**(job.get('inbox_after_restart') or {}),cid:time.time()+INBOX_AFTER_RESTART_HOLD};job.pop('inbox_after_restart_noted',None);manager.persist(job)
                     from .logbook import log
                     log('state',type='restart_read_only_pass',case_id=cid,actor='executor',reason=(job.get('restart_readonly_reasons') or {}).get(cid,'auto_restart_after_error'),loaded_conversations=count)
@@ -2954,6 +2974,8 @@ async def run_account_executor(manager,job,session):
             except ChatSelectionUnavailable as exc:
                 if not manager.account_execution.can_send(cid,**ekw):continue
                 record=selection_failure(manager,job,case,exc)
+                if cid in (job.get('restart_readonly') or []) and cid not in (job.get('restart_readonly_tried') or []):
+                    job['restart_readonly_tried']=[*(job.get('restart_readonly_tried') or []),cid];manager.persist(job)  # 12-10：这次重启后试过了，之后只停自己的首聊
                 await preserve_scene(manager,job,record,session)
                 held[cid]=job['case_results'][cid]
                 sync_due[cid]=record.get('next_check_at') or 0
@@ -3054,9 +3076,11 @@ async def run_account_executor(manager,job,session):
                 if not job['params'].get('new_contacts'):break
                 if member['status']!='running':continue
                 # 自动重启后的只读轮次：本轮不首聊；任务里还有岗位没做完只读核对时也不首聊。
-                if restart_pass or set(member['case_ids'])&set(job.get('restart_readonly') or []):continue
+                # 12-10：这次重启后已试过、仍卡在选中恢复里的岗位只停自己，不让别的岗位跟着等（restart_blocks_outreach）。
+                if restart_pass or restart_blocks_outreach(job,member['case_ids']):continue
+                open_ids=outreach_candidates_after_restart(job,member['case_ids'])
                 # 12-10：只读轮之后先做一轮正常收件，做完之前不首聊（有上限，见 INBOX_AFTER_RESTART_HOLD）。
-                if outreach_waits_for_inbox(job,member['case_ids']):
+                if outreach_waits_for_inbox(job,open_ids):
                     if not job.get('inbox_after_restart_noted'):  # 一次恢复只提示一次，不每轮刷一条
                         job['inbox_after_restart_noted']=True;manager.persist(job)
                         manager.event(job,'step',INBOX_AFTER_RESTART_MESSAGE)
@@ -3086,7 +3110,7 @@ async def run_account_executor(manager,job,session):
                 # 11-28 二批终审：一批首聊要连着做完；本小时或今天剩下的页面操作不到 ACTION_HEADROOM 次就不开批，收件和回复照常。
                 # 12-03 回复优先：另给下一轮收件留 OUTREACH_INBOX_RESERVE 次（一批首聊约用掉 25–30 次，留余量免得来信又排到下一个整点）。
                 if not _page_room(manager,env) or not _inbox_reserve_room(manager,env):continue
-                cid=_pick_outreach_case(manager,member,lambda c:_outreach_ready(manager,job,c,held,due,env),drained,day,P.platform)
+                cid=_pick_outreach_case(manager,member,lambda c,open_ids=open_ids:c in open_ids and _outreach_ready(manager,job,c,held,due,env),drained,day,P.platform)
                 if cid is None:continue
                 case=manager.cases.load(cid)
                 job['active_case_id']=cid;job['autopilot_stage']='first_contact'
