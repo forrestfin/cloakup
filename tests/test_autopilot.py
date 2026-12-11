@@ -277,6 +277,23 @@ async def test_auto_phase_submits_only_when_the_button_turned(liepin_env, monkey
     assert env.seen.steps == [('prepare', 'res0000'), ('candidate', 'res0000'), ('contact_once', 'res0000')] and env.seen.detail_closes == 1
 
 
+@pytest.mark.parametrize('button', ['继续沟通', '立即沟通'])
+async def test_auto_phase_records_the_adopted_platform_greeting_issue1_12_11(liepin_env, monkeypatch, button):
+    # 12-11 issue #1：弹窗里没有与岗位记录全等的一句，用了选中的那一句发出：起草原文不改，实际发出的原文记在 sent_text（回执不明也记），
+    # 留一条岗位审计，岗位不放下、不生成待办；“我发起的”对会话时按 sent_text 比。
+    from cloakup import liepin_contact
+    env = liepin_env;_auto(monkeypatch);adopted = '你好，平台上选中的打招呼语。'
+    env.seen.result = {'click_completed': True, 'button_after': button, 'recommend_closed': True, 'greeting_adopted': adopted}
+    out = await env.contact()
+    [(person, msg)] = _first_contacts(env)
+    assert msg['text'] == GREETING and msg['sent_text'] == adopted and env.case()['platform_greeting_text'] == adopted
+    assert msg['status'] == ('sent' if button == '继续沟通' else 'delivery_unknown') and out == ('contacted' if button == '继续沟通' else 'blocked')
+    [audit] = [a for a in env.case()['audit'] if a['kind'] == 'first_contact_greeting_adopted']
+    assert audit['candidate_id'] == person['id'] and audit['details']['message_id'] == msg['id']
+    assert 'first_contact_hold' not in env.case() and not env.case().get('first_contact_parked')
+    assert not liepin_contact._failed_greeting(msg, {'direction': 'out', 'text': adopted})
+
+
 @pytest.mark.parametrize('result', [{'click_completed': True, 'button_after': '立即沟通'}, {'click_completed': True, 'button_after': ''}, {'click_completed': False, 'button_after': '继续沟通', 'error': 'dialog_not_shown'}])
 async def test_auto_phase_unclear_outcome_is_delivery_unknown_and_ends_the_batch(liepin_env, monkeypatch, result):
     from cloakup import daily_report

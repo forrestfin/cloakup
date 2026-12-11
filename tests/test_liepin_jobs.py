@@ -178,7 +178,7 @@ async def test_readonly_executor_runs_read_errands_and_reads_quota(tmp_path, mon
     async def rehearsal(manager, job, session):calls.append('rehearsal')  # 11-30 Task 6：读取类代办之后再做一条演练代办
     monkeypatch.setattr(browser_errands, 'rehearsal_at_safe_point', rehearsal)
     monkeypatch.setattr(ap, 'read_platform_quota', quota)
-    monkeypatch.setattr(ap, 'apply_safe_point_changes', lambda manager, job, platform: calls.append('safe_point:' + platform))  # 终审 Critical 1：按本平台过滤
+    monkeypatch.setattr(ap, 'apply_safe_point_changes', lambda manager, job, platform, **kw: calls.append('safe_point:' + platform))  # 终审 Critical 1：按本平台过滤
     monkeypatch.setattr(ap, 'heal_paused_tasks', noop);monkeypatch.setattr(ap, 'recheck_page_problem_pauses', noop);monkeypatch.setattr(ap, 'withdrawn_case', lambda *a: False)
     import cloakup.greeting_policy as gp
     monkeypatch.setattr(gp, 'key', lambda *a: 'k')

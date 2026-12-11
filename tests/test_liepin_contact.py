@@ -281,21 +281,22 @@ async def test_never_clicks_free_chat_or_checkboxes(page):
 
 
 async def test_greeting_missing_closes_dialog_without_sending(page):
-    page.dialog(greetings=[G_OTHER])
+    # 12-11 issue #1 起：找不到全等的一条时改用弹窗里选中的那一句；这里没有任何一句被选中，照旧放下。
+    page.dialog(greetings=[G_OTHER], checked=None)
     with pytest.raises(ContactSetupMismatch) as e:await contact(page)
     assert e.value.kind == 'greeting' and '立即开聊' not in page.clicked and page.clicked[-1] == '弹窗×' and page.sent is None and page.dlg is None
     assert classify(e.value) == ('item', 'contact_setup_mismatch')
 
 
 async def test_duplicate_greeting_text_is_a_mismatch(page):
-    page.dialog(greetings=[G_BOUND, G_OTHER, G_BOUND], checked=1)
+    page.dialog(greetings=[G_BOUND, G_OTHER, G_BOUND], checked=None)
     with pytest.raises(ContactSetupMismatch) as e:await contact(page)
     assert e.value.kind == 'greeting' and G_BOUND not in page.clicked and '立即开聊' not in page.clicked and page.clicked[-1] == '弹窗×'
 
 
 async def test_greeting_differing_by_one_character_is_a_mismatch(page):
     # 全等才算：平台上那条比岗位记录多一个字就不选。首尾空白和不可见字符不算差别。
-    page.dialog(greetings=[G_OTHER, G_BOUND + '！'])
+    page.dialog(greetings=[G_OTHER, G_BOUND + '！'], checked=None)
     with pytest.raises(ContactSetupMismatch) as e:await contact(page)
     assert e.value.kind == 'greeting' and page.sent is None
     page = Page(greetings=[G_OTHER, ' ' + G_BOUND + '​ '])
@@ -764,3 +765,43 @@ def test_ambiguous_checks_from_before_are_reopened_once_12_07():
     assert lc.reopen_ambiguous(case) is True
     assert case['first_contact_checked'] == {'x1': ['m-other'], 'x2': ['m-p1']} and case['ambiguous_reopened'] == 1
     assert lc.reopen_ambiguous(case) is False
+
+
+
+# 12-11 issue #1（任务 ae81a427 岗位“高端猎聘交付岗”15:31）：平台上的打招呼语与岗位记录不全等，整个岗位放下一天。
+# 管理员决定按猎聘自己的规则：找不到全等且唯一的一条时，用弹窗里恰好一条被选中、非空、不含联系方式的那一句发出，并如实报告实际用的原文。
+async def test_adopts_the_single_checked_greeting_when_none_matches_issue1_12_11(page):
+    page.dialog(greetings=[G_OTHER, G_BOUND + '！'], checked=0)
+    out = await contact(page)
+    assert out == {'click_completed': True, 'button_after': '继续沟通', 'recommend_closed': True, 'greeting_adopted': G_OTHER}
+    assert page.sent == (JOB_B['title'], G_OTHER) and G_OTHER not in page.clicked  # 已选中，不再点
+    assert page.clicked == ['立即沟通', '开聊职位', JOB_B['title'], '立即开聊', '推荐窗×']
+
+
+async def test_adopts_checked_one_even_when_the_record_text_appears_twice_issue1_12_11(page):
+    page.dialog(greetings=[G_BOUND, G_OTHER, G_BOUND], checked=1)
+    out = await contact(page)
+    assert out['greeting_adopted'] == G_OTHER and page.sent == (JOB_B['title'], G_OTHER)
+
+
+async def test_checked_greeting_with_contact_details_is_never_adopted_issue1_12_11(page):
+    page.dialog(greetings=[G_URL, G_OTHER], checked=0)
+    with pytest.raises(ContactSetupMismatch) as e:await contact(page)
+    assert e.value.kind == 'greeting' and '立即开聊' not in page.clicked and page.sent is None and page.clicked[-1] == '弹窗×'
+
+
+async def test_an_alternate_greeting_is_never_replaced_by_the_checked_one_issue1_12_11(page):
+    # 备用招呼语对不上仍按 12-09 的规则停用这一句（autopilot.not_sent），不能被默认那句悄悄顶替，否则轮换形同虚设。
+    page.dialog(greetings=[G_OTHER], checked=0)
+    a = adapter(page);case = {**case_for(JOB_B), 'job_sourcing': {'greeting_alternates': [G_BOUND]}}
+    proof = await a.prepare(case, {'profile': {'geek_id': GID}}, {'text': G_BOUND})
+    await a.configure('测试岗位', G_BOUND);await a.candidate(proof['geek_id'], proof['job_id'])
+    with pytest.raises(ContactSetupMismatch) as e:await a.contact_once(proof)
+    assert e.value.kind == 'greeting' and page.sent is None
+
+
+def test_reconcile_matches_the_adopted_text_not_the_draft_issue1_12_11():
+    # 对上“我发起的”会话时按实际发出的那一句（sent_text）比首条我方消息。
+    first = {'direction': 'out', 'text': G_OTHER}
+    assert lc._failed_greeting({'text': G_BOUND, 'sent_text': G_OTHER}, first) is False
+    assert lc._failed_greeting({'text': G_BOUND}, first) is True

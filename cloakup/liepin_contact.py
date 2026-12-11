@@ -51,7 +51,7 @@ GREETING_RULES = (frozenset({'contact.greeting'}), CONTACT_FORBIDDEN, ())
 # 开聊弹窗底部的按钮与“弹窗里 × 以外的按钮”（contact.free_chat）在同一位置：放行它要同时满足弹窗标题是 DIALOG_TITLE（点击前当场复核）、文字全等于 SUBMIT；其余禁区照旧。
 SUBMIT_RULES = (frozenset({'contact.submit'}), ','.join(e['selector'] for n, e in REGISTRY.items() if e.get('forbidden') and n.startswith('contact.') and n != 'contact.free_chat'), CONTACT_NEVER_CLICK_WORDS)
 DIALOG_MISSING = '点' + START + '后没有出现选择职位的窗口，消息可能已直接发出；已停止首聊，请人工查看'
-MISMATCH_TEXT = {'job': '猎聘开聊弹窗里找不到岗位绑定的职位（或不唯一）', 'greeting': '猎聘上的打招呼语与岗位记录不一致（找不到全等且唯一的一条）', 'verify': '猎聘开聊弹窗里选好后复核不一致'}
+MISMATCH_TEXT = {'job': '猎聘开聊弹窗里找不到岗位绑定的职位（或不唯一）', 'greeting': '猎聘上的打招呼语与岗位记录不一致（找不到全等且唯一的一条，弹窗里也没有恰好一条选中、可以直接用的打招呼语）', 'verify': '猎聘开聊弹窗里选好后复核不一致'}
 # 12-02 第 3b 批 Task 5（设计 4.3）：首聊先人工一次。开关为 False（上线时的状态）时系统不点任何按钮：autopilot.first_contact 在 Harness 决定联系后只记一条
 # admin_pending 的首聊记录（不占发送、不授权），attention.reconcile 生成待办请管理员亲手打一次招呼。维护方核对页面无误后把开关改为 True（代码改动，走重建与验收）。
 # 12-03 管理员：转自动（开聊弹窗的打招呼语、开聊按钮已按 12-02 采到的真实页面改好；职位下拉选项和推荐窗仍是合成写法，对不上时停下不发）。
@@ -110,7 +110,8 @@ _SHAPE = inject(r'''(()=>{''' + _BASE_JS + r'''
 SHAPE_JS = _SHAPE.replace('__GUARD__', '')
 # 同上，外加登录、验证、风险提示的只读检查。检查会取走一闪而过的风险提示记录，所以只有 _look 用它（读到的一定交给 _check_state）；点击前的当场重认只用 SHAPE_JS。
 STATE_JS = _SHAPE.replace('__GUARD__', ',guard:' + liepin_chat.RECOVERY_GUARD_JS)
-# 开聊弹窗里的内容（第 i 个弹窗还是开聊弹窗才读）：下拉个数与当前显示的职位、各打招呼语选项是否与绑定的打招呼语全等及是否选中、开聊按钮是不是可见且文字全等于 SUBMIT。只回是非，不回页面文字。
+# 开聊弹窗里的内容（第 i 个弹窗还是开聊弹窗才读）：下拉个数与当前显示的职位、各打招呼语选项是否与绑定的打招呼语全等及是否选中、开聊按钮是不是可见且文字全等于 SUBMIT。
+# 除打招呼语原文外只回是非；打招呼语是管理员在平台上预存的话术，12-11 issue #1 起要回原文，找不到全等的一条时才能采用选中的那一句并如实记下。
 # 12-03 按真实弹窗：选中看 li-select-active（旧的 antd 单选写法一并认），文字取 p.lang-text（没有就取整项）。
 DIALOG_JS = inject(r'''((i,id,title,greet)=>{''' + _BASE_JS + _JOB_JS + r'''
  const e=document.querySelectorAll(DLG)[i];if(!e||!vis(e)||kindOf(e)!=='contact')return {open:false};
@@ -118,7 +119,7 @@ DIALOG_JS = inject(r'''((i,id,title,greet)=>{''' + _BASE_JS + _JOB_JS + r'''
  const said=x=>norm((x.querySelector('.lang-text')||x).innerText);
  const sel=Array.from(e.querySelectorAll('@@contact.job_select@@')).filter(vis);const cur=sel.length===1?Array.from(sel[0].querySelectorAll('@@contact.job_value@@')).filter(vis):[];
  return {open:true,selects:sel.length,job:cur.length===1?jobOf(cur[0]):null,
-  radios:Array.from(e.querySelectorAll('@@contact.greeting@@')).map(x=>({visible:vis(x),match:said(x)===greet,checked:on(x)})),
+  radios:Array.from(e.querySelectorAll('@@contact.greeting@@')).map(x=>({visible:vis(x),match:said(x)===greet,checked:on(x),text:said(x)})),
   submit:Array.from(e.querySelectorAll('@@contact.submit@@')).map(x=>vis(x)&&norm(x.innerText)===__SUBMIT__)}})''').replace('__SUBMIT__', json.dumps(SUBMIT, ensure_ascii=False))
 # 展开的下拉里的职位选项（顺序与点击时的定位一致）：各自是否可见、是否带绑定的职位标识、职位名是否全等。
 OPTIONS_JS = inject(r'''((id,title)=>{''' + _BASE_JS + _JOB_JS + r'''
@@ -236,7 +237,7 @@ async def dismiss_leftovers(session):
 class LiepinContact:
     def __init__(self, session, require_greeting_proof=False):
         # 猎聘的打招呼语由管理员在平台预存，系统只选用、不写入：没有 BOSS 的“话术核对凭证”一步，这个参数只为接口一致。
-        self.s = session;self.require_greeting_proof = require_greeting_proof;self.case = None;self.configured = None
+        self.s = session;self.require_greeting_proof = require_greeting_proof;self.case = None;self.configured = None;self.adoptable = False
 
     async def prepare(self, case, candidate, message):
         """只读本机记录并核对详情标签页还是这一位，不碰页面。返回 {'geek_id','job_id','job_title','greeting'}：绑定的猎聘职位（case['platform_job']）与要选的打招呼语原文。"""
@@ -247,6 +248,9 @@ class LiepinContact:
         geek_id = ((candidate or {}).get('profile') or {}).get('geek_id')
         _detail(self.s, geek_id)
         self.case = case
+        # 12-11 issue #1：只有主招呼语对不上时才可以改用弹窗里选中的那一句；备用招呼语对不上仍按 12-09 规则停用这一句（autopilot.not_sent）。
+        from .job_sourcing import ALTERNATES
+        self.adoptable = text not in (((case or {}).get('job_sourcing') or {}).get(ALTERNATES) or [])
         return {'geek_id': geek_id, 'job_id': job_id, 'job_title': title, 'greeting': text}
 
     async def configure(self, label, text):
@@ -301,9 +305,19 @@ class LiepinContact:
         return by, unique
 
     async def _select_greeting(self, page, index, proof):
+        """选打招呼语：(1) 恰好一条与岗位记录全等：选它（已选中就不点），返回 'kept'／'clicked'；
+        (2) 12-11 issue #1（管理员决定，按猎聘“按职位设置优先，否则用选中的通用打招呼语”）：找不到全等且唯一的一条、要发的是主招呼语、
+        弹窗里恰好一条被选中、可见、非空、不含联系方式：不点、照用这一句，原文记在 proof['adopted']，返回 'adopted'；(3) 其余抛 greeting。"""
         radios = [r if isinstance(r, dict) else {} for r in (await self._dialog(page, index, proof)).get('radios') or []]
         hit = [i for i, r in enumerate(radios) if r.get('visible') and r.get('match')]
-        if len(hit) != 1:raise ContactSetupMismatch('greeting')
+        if len(hit) != 1:
+            from .contact_filter import find
+            checked = [r for r in radios if r.get('checked')]
+            text = checked[0].get('text') if len(checked) == 1 and checked[0].get('visible') else None
+            if not (self.adoptable and isinstance(text, str) and _norm(text) and not find(text)):raise ContactSetupMismatch('greeting')
+            proof['adopted'] = text
+            log('action', type='liepin_contact', step='greeting_adopted', matched=len(hit))
+            return 'adopted'
         if [i for i, r in enumerate(radios) if r.get('checked')] == hit:return 'kept'
         await _click(self.s, page, RESUME_PATH, [('areas.dialogs', index), ('contact.greeting', hit[0])], rules=GREETING_RULES, expect_text=_norm(proof['greeting']),
                      confirm=lambda: self._still_dialog(page, index))
@@ -318,8 +332,10 @@ class LiepinContact:
         checked = [r for r in radios if r.get('checked')];submit = [i for i, ok in enumerate(info.get('submit') or []) if ok is True]
         job = info.get('job') if isinstance(info.get('job'), dict) else {}
         job_ok = job.get('id') is True or (job.get('title') is True and title_unique is True)
-        if not (info.get('open') and info.get('selects') == 1 and job_ok and len(checked) == 1 and checked[0].get('visible') and checked[0].get('match')
-                and sum(1 for r in radios if r.get('match')) == 1 and len(submit) == 1):
+        # 12-11 issue #1：采用了选中的那一句时，复核选中的仍是同一句（原文全等），不再要求与岗位记录全等。
+        adopted = proof.get('adopted')
+        greeting_ok = (_norm(checked[0].get('text')) == _norm(adopted) if adopted else checked[0].get('match') and sum(1 for r in radios if r.get('match')) == 1) if len(checked) == 1 else False
+        if not (info.get('open') and info.get('selects') == 1 and job_ok and len(checked) == 1 and checked[0].get('visible') and greeting_ok and len(submit) == 1):
             log('state', type='liepin_contact', step='verify_mismatch', open=bool(info.get('open')), job=job_ok, checked=len(checked), submit=len(submit))
             raise ContactSetupMismatch('verify')
         return submit[0]
@@ -391,6 +407,7 @@ class LiepinContact:
         button, closed = await self._settle(page)
         log('action', type='liepin_contact', step='settled', receipt=button == CONTINUE, recommend_closed=closed)
         result = {'click_completed': completed, 'button_after': button, 'recommend_closed': closed}
+        if proof.get('adopted'):result['greeting_adopted'] = proof['adopted']
         return result if error is None else {**result, 'error': error}
 
 
@@ -685,6 +702,12 @@ def flag_rows(case, rows, now=None):
             and any(_row_passes(p, m, row, examined_ids(case, row['chat_id']), now) for p, m in pending) else row for row in rows]
 
 
+def _failed_greeting(message, first):
+    """首条我方消息与这条首聊记录实际发出的招呼语不全等。12-11 issue #1 起实际发出的可能是弹窗里选中的那一句（sent_text），没有就是起草的原文。"""
+    sent = message.get('sent_text') or message.get('text')
+    return not _norm(sent) or _norm(first.get('text')) != _norm(sent)
+
+
 def _failed(case, person, message, snapshot, now):
     """这条会话对这条记录第一个不成立的条件名；都成立返回 None。"""
     name = surname((person.get('profile') or {}).get('platform_label'))
@@ -694,7 +717,7 @@ def _failed(case, person, message, snapshot, now):
     if liepin_chat._norm_job(snapshot.get('job_title')) not in jobs:return 'job'
     first = (snapshot.get('messages') or [None])[0]
     if snapshot.get('first_direction') != 'out' or not first or first.get('direction') != 'out' or first.get('card'):return 'first_message'
-    if not _norm(message.get('text')) or _norm(first.get('text')) != _norm(message.get('text')):return 'greeting'
+    if _failed_greeting(message, first):return 'greeting'
     seen = shown_time(snapshot.get('first_time'), now);at = reference_at(message)
     if not seen:return 'time_unreadable'  # 12-02 终审 C1：读不出的时间不放过（match_conversation 先按没法核对重试）
     if seen[0] + seen[1] < at - MATCH_SLACK or not message.get('admin_pending_at') and seen[0] > at + SYSTEM_WINDOW:return 'time'

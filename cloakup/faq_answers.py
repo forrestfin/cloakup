@@ -88,8 +88,10 @@ def _platform(manager, task_id):
     return task_platform(manager.db, task_id)
 
 
-def apply_pending(manager, platform=None):
+def apply_pending(manager, platform=None, *, realign=True):
     """执行器安全点调用：依次应用排队的问答。单条失败只标记该条，不影响执行器。
+    realign=False（12-11：执行器等待时每秒经过这里）：只查队列，这次没有应用任何问答就不读全部岗位去纠正待答指针；
+    兜底纠正由执行器在每轮开工前做一次（autopilot.run_account_executor）。
 
     platform：只应用该平台任务的问答、只纠正该平台岗位的待答指针（执行器只在自己平台的安全点写自己平台的岗位，
     11-29 猎聘第 2 批终审 Critical 1）；None 为全部（与改造前一致）。"""
@@ -103,7 +105,7 @@ def apply_pending(manager, platform=None):
             record.update(status='failed', error=str(exc)[:400] or type(exc).__name__, finished_at=time.time())
             db.put(KIND, record['id'], record)
             _mark_todo(db, record, 'failed', '答案未能生效：' + record['error'])
-    realign_owed_questions(manager, platform)
+    if realign or applied:realign_owed_questions(manager, platform)
     return applied
 
 

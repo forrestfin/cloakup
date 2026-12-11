@@ -470,8 +470,8 @@ class AgentWorkspace:
             new_jd=after_job.get('snapshot',{}).pop('requirements',None)
             if before_job!=after_job:raise ValueError('仅能编辑岗位 JD 内容，不能修改岗位标识、地址或身份')
             if old_jd!=new_jd and item.get('anonymous_job')==current.get('anonymous_job'):raise ValueError('修改 JD 后须同时复核并更新脱敏岗位事实')
-            brief={'job':item.get('anonymous_job'),'candidate':{k:'' for k in ('experience','availability','visible_evidence','coverage')}}
-            checked_brief(brief)
+            # 12-11 issue #2：还没有脱敏岗位要求（None）是合法的空状态，与页面一致；有值才校验。
+            if item.get('anonymous_job') is not None:checked_brief({'job':item['anonymous_job'],'candidate':{k:'' for k in ('experience','availability','visible_evidence','coverage')}})
             item['facts']=checked_facts(item['facts'],item['config_revision'])
             item['faq']=checked_faq(item['faq'])
         return value

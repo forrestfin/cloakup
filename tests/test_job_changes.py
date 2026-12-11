@@ -245,8 +245,8 @@ def test_executor_applies_job_changes_only_at_the_loop_safe_point():
     source=inspect.getsource(autopilot.run_account_executor)
     # 11-29 猎聘第 2 批终审 Critical 1：安全点应用移到 apply_safe_point_changes（按本执行器平台过滤），位置不变。
     helper=inspect.getsource(autopilot.apply_safe_point_changes)
-    assert helper.index('apply_faq_answers(manager,platform=platform)')<helper.index('apply_job_changes(manager,job')
-    assert source.index('apply_safe_point_changes(manager,job,P.platform)')<source.index('for member in manager.account_execution.members()')<source.index('with recovery_pass(')
+    assert helper.index('apply_faq_answers(manager,platform=platform,realign=realign)')<helper.index('apply_job_changes(manager,job')
+    assert source.index('apply_safe_point_changes(manager,job,P.platform,realign=False)')<source.index('for member in manager.account_execution.members()')<source.index('with recovery_pass(')
 
 
 def test_post_commit_failure_keeps_change_applied(setup,monkeypatch):

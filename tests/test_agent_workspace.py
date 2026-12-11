@@ -953,3 +953,13 @@ async def test_failed_fixture_keeps_the_reason_the_check_gave(setup,monkeypatch,
     monkeypatch.setattr(cs,'ensure',broke)
     result=await simulate_bundle(draft['bundle'],fixture,None,tmp_path/'isolated2',m.db.get('disclosure_consent','recruiting-conversation'))
     assert result['outcomes'][0]['error_type']=='KeyError' and result['outcomes'][0]['detail'] is None
+
+
+def test_draft_allows_job_without_anonymous_job_issue2_12_11(setup):
+    # 12-11 Windows 现场（issue #2）：岗位还没有脱敏岗位要求（anonymous_job 为 None），自动化直接建草案返回 500。
+    lab,m,t,c=setup;case=m.cases.load(c['id']);case['anonymous_job']=None;m.cases.save(case)
+    draft=lab.draft(t['id'],{})
+    assert draft['bundle']['sources'][0]['anonymous_job'] is None
+    assert default_fixtures(draft['bundle'])
+    bad=copy.deepcopy(draft['bundle']);bad['sources'][0]['anonymous_job']={'role':'招聘顾问'}
+    with pytest.raises(Exception):lab.draft(t['id'],{'draft_id':draft['id'],'expected_revision':1,'bundle':bad})

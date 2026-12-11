@@ -225,3 +225,34 @@ def test_jd_review_lists_usable_ids_and_blocked_reasons(example):
     assert ('直接向品质负责人汇报。',None) in [(r['text'],r['reason']) for r in usable]
     blocked={r['text']:r['reason'] for r in review if not r['id']}
     assert blocked=={'8-12K＋绩效奖金':'含薪酬数字','客户为某某科技有限公司':'含公司或机构名','工作地点在武汉。':'已有确认地点，以已确认事实为准'}
+
+
+def test_ensure_consent_seeds_a_fresh_machine_but_never_touches_an_existing_record_issue2_12_11(tmp_path):
+    # 12-11 Windows 现场（issue #2）：新库没有授权、也没有开关，隔离验收报“请先配置已授权的脱敏招聘对话处理范围”。管理员：启动时自动写入。
+    from cloakup import workbench
+    from cloakup.storage import Database
+    db=Database(tmp_path);manager=NS(db=db)
+    assert not cs.consent(manager)
+    assert workbench.ensure_consent(db,now=1) is True and cs.consent(manager)
+    assert db.get('disclosure_consent',cs.CONSENT_ID)['granted_by']=='system_bootstrap'
+    assert workbench.ensure_consent(db) is False
+    db.put('disclosure_consent',cs.CONSENT_ID,{'enabled':False,'mode':'anonymous_conversation','host':cs.APPROVED_HOST})
+    assert workbench.ensure_consent(db) is False and not cs.consent(manager)
+
+
+def test_serve_seeds_the_conversation_consent_on_start_issue2_12_11(monkeypatch,tmp_path):
+    from cloakup import workbench
+    from cloakup.storage import Database
+    db=Database(tmp_path)
+    class FakeManager:
+        def __init__(self,root):self.db=db
+        def close(self):pass
+    class FakeServer:
+        server_port=8765
+        def serve_forever(self):raise KeyboardInterrupt()
+        def server_close(self):pass
+    monkeypatch.setattr(workbench,'Workbench',FakeManager)
+    monkeypatch.setattr(workbench,'make_server',lambda manager,port:FakeServer())
+    monkeypatch.setattr('cloakup.scheme_package.on_start',lambda db,*a,**k:None)
+    workbench.serve(tmp_path,0)
+    assert cs.consent(NS(db=db))

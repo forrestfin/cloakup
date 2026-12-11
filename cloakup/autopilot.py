@@ -1842,6 +1842,14 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
             if LC is not None:await _close_detail_quietly(P,session,exc)
             raise
         if LC is not None:hold(None)  # 开聊弹窗里的职位和打招呼语这次核对通过：清掉之前“对不上”的记录
+        if submission.get('greeting_adopted'):
+            # 12-11 issue #1（管理员决定）：弹窗里没有与岗位记录全等的一句，用了猎聘上选中的那一句。起草原文不改，实际发出的记在 sent_text
+            # （回执不明也记：可能已发出），“我发起的”对会话按它比；岗位记录跟着平台走，不放下岗位、不生成待办。
+            current=store.load(case['id']);target=store.candidate(current,cid);sent=submission['greeting_adopted']
+            store._message(target,message['id'])['sent_text']=sent;current['platform_greeting_text']=sent
+            store.audit(current,'first_contact_greeting_adopted',candidate_id=cid,message_id=message['id'],reason='猎聘开聊弹窗里没有与岗位招呼语全等且唯一的一条，按平台规则用了弹窗里选中的那一句')
+            store.save(current)
+            log('action',type='first_contact_greeting_adopted',case_id=case['id'],candidate_id=cid,platform=P.platform)
         case=store.load(case['id']);c=store.candidate(case,cid)
         # 12-02 Task 4 复核：猎聘点了“立即开聊”还不够，详情页按钮变成“继续沟通”（回执第一步）才记为已提交；否则回执不明、不重试。
         turned=LC is None or submission.get('button_after')==LC.CONTINUE
@@ -2783,11 +2791,12 @@ def _round_reveal_targets(manager,job,ids,sync_due,env='boss:default'):
     return list(dict.fromkeys(targets))
 
 
-def apply_safe_point_changes(manager,job,platform='boss'):
+def apply_safe_point_changes(manager,job,platform='boss',*,realign=True):
     # 每轮开始尚未持有任何岗位数据，是写入待办答案（岗位常见问题）的安全点，避免整份岗位数据互相覆盖。
     # 11-29 猎聘第 2 批终审 Critical 1：只应用本平台任务的记录；另一平台的执行器可能正持有那边的岗位（CaseStore.save 后写覆盖先写）。
     from .faq_answers import apply_pending as apply_faq_answers
-    if apply_faq_answers(manager,platform=platform):manager.event(job,'step','管理员确认的岗位问答已加入常见问题，等待答复的候选人将按新事实重新理解')
+    # 12-11：执行器每秒经过这里（realign=False）时只查队列；全部岗位的待答指针兜底纠正在每轮开工前做一次。
+    if apply_faq_answers(manager,platform=platform,realign=realign):manager.event(job,'step','管理员确认的岗位问答已加入常见问题，等待答复的候选人将按新事实重新理解')
     # 同一安全点应用岗位增量变更（加入、撤下、权重、总额）；恢复核验轮次只读，不在此处。
     from .job_changes import apply_pending as apply_job_changes,describe as describe_job_change
     for change in apply_job_changes(manager,job['params'],platform=platform):manager.event(job,'step','岗位变更已在安全点生效：'+describe_job_change(manager,change))
@@ -2829,13 +2838,16 @@ async def run_account_executor(manager,job,session):
             held[cid]={'status':'held','summary':info.get('summary') or '沟通页读取连续超时，岗位放下中','attempts':info.get('attempts',3),'max_attempts':3,'next_check_at':info['held_until'],'held_until':info['held_until'],'at':info.get('at')}
     while True:
         await manager.checkpoint(job)
-        apply_safe_point_changes(manager,job,P.platform)
+        # 12-11 现场：休息、等预算时这里每秒执行一次，原先每次把全部岗位整份读出来（约 29MB，两个执行器合计每圈占住事件循环约 2.7 秒，
+        # 浏览器读取跟着超时）。等待中只查队列（realign=False）；简历目标只有按目标数停止的任务才数。
+        apply_safe_point_changes(manager,job,P.platform,realign=False)
         for member in manager.account_execution.members():
             if member['status']!='running' or member.get('environment_id',BOSS_ENV)!=env:continue  # 只管本平台环境的任务
             definition=manager.definitions.get(member['id'])
+            if definition['config'].get('sourcing_mode','continuous')!='quota':continue
             goal=definition['config'].get('target_resumes',1)
             people=[c for cid in member['case_ids'] for c in manager.cases.load(cid)['candidates'].values() if not c.get('alias_of')]
-            if definition['config'].get('sourcing_mode','continuous')=='quota' and sum(bool(c.get('resumes')) for c in people)>=goal:
+            if sum(bool(c.get('resumes')) for c in people)>=goal:
                 manager.account_execution.set_task(member['id'],member['case_ids'],'completed',reason='resume_target_reached')
                 manager.event(job,'step','岗位任务已达到简历目标（联系方式非必需），停止该任务新增动作')
         resume_verification(manager,job)
@@ -2897,6 +2909,9 @@ async def run_account_executor(manager,job,session):
         # 连续运行满约 50 分钟：定下休息，本轮不再碰页面，回到上面等。
         if _duty(manager,'duty_tick',env):continue
         cycle+=1;job['autopilot_cycle']=cycle;restart_pass=False
+        # 12-11：每轮开工前（还没持有任何岗位数据）做一次待答指针的兜底纠正，不再每秒做。
+        from .faq_answers import realign_owed_questions
+        realign_owed_questions(manager,P.platform)
         # 12-04 现场：Mac 夜里睡眠，执行浏览器在时段外断开，开窗第一下打开页面报 TargetClosedError，被当成执行器出错、重启后跑只读核对轮。
         # 每轮碰页面之前先看浏览器还在不在：不在就报带类型的单条级错误，看护照常有上限地重启，但不跑只读核对轮（没有进行中的操作）。
         alive=getattr(manager,'browser_alive',None)

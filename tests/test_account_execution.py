@@ -1519,3 +1519,56 @@ async def test_outreach_opens_for_other_jobs_while_one_job_stays_in_verification
  with pytest.raises(EndPass):await ap.run_account_executor(manager,job,object())
  assert contacted==['good'] and ('good',False) in synced and job['restart_readonly']==['stuck'] and job['restart_readonly_tried']==['stuck']
  assert clock[0]-1_800_000_000<ap.INBOX_AFTER_RESTART_HOLD
+
+
+async def test_waiting_executor_does_not_reload_every_job_each_second_12_11(tmp_path,monkeypatch):
+ # 12-11 现场：执行器休息、等预算时每秒把全部岗位（29MB）整份读一遍（待答指针纠正 cases.list + 简历目标检查 cases.load），
+ # 占住操作浏览器的同一个线程约 80%。等待期间只查队列，不读岗位数据。
+ from cloakup import autopilot as ap
+ a=AccountExecution(Database(tmp_path));a.set_task('continuous',['case'],'running')
+ monkeypatch.setattr(a,'duty_rest',lambda **kw:time.time()+600,raising=False)
+ case={'id':'case','autonomy':{'enabled':True},'execution':{},'candidates':{'p':{'id':'p','resumes':['file']}}}
+ reads=[];waits=[]
+ async def checkpoint(*a):pass
+ class EndPass(Exception):pass
+ async def sleep(*args):
+  waits.append(1)
+  if len(waits)==1:reads.clear()   # 启动阶段的读取不算，只数等待中的
+  if len(waits)>=4:raise EndPass
+ monkeypatch.setattr(ap.asyncio,'sleep',sleep)
+ manager=NS(account_execution=a,db=a.db,cases=NS(load=lambda cid:reads.append('load') or case,list=lambda:reads.append('list') or [case]),
+            definitions=NS(get=lambda tid:{'config':{'sourcing_mode':'continuous','target_resumes':1}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:None)
+ with pytest.raises(EndPass):await ap.run_account_executor(manager,{'params':{'new_contacts':False}},object())
+ assert len(waits)==4 and reads==[]
+
+
+async def test_quota_task_still_stops_at_its_resume_target_12_11(tmp_path,monkeypatch):
+ # 按简历目标数停止的任务照旧每圈数一次，达到目标就结束任务。
+ from cloakup import autopilot as ap
+ a=AccountExecution(Database(tmp_path));a.set_task('quota',['case'],'running')
+ case={'id':'case','autonomy':{'enabled':True},'execution':{},'candidates':{'p':{'id':'p','resumes':['file']}}}
+ async def checkpoint(*a):pass
+ class EndPass(Exception):pass
+ async def sleep(*args):raise EndPass
+ monkeypatch.setattr(ap.asyncio,'sleep',sleep)
+ manager=NS(account_execution=a,db=a.db,cases=NS(load=lambda cid:case,list=lambda:[case]),jobs={},
+            definitions=NS(get=lambda tid:{'config':{'sourcing_mode':'quota','target_resumes':1}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:None)
+ with pytest.raises(EndPass):await ap.run_account_executor(manager,{'id':'j','params':{'new_contacts':False}},object())
+ assert a.members()[0]['status']=='completed'
+
+
+async def test_owed_question_pointer_is_realigned_once_when_a_round_starts_12_11(tmp_path,monkeypatch):
+ # 待答指针的兜底纠正移到每轮开工前做一次（还没持有任何岗位数据），不再每秒做。
+ from cloakup import autopilot as ap, faq_answers as fa
+ a=AccountExecution(Database(tmp_path));a.set_task('continuous',['case'],'running')
+ case={'id':'case','autonomy':{'enabled':True},'execution':{},'candidates':{}}
+ order=[]
+ async def checkpoint(*a):pass
+ async def sync(*a):order.append('sync');return 1
+ class EndPass(Exception):pass
+ async def sleep(*a):raise EndPass
+ monkeypatch.setattr(fa,'realign_owed_questions',lambda manager,platform=None:order.append('realign:'+str(platform)) or 0)
+ monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap.asyncio,'sleep',sleep)
+ manager=NS(account_execution=a,db=a.db,cases=NS(load=lambda cid:case,list=lambda:[case]),definitions=NS(get=lambda tid:{'config':{'sourcing_mode':'continuous'}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:None)
+ with pytest.raises(EndPass):await ap.run_account_executor(manager,{'params':{'new_contacts':False}},object())
+ assert order==['realign:boss','sync']
