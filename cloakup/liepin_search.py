@@ -93,6 +93,14 @@ FORM_JS = inject(r'''(()=>{''' + _T + r'''const vals=s=>Array.from(document.quer
  return {ready:!!document.querySelector('@@search.form@@')&&!!document.querySelector('@@search.keyword@@'),mode:t(document.querySelector('@@search.keyword_mode_value@@')),
   chips:vals('@@search.chips@@').length,city:cities.length?Array.from(cities[0].querySelectorAll('@@search.tag@@')).map(e=>t(e)):[],
   years:opts('@@search.years@@'),education:opts('@@search.education@@'),other}})()''')
+# 12-11 采集（沿用结果列表方案第 0 步）：页面上现在留着的条件（标签文字、关键词框、已选的城市／年限／学历、活跃度）和结果区状态。只读。
+# 这些都是我们自己填进去的搜索条件，不含候选人信息；标签最多 12 个、每个最多 30 字。
+MEMORY_JS = inject(r'''(()=>{''' + _T + r'''const picked=s=>Array.from(document.querySelectorAll(s)).flatMap(r=>Array.from(r.querySelectorAll('@@search.tag@@'))).filter(e=>/(^|\s)selected(\s|$)/.test(e.getAttribute('class')||'')).map(e=>t(e).slice(0,30));
+ const k=document.querySelector('@@search.keyword@@');const n=document.querySelector('@@search.total@@');const m=n?t(n).replace(/[\s,]/g,'').match(/(\d+)(\+)?/):null;
+ return {chips:Array.from(document.querySelectorAll('@@search.chips@@')).slice(0,12).map(e=>t(e).slice(0,30)),keyword:c(k&&k.value).slice(0,60),mode:t(document.querySelector('@@search.keyword_mode_value@@')),
+  city:picked('@@search.city@@'),years:picked('@@search.years@@'),education:picked('@@search.education@@'),
+  active:Array.from(document.querySelectorAll('@@search.item_select_value@@')).map(e=>t(e).slice(0,30)),
+  total:m?Number(m[1])+(m[2]?1:0):null,cards:document.querySelectorAll('@@search.card@@').length,loading:!!document.querySelector('@@search.loading@@')}})()''')
 # 结果数：“共 N 位人选”里的数字（3000+ 记为 3001，按超过上限处理）；隐藏两个勾选框的状态。
 RESULT_JS = inject(r'''(()=>{''' + _T + r'''const n=document.querySelector('@@search.total@@');const m=n?t(n).replace(/[\s,]/g,'').match(/(\d+)(\+)?/):null;
  const on=s=>{const e=document.querySelector(s);return e?(e.matches('@@search.checked@@')||!!e.querySelector('.ant-checkbox-checked')):null};
@@ -427,10 +435,39 @@ async def _tick_hidden(session, page):
     return missed
 
 
+async def _memory(page):
+    """读一眼找人页上现在留着的条件（MEMORY_JS，只读）。"""
+    value = await _read(page, SEARCH_PATH, MEMORY_JS)
+    return value if isinstance(value, dict) else None
+
+
+async def _note_memory(session, page, conditions, left):
+    """12-11 采集：清空之前页面留着的条件（left）、这次填完搜完后的条件、上一批填的，三者比对后记一条日志；记下这一批供下一批比对。
+    只读、不点任何东西；读不出来只是少一条日志，不影响这一批。"""
+    try:
+        filled = await _memory(page);last = getattr(session, '_liepin_last_fill', None)
+        same = lambda a, b: all((a or {}).get(k) == (b or {}).get(k) for k in ('chips', 'keyword', 'mode', 'city', 'years', 'education', 'active'))
+        state = getattr(session, '_liepin_search', None) or {}
+        log('state', type='liepin_search', step='condition_memory', case_id=state.get('case_id'), had_last=bool(last),
+            same_case=(last.get('case_id') == state.get('case_id')) if last else None, same_conditions=(last.get('conditions') == conditions) if last else None,
+            left_same_as_last=same(left, last.get('filled')) if last and left else None, left_same_as_filled=same(left, filled) if left and filled else None,
+            left=left, filled=filled)
+        if filled:session._liepin_last_fill = {'case_id': state.get('case_id'), 'conditions': conditions, 'filled': filled}
+    except Exception as exc:
+        log('state', type='liepin_search', step='condition_memory_unread', exception_type=type(exc).__name__)
+
+
 async def _search(session, conditions):
     """打开找人页（整页跳转 1 次），填条件、点搜索、勾隐藏；返回 (结果数, 跳过的条件)。"""
     _room(session, SEARCH_NAV_NEED)
     page = await _goto(session, SEARCH_URL, SEARCH_PATH)
+    # 12-11 采集：条件区画出来后、清空之前，先读一眼页面留着的条件（_fill_form 里本来就等同一个就绪状态，这里只多读不多点）。
+    left = None
+    try:
+        await _until(page, SEARCH_PATH, FORM_JS, lambda v: isinstance(v, dict) and v.get('ready'))
+        left = await _memory(page)
+    except Exception as exc:
+        log('state', type='liepin_search', step='condition_memory_unread', exception_type=type(exc).__name__)
     skipped = await _fill_form(session, page, conditions)
     await _click(session, page, SEARCH_PATH, [('search.submit', None)])
     await _pause(2.0, .4, 5.0)
@@ -439,6 +476,7 @@ async def _search(session, conditions):
     result = await _until(page, SEARCH_PATH, RESULT_JS, lambda v: _loaded(v) and type(v.get('total')) is int)
     total = result.get('total') if isinstance(result, dict) else None
     if type(total) is not int:raise _item('猎聘找人结果数读不出来，未读取卡片')
+    await _note_memory(session, page, conditions, left)
     return total, skipped
 
 

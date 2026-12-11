@@ -650,3 +650,31 @@ async def test_search_page_is_brought_to_front_after_navigating_12_02(plans, mon
     await ls.open_list(s, CASE)
     first_click = next(i for i, e in enumerate(order) if e[0] == 'click')
     assert ('front', ls.SEARCH_URL) in order[:first_click]
+
+
+async def test_search_records_what_the_page_remembered_without_extra_page_actions_12_11(plans, monkeypatch):
+    # 12-11 采集（方案第 0 步）：猎聘找人页会留着上次的条件，现在每批都清空重填（搜索设置占首聊页面操作的一半以上）。
+    # 清空之前、搜索之后各读一眼页面上的条件，和上一批填的比对后记日志；只读，不多点一下，读不出来也不影响这一批。
+    logs = []
+    monkeypatch.setattr(ls, 'log', lambda category, **kw: logs.append((category, kw)))
+    plain = Session();await ls.open_list(plain, CASE)
+    logs.clear();plans.clear()
+    s = Session(totals=(128, 128));await ls.open_list(s, CASE)
+    assert s.kinds == plain.kinds                                   # 页面操作一下不多
+    [first] = [kw for cat, kw in logs if kw.get('step') == 'condition_memory']
+    assert first['case_id'] == 'case1' and first['had_last'] is False and first['same_conditions'] is None and first['left_same_as_last'] is None
+    assert isinstance(first['left']['chips'], list) and isinstance(first['filled']['chips'], list) and first['filled']['total'] == 128
+    assert set(first['left']) == {'chips', 'keyword', 'mode', 'city', 'years', 'education', 'active', 'total', 'cards', 'loading'}
+    ls.reset(s);logs.clear()
+    async def same(manager, case, history, *, llm=None):return COND
+    monkeypatch.setattr(ls, 'plan_search', same)
+    await ls.open_list(s, CASE)
+    [second] = [kw for cat, kw in logs if kw.get('step') == 'condition_memory']
+    assert second['had_last'] is True and second['same_conditions'] is True and second['left_same_as_last'] in (True, False)
+
+
+async def test_condition_memory_read_failure_does_not_stop_the_search_12_11(plans, monkeypatch):
+    async def broken(page):raise RuntimeError('probe failed')
+    monkeypatch.setattr(ls, '_memory', broken)
+    s = Session()
+    assert len(await ls.open_list(s, CASE)) == 4 and s._liepin_search['total'] == 128
