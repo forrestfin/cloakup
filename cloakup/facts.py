@@ -52,29 +52,38 @@ MONEY=re.compile(r'\d+(?:\.\d+)?\s*(?:[kKwW千万元]|/月|/年)')
 PLACE=re.compile(r'[一-龥]{2,8}?(?:市|区|县)')
 EXPERIENCE_FIELD=re.compile(r'\d+\s*-\s*\d+\s*年|\d+\s*年以[上内]|经验不限|应届')
 EDUCATION_FIELD=re.compile(r'^(?:大专|本科|硕士|博士|学历不限)$')
+# 12-11 高端猎聘交付岗：猎聘地点写成“深圳-南山区”，短横线打断了 PLACE，地点取不到。汉字之间的分隔符先去掉再匹配。
+PLACE_SEP=re.compile(r'(?<=[一-龥])\s*[-－/／·・|｜]\s*(?=[一-龥])')
+
+def place(location):
+ m=PLACE.match(PLACE_SEP.sub('',str(location or '').strip()))
+ return m.group(0) if m else None
 
 def draft_anonymous_job(case):
  if case.get('anonymous_job'):return None
  snapshot=(case.get('job') or {}).get('snapshot') or {};plan=case.get('search_plan') or {}
  lines,dropped=[],0
- place=PLACE.match(str(snapshot.get('location') or '').strip())
- if place:lines.append('工作地点：'+place.group(0))
+ where=place(snapshot.get('location'))
+ if where:lines.append('工作地点：'+where)
  fields=[str(v).strip() for v in snapshot.get('platform_fields') or []]
  lines+=['经验要求：'+v for v in fields if EXPERIENCE_FIELD.fullmatch(v)][:1]+['学历要求：'+v for v in fields if EDUCATION_FIELD.match(v)][:1]
  for item in plan.get('requirements') or []:
   text=str(item.get('requirement') or '').strip()
   if not text or item.get('kind') not in ('required','preferred'):continue
   lines.append(text if item['kind']=='required' else '加分项：'+text)
+ # 12-11 高端猎聘交付岗：没有寻访计划的要求时退回 JD 原句，只取 jd_lines 判为可对外的，再去掉福利、内部资源、营销和空标题。
+ if not any(item.get('kind') in ('required','preferred') for item in plan.get('requirements') or []):lines+=_jd_draft_lines(snapshot)
  from .recruiting_ai import IDENTIFIER
- kept=[]
+ kept=[];empty={k:'' for k in ('experience','availability','visible_evidence','coverage')}
  for line in lines:
   if IDENTIFIER.search(line) or MONEY.search(line) or len(line)>500:dropped+=1;continue
+  try:checked_brief({'job':{'role':'岗位要求','requirements':[line]},'candidate':empty})
+  except ValueError:dropped+=1;continue
   if line not in kept:kept.append(line)
  if not kept:return None
  label=str((case.get('job') or {}).get('label') or '').strip()
  role=label if label and not IDENTIFIER.search(label) and len(label)<=40 else '当前岗位'
  kept=kept[:30]
- empty={k:'' for k in ('experience','availability','visible_evidence','coverage')}
  while kept:
   try:checked_brief({'job':{'role':role,'requirements':kept},'candidate':empty});break
   except ValueError:kept.pop();dropped+=1
@@ -116,19 +125,26 @@ def _jd_reason(text,company):
  except Exception:return '含承诺用语或超长'
  return None
 
+def _jd_pieces(snapshot):
+ """JD 切成句子：[(句子, 所在小节标题)]，编号与小节标题已去掉。"""
+ out=[];section=''
+ for piece in JD_SPLIT.split(str(snapshot.get('requirements') or '')):
+  text=piece.strip()
+  while True:
+   head=JD_HEADING.match(JD_NUMBER.sub('',text))
+   if head:section=head.group(0).strip(' :：')
+   cut=JD_HEADING.sub('',JD_NUMBER.sub('',text)).strip()
+   if cut==text:break
+   text=cut
+  out.append((text.rstrip('。；;，, '),section))
+ return out
+
 def jd_lines(case):
  """JD 逐句结果：[(句子, 原因)]，原因为 None 的句子可直接引用（末尾已补句号）。"""
  snapshot=(case.get('job') or {}).get('snapshot') or {}
  company=str(snapshot.get('company') or '').strip();out=[];seen=set();usable=0
- place=PLACE.match(str(snapshot.get('location') or '').strip())
- candidates=['工作地点：'+place.group(0)] if place else []
- for piece in JD_SPLIT.split(str(snapshot.get('requirements') or '')):
-  text=piece.strip()
-  while True:
-   cut=JD_HEADING.sub('',JD_NUMBER.sub('',text)).strip()
-   if cut==text:break
-   text=cut
-  candidates.append(text.rstrip('。；;，, '))
+ where=place(snapshot.get('location'))
+ candidates=(['工作地点：'+where] if where else [])+[text for text,_ in _jd_pieces(snapshot)]
  for text in candidates:
   if len(text)<4:continue
   reason=_jd_reason(text,company)
@@ -141,3 +157,17 @@ def jd_lines(case):
 
 def jd_statements(case):
  return [text for text,reason in jd_lines(case) if reason is None]
+
+# 12-11 高端猎聘交付岗：草稿是“岗位要求”，不是可引用话术。福利小节、以福利／资源为题的条目、招呼式收尾、只剩标题的残句都不进草稿。
+DRAFT_SKIP_SECTIONS=re.compile(r'我们提供|福利待遇|职位福利|薪酬福利|岗位亮点')
+DRAFT_SKIP_LABEL=re.compile(r'^[^：:]{0,10}(?:回报|激励|福利|待遇|资源|提供|亮点|薪酬)[^：:]{0,4}[：:]')
+DRAFT_SKIP_TEXT=re.compile(r'欢迎.{0,20}(?:联系|投递|加入|咨询|私信|沟通|来聊)|^[^：:]{1,10}[：:]\s*$')
+DRAFT_BULLET=re.compile(r'^[•·●▪◆■\-*]+\s*')
+
+def _jd_draft_lines(snapshot):
+ company=str(snapshot.get('company') or '').strip();out=[]
+ for text,section in _jd_pieces(snapshot):
+  text=DRAFT_BULLET.sub('',text).strip()
+  if len(text)<4 or DRAFT_SKIP_SECTIONS.search(section) or DRAFT_SKIP_LABEL.match(text) or DRAFT_SKIP_TEXT.search(text):continue
+  if _jd_reason(text,company) is None:out.append(text)
+ return out[:JD_LIMIT]

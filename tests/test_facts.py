@@ -134,3 +134,67 @@ def test_jd_statements_keep_tool_names_and_exclamations():
     # 11-26 只读演练：qe“5Why”被当成“5W”（五万）拦掉；高端末句“联系！”被补成“联系！。”。
     jd='1、主导原因分析（5Why／鱼骨图），输出8D报告。 2、欢迎有交付能力的伙伴联系！'
     assert jd_statements(_jd_case(jd=jd,location=''))==['主导原因分析（5Why／鱼骨图），输出8D报告。','欢迎有交付能力的伙伴联系！']
+
+
+# 12-11 高端猎聘交付岗（猎聘绑定、Windows 机）：JD 已读入 515 字，但没有搜索计划和平台字段、地点写成“深圳-南山区”，
+# 草稿恒为空，管理员只能从零手填。没有计划要求时退回 JD 原句（只取可对外的句子，再去掉福利、内部资源、营销和空标题）。
+HUNT_JD=('职位描述：岗位职责： 1、负责高端岗位的人才寻访与交付，推进面试、谈判与质保环节。 '
+         '任职要求： 1、工作年限5-10年，本科及以上学历。 2、有乙方猎头从业背景，至少5年相关经验。 '
+         '3、普通话和英语，可适应英语工作交流。 4、目标导向、成就欲望强。 行业要求：。 业务说明：。 '
+         '我们提供： • 回报与激励：底薪+月度绩效+高于同行水平的项目提成 • 招聘资源：专属账号与科技团队支持 '
+         '5、聚焦年薪百万+高端人才。 欢迎有意向的朋友联系我们')
+
+
+def _hunt_case(**snap):
+    snapshot = {'title': '高端猎聘交付岗', 'company': '某某咨询', 'location': '深圳-南山区', 'requirements': HUNT_JD}
+    snapshot.update(snap)
+    return {'id': 'c2', 'config_revision': 1, 'anonymous_job': None, 'search_plan': None, 'platform': 'liepin',
+            'job': {'label': '高端猎聘交付岗', 'revision': 1, 'snapshot': snapshot}}
+
+
+def test_draft_falls_back_to_jd_when_no_plan_or_fields_12_11():
+    draft = draft_anonymous_job(_hunt_case())
+    assert draft and draft['role'] == '高端猎聘交付岗'
+    lines = draft['requirements']
+    assert lines[0] == '工作地点：深圳南山区'
+    assert '有乙方猎头从业背景，至少5年相关经验' in lines
+    assert '普通话和英语，可适应英语工作交流' in lines
+    assert '负责高端岗位的人才寻访与交付，推进面试、谈判与质保环节' in lines
+    joined = '\n'.join(lines)
+    for bad in ('底薪', '提成', '年薪', '招聘资源', '回报与激励', '欢迎', '行业要求', '业务说明', '•', '我们提供'):
+        assert bad not in joined, bad
+    empty = {k: '' for k in ('experience', 'availability', 'visible_evidence', 'coverage')}
+    for line in lines:
+        checked_brief({'job': {'role': draft['role'], 'requirements': [line]}, 'candidate': empty})
+    anchored = [line for line in lines if any(re.search(p, line) for p in ANCHORS.values())]
+    assert anchored and all(line in {f['value'] for f in draft['facts']} for line in anchored)
+
+
+def test_jd_fallback_draft_saves_with_every_line_effective_12_11(tmp_path):
+    s = CaseStore(tmp_path);c = s.create('https://www.zhipin.com/web/chat/job/edit?encryptId=j2')
+    s.bind_job(c, {'title': '高端猎聘交付岗', 'requirements': HUNT_JD, 'location': '深圳-南山区'})
+    c['greeting_draft'] = '您好，方便聊一下吗？';s.save(c)
+    draft = draft_anonymous_job(c)
+    cfg = view_config(c);rev = cfg.pop('revision')
+    cfg.update(anonymous_job={'role': draft['role'], 'requirements': draft['requirements']}, facts=draft['facts'])
+    save_config(s, c, {'expected_revision': rev, 'config': cfg})
+    assert set(effective_job(c)['requirements']) == set(draft['requirements'])
+
+
+@pytest.mark.parametrize('loc,want', [('深圳-南山区', '深圳南山区'), ('深圳 / 南山区', '深圳南山区'), ('上海·浦东新区', '上海浦东新区'), ('北京/海淀', None)])
+def test_location_tolerates_separators_12_11(loc, want):
+    out = jd_statements(_jd_case(jd='1、负责供应商审核。', location=loc))
+    assert (out[0] == f'工作地点：{want}。') if want else out == ['负责供应商审核。']
+
+
+def test_jd_fallback_not_used_when_plan_has_requirements_12_11():
+    case = _hunt_case();case['search_plan'] = _case()['search_plan']
+    assert '有乙方猎头从业背景，至少5年相关经验' not in draft_anonymous_job(case)['requirements']
+
+
+def test_jd_fallback_drops_benefit_bullets_and_closing_without_heading_12_11():
+    # 没有“我们提供”小节标题时，福利／资源条目、招呼式收尾、空标题仍不进草稿。
+    jd = HUNT_JD.replace('我们提供： ', '').replace(' •', '\n•')
+    joined = '\n'.join(draft_anonymous_job(_hunt_case(requirements=jd))['requirements'])
+    for bad in ('回报与激励', '招聘资源', '欢迎', '行业要求', '业务说明', '•'):
+        assert bad not in joined, bad
