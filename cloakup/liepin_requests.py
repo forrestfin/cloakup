@@ -186,6 +186,17 @@ async def _execute_auto(manager, job, session, case, person, kind):
                 await asyncio.wait_for(loc.click(timeout=5000), timeout=12)
             # 确认是收尾已经点出去的申请：照常计数，不被页面预算拦下（与 BOSS 申请的确认相同）。
             await (getattr(session, 'act_exempt', None) or session._act)('click', confirm)
+            # 12-11 10:10 现场：“确定”点了没报错，确认框却还开着，申请没发出去，留下的框随后被当成看不懂的弹窗停了整个任务。
+            # 再看一眼：还是同一个确认框就记诊断、再点一次“确定”（只多这一次）；变成别的弹窗或第二次点完还开着就不再点，报错停下。
+            await asyncio.sleep(1)
+            again = await _confirm_state(session) or {}
+            if again.get('open'):
+                same = bool(again.get('ok') and CONFIRM_TITLE.fullmatch(again.get('title') or ''))
+                log('action', type='ask_resume_confirm_still_open', platform='liepin', actor='system', operation_id=op, candidate_id=person['id'], retry=same, reason='confirm_click_had_no_effect' if same else 'dialog_changed')
+                if not same:raise SourcingError('点“确定”后弹窗变了，未再点击')
+                await (getattr(session, 'act_exempt', None) or session._act)('click', confirm)
+                await asyncio.sleep(1)
+                if (await _confirm_state(session) or {}).get('open'):raise SourcingError('确认框点了两次“确定”仍未关闭，未再点击')
         for _ in range(3):
             await asyncio.sleep(1.5)
             after = await liepin_chat.read_conversation(session, **person['conversation'], required=False)

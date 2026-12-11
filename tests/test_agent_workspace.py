@@ -408,7 +408,7 @@ def test_known_fact_question_matches_a_place_fact(monkeypatch,value,question):
 
 
 # ---- 11-28 第二批 A：代码更新后自动验收与发布。11-28 一天手动发布 6 次；9 次服务重启里 7 次因 release_changed 没能自动恢复。 ----
-def _auto_release(setup,monkeypatch,*,actor='system',reason='auto_resume_failed:release_changed',outcomes=None,error=None):
+def _auto_release(setup,monkeypatch,*,actor='system',reason='auto_resume_failed:release_changed',outcomes=None,error=None,fail_calls=None):
     """生效版本已验收发布，之后只换了执行代码；验收、环境检查、启动都是假的。返回 (lab, manager, task, case, calls)。"""
     import types
     import cloakup.agent_workspace as aw
@@ -422,7 +422,7 @@ def _auto_release(setup,monkeypatch,*,actor='system',reason='auto_resume_failed:
     async def simulate(bundle,fixtures,client,root,disclosure):
         calls['validate']+=1
         if error:raise error
-        failed=set(outcomes or ())
+        failed=set(outcomes or ()) if fail_calls is None or calls['validate'] in fail_calls else set()
         rows=[{'fixture_id':f['id'],'passed':f['id'] not in failed,'expected_routes':f['expected_routes'],'actual_route':'continue','harness_trace':{'runtime':'deepseek-harness'}} for f in fixtures]
         return {'passed':not failed,'real_writes':0,'outcomes':rows}
     monkeypatch.setattr(aw,'simulate_bundle',simulate)
@@ -505,21 +505,34 @@ async def test_admin_confirmed_faq_already_live_is_republished_unchanged(setup,m
     assert calls['starts']==[(t['id'],'system','auto_release_after_code_change')]
 
 
-async def test_failed_scenario_stops_without_publishing_or_retrying(setup,monkeypatch):
-    # 11-28：验收有场景失败就不发布、不重试，待办列出失败的场景
+async def test_failed_scenario_stops_without_publishing_after_one_rerun(setup,monkeypatch):
+    # 11-28：验收有场景失败就不发布，待办列出失败的场景；12-11 起先自动重跑一次完整验收，两次都没过才停
     lab,m,t,c,calls=_auto_release(setup,monkeypatch,outcomes=[setup[3]['id']+':salary_boundary'])
     before=lab.db.get('agent_release',t['id'])
     assert m.request_auto_release(t['id'],'service_restart') is True
     await m.auto_release_flows[t['id']]
-    assert calls['validate']==1 and calls['starts']==[] and lab.db.get('agent_release',t['id'])==before
+    assert calls['validate']==2 and calls['starts']==[] and lab.db.get('agent_release',t['id'])==before
     record=lab.db.get('auto_release',t['id'])
-    assert record['result']=='validation_failed' and record['attempts']==1 and record['failed_scenarios']
+    assert record['result']=='validation_failed' and record['attempts']==2 and record['failed_scenarios']
+    assert any('再跑一次完整隔离验收' in e for e in calls['events'])
     [todo]=_todos(m,'auto_release_failed')
     assert 'salary_boundary' in todo['detail'] and '招聘顾问' in todo['detail'] and todo['task_id']==t['id']
     assert any('代码更新后自动验收未通过' in e for e in calls['events'])
-    assert m.request_auto_release(t['id'],'page_heal') is False and calls['validate']==1
+    assert m.request_auto_release(t['id'],'page_heal') is False and calls['validate']==2
     from cloakup.attention import AUTO_CLOSE_ONLY
     assert 'auto_release_failed' in AUTO_CLOSE_ONLY
+
+
+async def test_flaky_scenario_passes_on_rerun_and_is_published_12_11(setup,monkeypatch):
+    # 12-11 10:39 FDE交付工程师 salary_boundary：模型偶发选了 continue，自动验收停下、BOSS 暂停约 25 分钟；手动重跑 36 个场景全部通过。
+    # 一次场景失败后自动再跑一次完整验收，通过就照常发布并恢复，不生成待办。
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch,outcomes=[setup[3]['id']+':salary_boundary'],fail_calls={1})
+    assert m.request_auto_release(t['id'],'service_restart') is True
+    await m.auto_release_flows[t['id']]
+    record=lab.db.get('auto_release',t['id'])
+    assert calls['validate']==2 and record['result']=='published' and record['attempts']==2
+    assert calls['starts']==[(t['id'],'system','auto_release_after_code_change')] and not _todos(m,'auto_release_failed')
+    assert calls['sleeps']==[]
 
 
 async def test_two_attempts_per_runtime_signature_even_across_a_service_restart(setup,monkeypatch):

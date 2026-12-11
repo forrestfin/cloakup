@@ -80,7 +80,8 @@ def auto_env(tmp_path, monkeypatch, *, after_cards=1, after_enabled=False, read_
     session._act = act
     # 12-07 现场：点“索要简历”后弹出确认框（标题“确定向对方…简历吗？”，确定是 .ant-im-btn-primary）。默认没有确认框；用例按需打开。
     session.dialog = None
-    async def confirm_state(*a):return session.dialog if clicks and 'confirmed' not in clicks else {'open': False}
+    session.confirms_needed = 1  # 12-11：点几次“确定”确认框才关（现场：第一次点了没关）
+    async def confirm_state(*a):return session.dialog if clicks and clicks.count('confirmed') < session.confirms_needed else {'open': False}
     monkeypatch.setattr(lr, '_confirm_state', confirm_state)
     class Loc:
         def __init__(self, sel):self.sel = sel
@@ -250,3 +251,30 @@ def test_confirm_dialog_reader_on_the_captured_structure_12_07():
     assert out == {'open': True, 'title': '确定向对方索要简历吗？', 'ok': True} and lr.CONFIRM_TITLE.fullmatch(out['title'])
     assert evaluate('<html><body></body></html>', lr.CONFIRM_JS) == {'open': False}
     assert not lr.CONFIRM_TITLE.fullmatch('确定删除这条会话吗？')
+
+
+async def test_confirm_dialog_still_open_after_the_click_is_clicked_once_more_12_11(tmp_path, monkeypatch, writable):
+    # 12-11 10:10 现场：点了“要简历”、点了确认框的“确定”，两次点击都没报错，确认框却还开着；系统 4.5 秒没看到卡片按“已点击但没看到回执”收尾，
+    # 留在页面上的确认框随后被当成看不懂的弹窗，停了整个猎聘任务。框还开着说明申请没发出去：记一条诊断日志，再点一次“确定”（只多这一次）。
+    logs = [];monkeypatch.setattr(lr, 'log', lambda category, **fields: logs.append((category, fields)))
+    manager, session, c, clicks = auto_env(tmp_path, monkeypatch)
+    session.dialog = {'open': True, 'title': '确定向对方索要简历吗？', 'ok': True};session.confirms_needed = 2
+    assert await lr.execute(manager, {'id': 'run'}, session, c, manager.cases.candidate(c, 'liepin-res:p'), 'ask_resume') == 'verified_request'
+    assert clicks == ['click', 'confirmed', 'confirmed']
+    assert [f for cat, f in logs if cat == 'action' and f.get('type') == 'ask_resume_confirm_still_open' and f.get('retry') is True]
+    # 第二次点完还开着：不再点，报错停下（留给管理员），记录是“待核验”，不重发。
+    manager, session, c, clicks = auto_env(tmp_path / 'b', monkeypatch)
+    session.dialog = {'open': True, 'title': '确定向对方索要简历吗？', 'ok': True};session.confirms_needed = 3
+    with pytest.raises(SourcingError):await lr.execute(manager, {'id': 'run'}, session, c, manager.cases.candidate(c, 'liepin-res:p'), 'ask_resume')
+    assert clicks == ['click', 'confirmed', 'confirmed']
+    assert manager.cases.candidate(manager.cases.load(c['id']), 'liepin-res:p')['platform_actions'][0]['status'] == 'awaiting_verification'
+    # 再看时变成了别的弹窗：不点。
+    manager, session, c, clicks = auto_env(tmp_path / 'c', monkeypatch)
+    session.dialog = {'open': True, 'title': '确定向对方索要简历吗？', 'ok': True};session.confirms_needed = 2
+    real = lr._confirm_state;looks = []
+    async def changing(*a):
+        looks.append(1);box = await real(*a)
+        return {**box, 'title': '别的提示'} if len(looks) == 2 and box.get('open') else box
+    monkeypatch.setattr(lr, '_confirm_state', changing)
+    with pytest.raises(SourcingError):await lr.execute(manager, {'id': 'run'}, session, c, manager.cases.candidate(c, 'liepin-res:p'), 'ask_resume')
+    assert clicks == ['click', 'confirmed']

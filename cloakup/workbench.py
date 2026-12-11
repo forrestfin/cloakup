@@ -1095,7 +1095,7 @@ class Workbench:
         草案按当前生效版本建（与管理员“重新验收”同一入口），草案与生效版本有任何差异就停下；完整隔离验收（mode=validate）与发布走
         start_test／publish 原有校验，门槛与人工发布相同；发布后跑环境快速测试，最后按管理员恢复的同一入口恢复因 release_changed 暂停的任务
         （actor=system，第一轮只读）。管理员暂停／停止、平台风险提示暂停、页面问题暂停的任务不由这里恢复。
-        场景失败立即停止；其他中途出错约 5 分钟后再试，同一份执行代码最多 2 次。每步写 logbook（actor=system）和任务事件。"""
+        场景失败马上再跑一次完整验收，其他中途出错约 5 分钟后再试，同一份执行代码合计最多 2 次。每步写 logbook（actor=system）和任务事件。"""
         from .agent_workspace import runtime_signature,task_platform,validation_state
         from .logbook import log
         lab=self.agent_workspace;sig=runtime_signature(task_platform(self.db,task_id));record={}
@@ -1137,8 +1137,13 @@ class Workbench:
                                     {'fixture_id':o.get('fixture_id'),'job_label':labels.get(str(o.get('fixture_id')).split(':')[0],''),'scenario':str(o.get('fixture_id')).split(':')[-1],
                                      'expected':o.get('expected_routes'),'actual':o.get('actual_route')} for o in failed]);save()
                                 note('validation_failed',test_id=test['id'],failed=[o.get('fixture_id') for o in failed])
+                                # 12-11 10:39 FDE交付工程师 salary_boundary：模型偶发判断不一致，手动重跑全部通过。场景失败也先再跑一次完整验收（同一份代码共 2 次），两次都没过才停下。
+                                if record['attempts']<AUTO_RELEASE_MAX_ATTEMPTS:
+                                    self.runner_event(None,'代码更新后自动验收这次有场景没通过：'+'、'.join(f"岗位「{f['job_label']}」的 {f['scenario']} 场景" for f in record['failed_scenarios'])
+                                                           +'；模型判断偶有不一致，系统马上再跑一次完整隔离验收，通过才发布；任务保持暂停，暂不需要处理')
+                                    continue
                                 self.runner_event(None,'代码更新后自动验收未通过：'+'、'.join(f"岗位「{f['job_label']}」的 {f['scenario']} 场景" for f in record['failed_scenarios'])
-                                                       +'没有通过；系统没有发布、不再重试，任务保持暂停，没有发送任何消息；请管理员在 Agent 工作空间查看验收结果，按原流程处理后恢复任务')
+                                                       +f"没有通过（这份代码已自动验收 {record['attempts']} 次）；系统没有发布、不再重试，任务保持暂停，没有发送任何消息；请管理员在 Agent 工作空间查看验收结果，按原流程处理后恢复任务")
                                 return record
                             if test.get('status')!='passed':raise RuntimeError(test.get('error') or '隔离验收没有通过（'+str(test.get('status'))+'）')
                             record['stage']='publish';save()

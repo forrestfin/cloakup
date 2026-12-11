@@ -473,3 +473,21 @@ assert(dock.includes('href="http://127.0.0.1:8766/browser/boss/vnc.html"')&&!doc
 state.runtime='docker';state.runtime_status={browser_alive:true,task_id:'r9'};
 const envs=environmentsView()+taskControls({id:'r9',status:'running'},null);assert(!envs.includes('6080')&&envs.includes('/browser/boss/vnc.html'),'environment page still links 6080');
 ''')
+
+
+def test_task_facts_editor_prefills_system_draft_when_job_has_none_12_11():
+    # 12-11 高端猎聘交付岗（Windows 机）：岗位被任务锁定、anonymous_job 为空，/api/state 已有 10 条系统草稿，
+    # 任务内“编辑岗位资料”的要求框却是空的，管理员只能手工粘贴。没有生效值时用草稿预填（要求、带类型事实、岗位方向），并提示核对。
+    run_js(r'''
+const draft={role:'高端猎聘交付岗',requirements:['工作地点：深圳南山区','有乙方猎头从业背景，至少5年相关经验'],facts:[{kind:'work_arrangement',value:'工作地点：深圳南山区',status:'confirmed'}],dropped:2};
+const task=state.definitions[1];const c={...state.cases[1],job:{label:'高端猎聘交付岗',snapshot:{requirements:'JD'}},anonymous_job:null,confirmed_facts:[],faq:[],anonymous_draft:draft,config_locked_by:{id:'tl'}};
+globalThis.localStorage={getItem(){return null;}};
+const html=taskFactsEditor(task,c);
+assert(html.includes('工作地点：深圳南山区\n有乙方猎头从业背景，至少5年相关经验'),'draft requirements not prefilled');
+assert(html.includes('work_arrangement|工作地点：深圳南山区'),'draft facts not prefilled');
+assert(html.includes('系统根据 JD')&&html.includes('已去掉 2 条'),'no draft notice');
+assert(html.includes('name="role" value="高端猎聘交付岗"'),'draft role not carried');
+const live={...c,anonymous_job:{role:'已生效',requirements:['生效要求']},confirmed_facts:[{kind:'requirements',value:'生效事实',status:'confirmed'}]};
+const h2=taskFactsEditor(task,live);
+assert(h2.includes('生效要求')&&!h2.includes('有乙方猎头')&&!h2.includes('系统根据 JD')&&h2.includes('requirements|生效事实'),'draft overrode live values');
+''', with_sourcing=True, with_agents=True)
