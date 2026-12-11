@@ -198,3 +198,18 @@ def test_other_platform_safe_point_leaves_boss_answer_pending(setup):
     assert fa.apply_pending(m,platform='liepin')==0
     assert m.db.get('faq_application',record['id'])['status']=='pending' and m.cases.load(c['id'])==before
     assert fa.apply_pending(m,platform='boss')==1 and m.db.get('faq_application',record['id'])['status']=='applied'
+
+
+def test_realign_reads_only_the_given_jobs_12_11(setup):
+    # 12-11 管理员：只看在寻访的岗位，撤下的岗位不读。
+    m,t,c,p,todo,busy=setup
+    case,person=_owed_newer_question(m,c,p);person['pending_question_id']='q';m.cases.save(case)
+    loaded=[];load=m.cases.load
+    m.cases.load=lambda cid,**kw:loaded.append(cid) or load(cid,**kw)
+    m.cases.list=lambda:(_ for _ in ()).throw(AssertionError('不该读全部岗位'))
+    try:
+        assert fa.realign_owed_questions(m,case_ids=[])==0 and m.cases.load(c['id'])['candidates'][p['id']]['pending_question_id']=='q'
+        loaded.clear()
+        assert fa.realign_owed_questions(m,case_ids=[c['id']])==1 and loaded[0]==c['id']
+    finally:del m.cases.load,m.cases.list
+    assert m.cases.load(c['id'])['candidates'][p['id']]['pending_question_id']=='q3'

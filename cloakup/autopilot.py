@@ -2909,9 +2909,9 @@ async def run_account_executor(manager,job,session):
         # 连续运行满约 50 分钟：定下休息，本轮不再碰页面，回到上面等。
         if _duty(manager,'duty_tick',env):continue
         cycle+=1;job['autopilot_cycle']=cycle;restart_pass=False
-        # 12-11：每轮开工前（还没持有任何岗位数据）做一次待答指针的兜底纠正，不再每秒做。
+        # 12-11：每轮开工前（还没持有任何岗位数据）做一次待答指针的兜底纠正，不再每秒做；只看本平台在寻访的岗位，撤下的不读。
         from .faq_answers import realign_owed_questions
-        realign_owed_questions(manager,P.platform)
+        realign_owed_questions(manager,P.platform,case_ids=ids)
         # 12-04 现场：Mac 夜里睡眠，执行浏览器在时段外断开，开窗第一下打开页面报 TargetClosedError，被当成执行器出错、重启后跑只读核对轮。
         # 每轮碰页面之前先看浏览器还在不在：不在就报带类型的单条级错误，看护照常有上限地重启，但不跑只读核对轮（没有进行中的操作）。
         alive=getattr(manager,'browser_alive',None)

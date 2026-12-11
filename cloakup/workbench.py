@@ -627,6 +627,11 @@ class TracedRunner(RecipeRunner):
 
 SNAPSHOT_SLOW_SECONDS=5  # 12-10：状态快照超过这么久就记一条分步耗时
 SNAPSHOT_TIMING_GAP=600   # 两条分步耗时日志之间至少隔这么久，页面每几秒拉一次，不刷日志
+# 12-11：页面每 2.5 秒拉一次完整状态（线上约 10MB、一次 5–7 秒），原先每次从头算。没变化就沿用上一份；有变化也要隔够 SNAPSHOT_MIN_GAP 秒才重算；
+# 超过 SNAPSHOT_MAX_AGE 秒无论如何重算（倒计时之类随时间变）。管理员刚点了操作的请求带 fresh，立刻重算。测试默认关掉（tests/conftest.py）。
+SNAPSHOT_REUSE=True
+SNAPSHOT_MIN_GAP=10
+SNAPSHOT_MAX_AGE=60
 
 class Workbench:
     def __init__(self, root: Path):
@@ -1278,6 +1283,7 @@ class Workbench:
         tmp.replace(path)
 
     def persist(self, job):
+        self._state_rev=getattr(self,'_state_rev',0)+1
         self.db.put("run", job["id"], job)
         self.atomic_bytes(self.directory(job) / "state.json", json.dumps(job, ensure_ascii=False).encode())
         # 阶段切换写进 state 日志：空档时能看出执行器停在哪一步、下次什么时候检查。
@@ -1462,11 +1468,33 @@ class Workbench:
             if job.get('browser_kept_open'):job['browser_kept_open']=False;self.persist(job)  # 浏览器已释放：待办不再承诺自动检查
         return {'status':'released'}
 
-    async def snapshot(self):
+    async def snapshot(self,fresh=False):
         """状态快照放到工作线程里算；同一时间只算一份，并发的请求共用这一份结果（只读）。
         11-28：快照涨到 27 MB、每次约 2.2 秒，原先直接在事件循环上算，堵住了操作浏览器的事件循环（首聊点击超时）。
         11-28 16:10：改成锁内排队后，调用方超时离开、排队的计算仍逐个执行；页面每 2.5 秒拉一次，积压只增不减，状态全部超时。"""
+        return (await self.snapshot_entry(fresh))['state']
+
+    def _state_mark(self):
+        """12-11：便宜地看状态有没有变：库里最近一次写入（storage.change_mark）加内存里各运行记录的阶段；不读任何正文。"""
+        runs=tuple((j.get('id'),j.get('status'),j.get('autopilot_stage'),j.get('active_case_id'),j.get('next_check_at'),bool(j.get('pause_requested')),
+                    (j.get('interaction') or {}).get('id'),len(j.get('events') or ())) for j in list(self.jobs.values()))
+        busy=self.busy()
+        return (self.db.change_mark(),getattr(self,'_state_rev',0),hash(runs),busy['id'] if busy else None)
+
+    async def snapshot_entry(self,fresh=False):
+        """一份状态快照连同它的标识：{'state','etag','at','mark'}（HTTP 层另存序列化后的 'body'）。
+        12-11：没变化就沿用上一份，两次重算至少隔 SNAPSHOT_MIN_GAP 秒，最旧 SNAPSHOT_MAX_AGE 秒；fresh（管理员刚点了操作）立刻重算。"""
+        loop=asyncio.get_running_loop();entry=getattr(self,'_snapshot_entry',None)
+        if SNAPSHOT_REUSE and entry and not fresh:
+            age=time.time()-entry['at']
+            if age<SNAPSHOT_MIN_GAP:return entry
+            if age<SNAPSHOT_MAX_AGE and await loop.run_in_executor(None,self._state_mark)==entry['mark']:return entry
         task=getattr(self,'_snapshot_task',None)
+        if fresh and task is not None and not task.done():
+            # 正在算的那份是在这次操作之前开始的：等它算完，再算一份新的。
+            try:await asyncio.shield(task)
+            except Exception:pass
+            task=getattr(self,'_snapshot_task',None)
         if task is None or task.done():
             task=self._snapshot_task=asyncio.ensure_future(self._compute_snapshot())
         # shield：某个调用方超时被取消，不影响正在算、其他调用方还在等的这一份。
@@ -1474,8 +1502,14 @@ class Workbench:
         return await asyncio.shield(task)
 
     async def _compute_snapshot(self):
+        loop=asyncio.get_running_loop()
         for attempt in range(3):
-            try:return await asyncio.get_running_loop().run_in_executor(None,self._snapshot_now)
+            try:
+                # 标记在算之前取：算的过程中又有变化，下一次请求会看出不同、再算一份。
+                mark=await loop.run_in_executor(None,self._state_mark)
+                state=await loop.run_in_executor(None,self._snapshot_now)
+                entry=self._snapshot_entry={'state':state,'etag':uuid.uuid4().hex,'at':time.time(),'mark':mark}
+                return entry
             except RuntimeError:
                 # 执行器正好在改任务记录（字典在拷贝途中变了大小）：重算一次；三次都撞上才报错。
                 if attempt==2:raise
@@ -2674,13 +2708,14 @@ def make_server(manager: Workbench, port: int = 8765):
         def log_message(self, fmt, *args):
             logging.getLogger("cloakup.web").debug(fmt, *args)
 
-        def send(self, data, status=200, kind="application/json; charset=utf-8"):
+        def send(self, data, status=200, kind="application/json; charset=utf-8", headers=None):
             if not isinstance(data, bytes):
                 data = json.dumps(data, ensure_ascii=False).encode()
             self.send_response(status)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            for name, value in (headers or {}).items():self.send_header(name, value)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
             self.end_headers()
@@ -2795,7 +2830,14 @@ def make_server(manager: Workbench, port: int = 8765):
                     name=path.rsplit('/',1)[1];stem,ext=name.rsplit('.',1);report=manager.db.get(PR_KIND,stem[:10]+':'+stem[11:])
                     self.send(report['markdown' if ext=='md' else 'html'].encode(),kind='text/markdown; charset=utf-8' if ext=='md' else 'text/html; charset=utf-8')
                 elif path == "/api/state":
-                    self.send(manager.call(manager.snapshot()))
+                    # 12-11：页面带着手上那份的标识来问；还是那一份就回 304、不再传约 10MB。序列化结果跟着这份快照存一次。
+                    entry=manager.call(manager.snapshot_entry(fresh='fresh=1' in self.path.partition('?')[2].split('&')))
+                    if self.headers.get('If-None-Match')==entry['etag']:
+                        self.send_response(304);self.send_header('ETag',entry['etag']);self.send_header('Cache-Control','no-store');self.end_headers()
+                    else:
+                        body=entry.get('body')
+                        if body is None:body=entry['body']=json.dumps(entry['state'],ensure_ascii=False).encode()
+                        self.send(body,headers={'ETag':entry['etag']})
                 elif re.fullmatch(r"/api/cases/[a-f0-9]{32}/rehearsals", path):
                     # 11-30 猎聘外联演练 Task 7：岗位页“首聊演练”区按需取最近 10 批（状态快照不另带）。
                     from .browser_errands import rehearsal_view

@@ -976,7 +976,8 @@ class AttentionStore:
                 old.update(status='pending',auto_resolved=False,updated_at=now)
                 old['history'].append({'at':now,'action':'reopened'})
                 self.db.put('attention',ident,old)
-            if old and not old.get('auto_resolved'):
+            # 12-11：内容没变就不重写（原先每次对账把全部在册待办原样写一遍，约 10 秒一次、线上约 65 条）。
+            if old and not old.get('auto_resolved') and any(old.get(k)!=v for k,v in item.items()):
                 old.update(item)
                 self.db.put('attention',ident,old)
         for ident,old in existing.items():

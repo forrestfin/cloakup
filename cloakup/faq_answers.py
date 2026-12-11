@@ -109,14 +109,15 @@ def apply_pending(manager, platform=None, *, realign=True):
     return applied
 
 
-def realign_owed_questions(manager, platform=None):
-    """安全点幂等纠正：待答指针指向旧问题、而最新问题只回过“确认收到”时，改指最新问题，下一轮补答。"""
+def realign_owed_questions(manager, platform=None, case_ids=None):
+    """安全点幂等纠正：待答指针指向旧问题、而最新问题只回过“确认收到”时，改指最新问题，下一轮补答。
+    case_ids（12-11 管理员：只看在寻访的岗位，撤下的不看）：只读这些岗位；不传则读全部。"""
     from .decision_runtime import restore_owed_answer
     store = getattr(manager, 'cases', None)
     if store is None or not hasattr(store, 'list'):return 0
     fixed = 0
     try:
-        for case in store.list():
+        for case in (store.list() if case_ids is None else [store.load(cid) for cid in case_ids]):
             if platform is not None and (case.get('platform') or 'boss') != platform:continue
             for person in list(case.get('candidates', {}).values()):
                 if person.get('pending_question_id') and restore_owed_answer(store, case, person):fixed += 1

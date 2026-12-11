@@ -1595,3 +1595,11 @@ def test_new_chat_unreadable_two_days_todo_opens_and_closes_12_10(tmp_path):
     db.delete(boss_chat.IMPORT_SKIP_KIND,'123-0')
     [closed]=[t for t in store.reconcile([],[]) if t['kind']=='new_chat_unreadable']
     assert closed['status']=='resolved' and closed['auto_resolved']
+
+
+def test_reconcile_does_not_rewrite_unchanged_todos_12_11(tmp_path):
+    # 12-11：对账每 10 秒一次，原先每次把全部在册待办（线上约 65 条）原样重写一遍，库里一直“有变化”。
+    db=Database(tmp_path);s=AttentionStore(db)
+    r={'id':'a'*32,'status':'waiting','interaction':{'kind':'browser_access','reason':'login','prompt':'请登录'}}
+    assert s.reconcile([r],[]);before=db.change_mark()
+    assert s.reconcile([r],[]) and db.change_mark()==before

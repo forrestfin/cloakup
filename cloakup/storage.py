@@ -10,7 +10,7 @@ import time
 import uuid
 from pathlib import Path
 from sqlalchemy import (JSON, Column, Float, Integer, MetaData, String, Table,
-                        create_engine, event, select, update)
+                        create_engine, event, select, text, update)
 from sqlalchemy.dialects.postgresql import JSONB
 
 metadata = MetaData()
@@ -56,6 +56,14 @@ class Database:
         if row is None:
             raise FileNotFoundError(f'未找到 {kind} 记录')
         return copy.deepcopy(row[0])
+
+    def change_mark(self):
+        """12-11：便宜地看库里有没有新写入（状态快照据此决定要不要重算）：各表最近一次写入时间和行数，不读任何正文。"""
+        q = text('select (select max(updated_at) from documents),(select count(*) from documents),(select max(at) from process_events),'
+                 '(select count(*) from process_events),(select max(updated_at) from action_operations),(select count(*) from action_operations),'
+                 '(select count(*) from action_leases)')
+        with self.engine.connect() as c:
+            return tuple(c.execute(q).one())
 
     def list(self, kind):
         with self.engine.connect() as c:

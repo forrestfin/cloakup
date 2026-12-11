@@ -3036,3 +3036,72 @@ def test_slow_snapshot_logs_where_the_time_went_12_10(manager, monkeypatch):
     steps = timed[0]['steps']
     assert {'cases_list', 'attention', 'today', 'job_overview', 'agent_workspace', 'final_copy'} <= set(steps)
     assert all(isinstance(v, float) for v in steps.values()) and timed[0]['seconds'] >= 0
+
+
+def _count_snapshots(manager, monkeypatch):
+    runs = []
+    original = manager._snapshot_now
+    monkeypatch.setattr(manager, '_snapshot_now', lambda: runs.append(1) or original())
+    return runs
+
+
+def test_unchanged_state_is_not_recomputed_12_11(manager, monkeypatch):
+    # 12-11 现场：页面每 2.5 秒拉一次完整状态，服务端每次从头算 5–7 秒（返回 10MB），数据没变也照算。
+    # 没变化就沿用上一份；有变化也要隔够 SNAPSHOT_MIN_GAP 才重算；超过 SNAPSHOT_MAX_AGE 无论如何重算（有的内容随时间变）。
+    monkeypatch.setattr(web, 'SNAPSHOT_REUSE', True)
+    runs = _count_snapshots(manager, monkeypatch)
+    clock = [1000.0]
+    monkeypatch.setattr(web.time, 'time', lambda: clock[0])
+    first = manager.call(manager.snapshot_entry())
+    clock[0] += 30
+    assert manager.call(manager.snapshot_entry()) is first and len(runs) == 1          # 隔了 30 秒但没变化：不重算
+    manager.db.put('probe_12_11', 'x', {'id': 'x'})
+    clock[0] += 3
+    second = manager.call(manager.snapshot_entry())
+    assert second is not first and second['etag'] != first['etag'] and len(runs) == 2   # 库里有变化：重算
+    manager.db.put('probe_12_11', 'y', {'id': 'y'})
+    clock[0] += 3
+    assert manager.call(manager.snapshot_entry()) is second and len(runs) == 2          # 刚算过不到 10 秒：先用上一份
+    clock[0] += web.SNAPSHOT_MIN_GAP
+    third = manager.call(manager.snapshot_entry())
+    assert third is not second and len(runs) == 3
+    clock[0] += web.SNAPSHOT_MAX_AGE + 1
+    assert manager.call(manager.snapshot_entry()) is not third and len(runs) == 4       # 太旧：没变化也重算
+
+
+def test_fresh_request_always_recomputes_and_run_changes_count_12_11(manager, monkeypatch):
+    # 管理员刚点了操作，页面带 fresh 要最新的；运行记录在内存里的变化（persist／event）也算变化。
+    monkeypatch.setattr(web, 'SNAPSHOT_REUSE', True)
+    runs = _count_snapshots(manager, monkeypatch)
+    clock = [1000.0]
+    monkeypatch.setattr(web.time, 'time', lambda: clock[0])
+    first = manager.call(manager.snapshot_entry())
+    assert manager.call(manager.snapshot_entry(fresh=True)) is not first and len(runs) == 2
+    job = {'id': 'c' * 32, 'status': 'running', 'mode': 'login', 'params': {}, 'events': [], 'created': 1}
+    manager.jobs[job['id']] = job
+    clock[0] += web.SNAPSHOT_MIN_GAP + 1
+    manager.call(manager.snapshot_entry())
+    count = len(runs)
+    job['autopilot_stage'] = 'resting'
+    clock[0] += web.SNAPSHOT_MIN_GAP + 1
+    manager.call(manager.snapshot_entry())
+    assert len(runs) == count + 1
+
+
+def test_state_endpoint_answers_not_modified_when_the_page_has_the_latest_12_11(manager, monkeypatch):
+    monkeypatch.setattr(web, 'SNAPSHOT_REUSE', True)
+    runs = _count_snapshots(manager, monkeypatch)
+    server = web.make_server(manager, 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{server.server_port}'
+    try:
+        first = urllib.request.urlopen(base + '/api/state')
+        etag = first.headers['ETag'];body = json.load(first)
+        assert etag and body['database']
+        with pytest.raises(urllib.error.HTTPError) as same:
+            urllib.request.urlopen(urllib.request.Request(base + '/api/state', headers={'If-None-Match': etag}))
+        assert same.value.code == 304 and len(runs) == 1
+        fresh = urllib.request.urlopen(urllib.request.Request(base + '/api/state?fresh=1', headers={'If-None-Match': etag}))
+        assert fresh.status == 200 and fresh.headers['ETag'] != etag and len(runs) == 2
+    finally:
+        server.shutdown();server.server_close()

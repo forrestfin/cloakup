@@ -1567,8 +1567,8 @@ async def test_owed_question_pointer_is_realigned_once_when_a_round_starts_12_11
  async def sync(*a):order.append('sync');return 1
  class EndPass(Exception):pass
  async def sleep(*a):raise EndPass
- monkeypatch.setattr(fa,'realign_owed_questions',lambda manager,platform=None:order.append('realign:'+str(platform)) or 0)
+ monkeypatch.setattr(fa,'realign_owed_questions',lambda manager,platform=None,case_ids=None:order.append('realign:'+str(platform)+':'+','.join(case_ids)) or 0)
  monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap.asyncio,'sleep',sleep)
  manager=NS(account_execution=a,db=a.db,cases=NS(load=lambda cid:case,list=lambda:[case]),definitions=NS(get=lambda tid:{'config':{'sourcing_mode':'continuous'}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:None)
  with pytest.raises(EndPass):await ap.run_account_executor(manager,{'params':{'new_contacts':False}},object())
- assert order==['realign:boss','sync']
+ assert order==['realign:boss:case','sync']   # 只看在寻访的岗位
