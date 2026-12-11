@@ -875,3 +875,70 @@ async def test_page_level_error_after_a_chat_is_opened_still_stops_the_round_12_
     for row in chat.rows: row['text'] += ' 新消息'
     with pytest.raises(boss_chat.ChatSelectionUnavailable) as caught: await world.round(boss['id'], 'boss')
     assert len(handled) == 1 and not getattr(caught.value, 'chat_id', None)
+
+
+# ---- 12-11 追聊节奏方案（docs/superpowers/specs/2026-12-11-followup-pacing-design.md）：少开没有结果的会话 ----
+def _chased(world, case, *, nudged_hours_ago=None, first_hours_ago=100, **extra):
+    import time
+    now = time.time()
+    person = world.store.add_candidate(case, 'liepin-res:s1', 'https://h.liepin.com/im/showmsgnewpage', {'summary': '资料'})
+    person.update(conversation={'chat_id': 's1', 'receiver': '对方s1', 'job_title': '测试岗位'}, conversation_origin='system', status='waiting_reply', **extra)
+    person['outbox'] = [{'id': 'o1', 'intent': 'first_contact', 'status': 'sent', 'approval_actor': 'automation', 'text': '您好', 'claimed_at': now - first_hours_ago * 3600,
+                         'sent_at': now - first_hours_ago * 3600, 'receipt': {'delivery_status': 'read'}}]
+    if nudged_hours_ago is not None:
+        at = now - nudged_hours_ago * 3600
+        person['outbox'].append({'id': 'n1', 'intent': 'follow_up', 'status': 'sent', 'approval_actor': 'automation', 'text': '您好，想再确认一下您是否愿意了解这个机会',
+                                 'claimed_at': at, 'sent_at': at, 'decision': {'nudge': True, 'nudge_anchor': 'initial'}, 'receipt': {'delivery_status': 'read'}})
+    world.store.save(case)
+    return person
+
+
+@pytest.fixture
+def all_day(monkeypatch):
+    from cloakup import followup
+    monkeypatch.setattr(followup, 'QUIET_START', 0);monkeypatch.setattr(followup, 'QUIET_END', 24)
+    monkeypatch.setitem(followup.DEFAULTS, 'nudge_start_hour', 0);monkeypatch.setitem(followup.DEFAULTS, 'nudge_end_hour', 24)
+
+
+async def test_exhausted_followup_is_recorded_without_opening_12_11(world, all_day):
+    # 12-11 猎聘现场：追聊次数用完的 4 个会话各被打开一次，只为在本机记一笔“用完”。“用完”只看本机次数与回执，直接记下。
+    case = world.case();row = {'chat_id': 's1', 'text': '您好', 'unread': False, 'new_greeting': False}
+    _chased(world, case, nudged_hours_ago=100, first_hours_ago=160, list_preview_hash=ap._row_hash(row))
+    chat = _Chat([row], {});world.install(chat)
+    await world.round(case['id'])
+    assert chat.opened == [] and _person(world.store, case['id'], 's1')['followup_state']['state'] == 'exhausted'
+    assert len(_audits(world.store, case['id'], 'followup_exhausted')) == 1
+    await world.round(case['id'])
+    assert chat.opened == [] and len(_audits(world.store, case['id'], 'followup_exhausted')) == 1
+
+
+async def test_due_followup_does_not_open_while_the_account_chase_pace_says_no_12_11(world, all_day, monkeypatch):
+    # 12-11 猎聘现场：一分钟一条追聊。节奏不允许时不为追聊点开会话；允许了照常打开。
+    case = world.case();row = {'chat_id': 's1', 'text': '您好', 'unread': False, 'new_greeting': False}
+    _chased(world, case, list_preview_hash=ap._row_hash(row))
+    chat = _Chat([row], {'s1': {'messages': [_msg(1, 'out', '您好')], 'first_direction': 'out'}});world.install(chat)
+    allowed = [False]
+    monkeypatch.setattr(ap, 'chase_pace_now', lambda store, platform, now=None: {'allowed': allowed[0], 'why': 'gap', 'next_at': None})
+    await world.round(case['id'])
+    assert chat.opened == []
+    allowed[0] = True
+    await world.round(case['id'])
+    assert chat.opened == ['s1']
+
+
+async def test_row_showing_our_own_new_message_is_not_reopened_12_11(world, monkeypatch):
+    # 12-11 猎聘现场：追聊过的约 30 个会话十几到四十分钟后又因“列表摘要变化”各打开一次。
+    import time
+    case = world.case();old = {'chat_id': 's1', 'text': '您好', 'unread': False, 'new_greeting': False}
+    _chased(world, case, nudged_hours_ago=0, first_hours_ago=100, list_preview_hash=ap._row_hash(old), list_preview_at=time.time() - 60)
+    logs = []
+    monkeypatch.setattr('cloakup.logbook.log', lambda *a, **k: logs.append(k))
+    row = {**old, 'text': '您好，想再确认一下您是否…'}
+    chat = _Chat([row], {});world.install(chat)
+    await world.round(case['id'])
+    person = _person(world.store, case['id'], 's1')
+    assert chat.opened == [] and person['list_preview_hash'] == ap._row_hash(row) and [k['type'] for k in logs if k.get('type') == 'own_send_row'] == ['own_send_row']
+    # 之后行上变成候选人的话：照常打开。
+    chat.rows = [{**old, 'text': '好的我看看'}];chat.snapshots['s1'] = {'messages': [_msg(1, 'out', '您好'), _msg(2, 'in', '好的我看看')], 'first_direction': 'out'}
+    await world.round(case['id'])
+    assert chat.opened == ['s1'] and isinstance(_person(world.store, case['id'], 's1').get('list_preview_at'), float)

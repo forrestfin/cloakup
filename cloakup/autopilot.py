@@ -376,6 +376,12 @@ async def dispatch_reply(manager,job,session,case,candidate,snapshot,step):
         from .followup import evaluate,render
         nudge_state=evaluate(case,candidate,platform=case.get('platform') or 'boss')
         if not nudge_state['due']:return
+        pace=chase_pace_now(store,case.get('platform') or 'boss')
+        if not pace['allowed']:
+            # 12-11：账号级追聊节奏（每小时、每天、两条间隔）不允许：不发、不占位，之后再看。
+            from .logbook import log
+            log('action',type='nudge_paced',platform=case.get('platform') or 'boss',case_id=case['id'],candidate_id=cid,actor='executor',reason=pace['why'],next_at=pace['next_at'])
+            return
         text,nudge_hash=render(case,candidate,step.get('nudge_variant'),nudge_state)
         from .autonomy import validate_reply
         validate_reply(text,[],[])
@@ -729,6 +735,29 @@ def open_signature(person):
            sorted((k,(v or {}).get('status')) for k,v in (p.get('resume_archives') or {}).items()),len(p.get('contact_records') or []),
            [f.get('state'),f.get('anchor'),f.get('attempts')],bool(p.get('handoff')),bool(p.get('manual_review'))]
     return hashlib.sha256(json.dumps(basis,ensure_ascii=False,default=str).encode()).hexdigest()
+
+
+def chase_pace_now(store,platform,now=None):
+    """该平台账号此刻能不能再发一条主动追聊（followup.chase_pace）。没有设置的平台不读岗位数据，直接允许。"""
+    from .followup import CHASE_LIMITS,chase_pace,chase_times
+    if not (CHASE_LIMITS or {}).get(platform):return {'allowed':True,'why':None,'next_at':None}
+    return chase_pace(chase_times(store.list(),platform),platform,now)
+
+
+OWN_SEND_REASONS=frozenset({'列表摘要变化','新未读'})
+
+
+def own_send_row(person,row,reasons,counted=None):
+    """列表行的变化只是我方刚发的那条消息：打开原因只有“列表摘要变化”（BOSS 还可带一个角标里没有数字的“新未读”），
+    存摘要时读列表之后我方发出过消息、之后没有来信，且行文字里有那条消息的前 8 个字。行上有数字未读、对不上的照常打开。"""
+    if '列表摘要变化' not in reasons or not set(reasons)<=OWN_SEND_REASONS:return False
+    if '新未读' in reasons and (counted is None or row.get('chat_id') in counted):return False
+    seen=(person or {}).get('list_preview_at')
+    if not isinstance(seen,(int,float)):return False
+    sent=[m for m in person.get('outbox') or [] if m.get('status')=='sent' and isinstance(m.get('sent_at'),(int,float)) and m['sent_at']>seen]
+    if not sent or any((m.get('observed_at') or 0)>seen for m in person.get('inbox') or []):return False
+    head=re.sub(r'\s+','',max(sent,key=lambda m:m['sent_at']).get('text') or '')[:8]
+    return len(head)>=4 and head in re.sub(r'\s+','',str(row.get('text') or ''))
 
 
 def idle_open_filter(person,reasons,*,now=None,keep=False):
@@ -1184,6 +1213,7 @@ async def sync_and_follow(manager,job,session,case):
     # 11-28 第三批 A：同一轮里列表只读一次、滚一次，各岗位共用（执行器每轮开始 begin_list_round）；发送前的核验照旧逐条在页面上做。
     # 12-02 第 3b 批 Task 6：猎聘岗位里有未对上的首聊记录（或已放开自动首聊）时同一趟再读“我发起的”标签；预筛通过的行才标 pending_first_contact、才会被打开。
     FM=_first_contact_matcher(P) if P.writes_enabled else None
+    list_read_at=time.time()  # 12-11：存摘要时一并记下读列表的时刻（own_send_row 用）；列表可能是本轮更早读的，这个时刻只会偏晚、判断偏保守
     rows=await P.chat.open_menu(session,initiated=True) if FM and FM.wants_initiated(store.list(),P.outreach_enabled) else await P.chat.open_menu(session)
     if FM:
         # 12-07：以前判 ambiguous 的记录重新打开核对一次（之后分不清时还比会话头部）。
@@ -1267,7 +1297,13 @@ async def sync_and_follow(manager,job,session,case):
         nudge_status=nudge_evaluate(case,c,platform=case.get('platform') or 'boss') if c else {}
         # 12-01 3a 设计 5.7：卡片转人工期间不进决策，不为追聊、要简历打开会话（候选人新消息、列表变化照常打开同步）。
         reviewing=bool(c and c.get('manual_review'))
-        nudge_due=bool(c and not reviewing and not awaiting_admin and (nudge_status.get('due') or (nudge_status.get('state')=='exhausted' and c.get('followup_state',{}).get('state')!='exhausted')))
+        if c and nudge_status.get('state')=='exhausted' and c.get('followup_state',{}).get('state')!='exhausted':
+            # 12-11 猎聘现场：追聊次数用完的会话只为在本机记一笔“用完”被打开一次（当天 4 条）。“用完”只看本机的次数与回执，直接记下、不打开。
+            fresh=store.load(case['id']);store.candidate(fresh,c['id'])['followup_state']=nudge_status
+            store.audit(fresh,'followup_exhausted',candidate_id=c['id'],reason='连续追聊达到上限且仍无回应，停止主动追聊；新来信可恢复沟通')
+            case=store.load(case['id']);c=bind_chat(case,row)
+        # 12-11：账号级追聊节奏不允许时，“追聊到期”不作为打开原因（不为一条发不出的追聊点开会话）；发送前 dispatch_reply 再查一次。
+        nudge_due=bool(c and not reviewing and not awaiting_admin and nudge_status.get('due') and chase_pace_now(store,P.platform)['allowed'])
         resume_due=resume_collection_due(case,c) and not reviewing
         from .resume_closure import pending as closure_pending
         receipt_due=bool(c and c.get('resumes') and closure_pending(c))
@@ -1298,6 +1334,12 @@ async def sync_and_follow(manager,job,session,case):
             ('来信待处理',(pending_reply or pending_ack) and not cooling),
         ) if trigger]
         reasons=stale_open_reasons(c,reasons)
+        if c and own_send_row(c,row,reasons,counted):
+            # 12-11 猎聘现场：追聊过的约 30 个会话十几到四十分钟后又因“列表摘要变化”各打开一次——行上显示的是我方刚发的那条。只更新摘要、不打开。
+            fresh=store.load(case['id']);fc=store.candidate(fresh,c['id']);fc['list_preview_hash']=row_hash;fc['list_preview_at']=list_read_at;store.save(fresh)
+            from .logbook import log
+            log('action',type='own_send_row',platform=P.platform,case_id=case['id'],candidate_id=c['id'],actor='executor',reason=sorted(reasons))
+            case=store.load(case['id']);continue
         reasons=idle_open_filter(c,reasons,keep=delivery_due)  # 12-08：打开后什么都没变的会话按次数退避
         if not reasons:continue
         if _read_only_skip(reasons,job['params'].get('read_only'),P.writes_enabled,recovery=job['params'].get('recovery_round')):continue
@@ -1377,7 +1419,7 @@ async def sync_and_follow(manager,job,session,case):
                 await _release_selection(P,session,row['chat_id']);continue
             case=store.load(case['id']);c=store.candidate(case,c['id'])
             if origin=='admin_manual':
-                c['list_preview_hash']=row_hash;store.save(case)
+                c['list_preview_hash']=row_hash;c['list_preview_at']=list_read_at;store.save(case)
                 await _release_selection(P,session,row['chat_id']);continue
         if any(m['direction']=='unknown' and m['text'] and not m.get('platform_control') for m in snap['messages']):
             from .decision_runtime import hold
@@ -1419,7 +1461,7 @@ async def sync_and_follow(manager,job,session,case):
             fresh=store.load(case['id']);sync_snapshot(store,fresh,store.candidate(fresh,c['id']),snap,platform=P.platform)
             await capture(manager,job,session,case['id'],c['id'],snap)
         latest=store.load(case['id']);fresh=store.candidate(latest,c['id'])
-        fresh['list_preview_hash']=row_hash
+        fresh['list_preview_hash']=row_hash;fresh['list_preview_at']=list_read_at
         # 只读轮不能发消息，打开没结果不算数。
         idle=0 if job['params'].get('read_only') else note_open_outcome(fresh,opened_as,reasons)
         store.save(latest)

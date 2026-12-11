@@ -146,3 +146,19 @@ def test_repeated_opens_of_one_conversation_are_reported_12_09(env):
     assert any(f['name'] == '同一会话反复打开' and f['level'] == 'medium' for f in r['behaviour']['flags'])
     text = pr.render_markdown(r)
     assert '共打开 11 次，同一会话最多 7 次，没有结果的打开 3 次' in text and '追聊到期 7' in text and '第一次操作 10:00' in text and '张三丰' not in text
+
+
+def test_chase_burst_and_repeated_chase_text_are_reported_12_11(env):
+    # 12-11 猎聘现场：38 条主动追聊同一句，11:02–11:15 连发 13 条，日报看不出来。
+    manager, _b, lp = env
+    case = manager.cases.load(lp['id']);p = next(iter(case['candidates'].values()))
+    for i in range(16):
+        p['outbox'].append({'id': f'n{i}', 'intent': 'follow_up', 'status': 'sent', 'text': '同一句追聊', 'claimed_at': at(11, 2 + i), 'sent_at': at(11, 2 + i), 'decision': {'nudge': True}})
+    p['outbox'].append({'id': 'r1', 'intent': 'follow_up', 'status': 'sent', 'text': '回复来信', 'claimed_at': at(14, 0), 'sent_at': at(14, 0), 'decision': {}})
+    manager.cases.save(case)
+    r = pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'liepin', now=at(22, 0))
+    m = r['behaviour']['metrics']
+    assert (m['chases'], m['chase_peak_hour'], m['same_chase_max']) == (16, 16, 16)
+    names = {f['name']: f['level'] for f in r['behaviour']['flags']}
+    assert names['主动追聊集中发送'] == 'medium' and names['同一句追聊重复'] == 'low'
+    assert '主动追聊 16 条，1 小时内最多 16 条，同一句最多重复 16 次' in pr.render_markdown(r)

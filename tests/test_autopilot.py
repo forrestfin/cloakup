@@ -927,3 +927,57 @@ def test_counted_unread_is_only_a_set_of_rows_and_never_logged_12_10():
     assert ap.counted_unread({'rows': 3}) is None and ap.counted_unread(None) is None and ap.counted_unread({'counted': []}) == frozenset()
     assert 'counted' not in ap.unread_probe({'rows': 2, 'unread': 2, 'classes': {'badge|span|1': 1}, 'counted': ['1-0']})
     assert "getAttribute('data-id')" in boss_chat.UNREAD_PROBE_JS and 'counted' in boss_chat.UNREAD_PROBE_JS
+
+
+def test_own_send_row_skips_reopening_for_our_own_last_message_12_11():
+    # 12-11 猎聘现场：追聊过的约 30 个会话十几到四十分钟后又因“列表摘要变化”各打开一次，行上显示的是我方刚发的那条。
+    import cloakup.autopilot as A
+    text = '您好，想再确认一下您是否愿意了解这个机会'
+    p = {'list_preview_at': 100.0, 'inbox': [{'observed_at': 50}], 'outbox': [{'status': 'sent', 'sent_at': 150.0, 'text': text}]}
+    row = {'chat_id': 'x', 'text': '候选人\n您好，想再确认一下您是否…\n[已送达]'}
+    assert A.own_send_row(p, row, ['列表摘要变化'])
+    assert A.own_send_row(p, row, ['列表摘要变化', '新未读'], frozenset())            # BOSS 空角标：没有数字
+    assert not A.own_send_row(p, row, ['列表摘要变化', '新未读'], frozenset({'x'}))   # 角标有数字：真有来信
+    assert not A.own_send_row(p, row, ['列表摘要变化', '新未读'])                     # 读不出角标：照常打开
+    assert not A.own_send_row(p, row, ['列表摘要变化', '来信待处理'])
+    assert not A.own_send_row(p, {'chat_id': 'x', 'text': '好的，我考虑一下'}, ['列表摘要变化'])  # 行上是别的话
+    assert not A.own_send_row({**p, 'inbox': [{'observed_at': 160}]}, row, ['列表摘要变化'])    # 之后有来信
+    assert not A.own_send_row({**p, 'list_preview_at': 200.0}, row, ['列表摘要变化'])           # 消息早于读列表：是别的变化（如已读）
+    assert not A.own_send_row({k: v for k, v in p.items() if k != 'list_preview_at'}, row, ['列表摘要变化'])  # 旧记录没有时刻
+
+
+def test_dispatch_holds_a_nudge_when_the_account_chase_pace_says_no_12_11(monkeypatch):
+    # 12-11 猎聘现场：一分钟一条追聊。发送前再查一次账号级节奏，不允许就不发、不占位。
+    import asyncio
+    import cloakup.autopilot as A
+    import cloakup.followup as F
+    monkeypatch.setattr(F, 'evaluate', lambda case, person, now=None, platform='boss': {'due': True, 'anchor': 'initial', 'attempts': 0, 'variants': ['remind_resume']})
+    monkeypatch.setattr(A, 'chase_pace_now', lambda store, platform, now=None: {'allowed': False, 'why': 'gap', 'next_at': 1.0})
+    rendered = []
+    monkeypatch.setattr(F, 'render', lambda *a: rendered.append(a) or ('x', None))
+    logs = []
+    monkeypatch.setattr('cloakup.logbook.log', lambda *a, **k: logs.append(k))
+    monkeypatch.setattr(A, 'adapter_of', lambda session: type('P', (), {'environment_id': None})())
+    monkeypatch.setattr(A, '_env_kw', lambda env: {})
+    monkeypatch.setattr('cloakup.decision_runtime.reply_target', lambda c, platform: None)
+    monkeypatch.setattr('cloakup.decision_runtime.effective_answer', lambda case, c: {'action': 'none'})
+    case = {'id': 'k', 'platform': 'liepin', 'execution': {}, 'autonomy': {'max_messages_per_candidate_day': 6}}
+    cand = {'id': 'c', 'inbox': [], 'outbox': [], 'status': 'waiting_reply'}
+    manager = type('M', (), {'cases': object()})()
+    step = {'action': 'send', 'intent': 'follow_up', 'nudge': True, 'nudge_variant': 'remind_resume', 'labels': []}
+    asyncio.run(A.dispatch_reply(manager, {}, object(), case, cand, {}, step))
+    assert not rendered and cand['outbox'] == [] and logs[-1]['type'] == 'nudge_paced' and logs[-1]['reason'] == 'gap'
+
+
+def test_chase_pace_now_reads_jobs_only_when_the_platform_is_limited_12_11(monkeypatch):
+    import cloakup.autopilot as A
+    import cloakup.followup as F
+    class Store:
+        calls = 0
+        def list(self):
+            Store.calls += 1
+            return []
+    monkeypatch.setattr(F, 'CHASE_LIMITS', None)
+    assert A.chase_pace_now(Store(), 'liepin')['allowed'] and Store.calls == 0
+    monkeypatch.setattr(F, 'CHASE_LIMITS', {'liepin': (4, 20)})
+    assert A.chase_pace_now(Store(), 'liepin')['allowed'] and Store.calls == 1

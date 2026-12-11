@@ -40,6 +40,42 @@ def positive_resume_at(person,incoming,last):
  return at+2*3600*(0.85+0.3*stable_fraction('positive_resume',person.get('id'),incoming['external_id']))
 
 
+# 12-11 管理员（设计 docs/superpowers/specs/2026-12-11-followup-pacing-design.md）：猎聘当天 38 条主动追聊同一句、约一分钟一条连续发出。
+# 上面的底线按人算，账号层面另设：每小时、每天最多几条（按平台各数各的），两条之间至少隔 CHASE_GAP 秒（稳定随机）；每天的数再乘 CHASE_DAY_SPREAD。
+# 只管主动追聊（发件记录 decision.nudge），回复来信、简历致谢、同意接收简历不受影响。只能改得更严；测试默认关掉（tests/conftest.py）。
+CHASE_LIMITS={'boss':(3,10),'liepin':(4,20)}   # 平台 → (每小时, 每天)
+CHASE_GAP=(360,900)
+CHASE_DAY_SPREAD=(0.85,1.0)
+
+
+def chase_times(cases,platform):
+ """该平台各岗位里主动追聊占位的时刻（只看本机发件记录，近两天）。"""
+ since=time.time()-2*86400
+ return sorted(m['claimed_at'] for case in cases if (case.get('platform') or 'boss')==platform for c in (case.get('candidates') or {}).values()
+               for m in c.get('outbox') or [] if (m.get('decision') or {}).get('nudge') and isinstance(m.get('claimed_at'),(int,float)) and m['claimed_at']>=since
+               and m.get('status') in ('sending','sent','delivery_unknown'))
+
+
+def chase_pace(times,platform,now=None):
+ """账号级追聊节奏：返回 {'allowed','why','next_at'}。why 为 hour_cap／day_cap／gap；没有设置的平台不限。"""
+ from .autonomy import day_key
+ from .pacing import stable_fraction
+ now=time.time() if now is None else now;limits_=(CHASE_LIMITS or {}).get(platform)
+ if not limits_:return {'allowed':True,'why':None,'next_at':None}
+ per_hour,per_day=limits_
+ if CHASE_DAY_SPREAD:
+  low,high=CHASE_DAY_SPREAD;per_day=max(1,min(per_day,round(per_day*(low+(high-low)*stable_fraction('chase_volume',platform,day_key(now))))))
+ today=[t for t in times if day_key(t)==day_key(now)]
+ if len(today)>=per_day:return {'allowed':False,'why':'day_cap','next_at':None}
+ hour=sorted(t for t in times if now-3600<t<=now)
+ if len(hour)>=per_hour:return {'allowed':False,'why':'hour_cap','next_at':hour[-per_hour]+3600}
+ last=max([t for t in times if t<=now] or [0])
+ if last and CHASE_GAP:
+  low,high=CHASE_GAP;gap=low+(high-low)*stable_fraction('chase_gap',platform,last)
+  if now<last+gap:return {'allowed':False,'why':'gap','next_at':last+gap}
+ return {'allowed':True,'why':None,'next_at':None}
+
+
 # 11-30 管理员：近一周没有沟通（最后一条收发消息超过 7 天）的候选人不再去扫描：追聊到时已过 7 天就放弃这次追聊，
 # 不再滚动查找、不再打开会话核对；对方再来消息时会话回到列表顶部、标未读，照常处理。
 STALE_CONTACT_DAYS=7
@@ -128,6 +164,11 @@ def _evaluate(case,person,now=None,platform:str='boss'):
   if answer['action']=='answer' and prior and prior[-1]['text']!=answer['text'] and not any(m.get('decision',{}).get('nudge_correction_hash')==fingerprint for m in attempts):variants.append('clarify_previous')
  return {**state,'state':'due','due':True,'variants':variants}
 
+# 12-11 管理员确认原文：从没回复过的人那一次追聊在三句里按候选人稳定选一句（原来只有第一句，当天 38 条一字不差）。
+INITIAL_NUDGE_TEXTS=('您好，想再确认一下您是否愿意了解这个机会；有兴趣的话方便时发份简历即可，暂时不考虑也没关系。',
+                     '您好，前几天给您打过招呼，不知道您对这个机会是否感兴趣？方便的话发份简历给我，不合适也没关系。',
+                     '您好，这个职位还在招人，如果您有意向，方便时发一份简历就好；暂时没有换工作的打算也完全理解。')
+
 def render(case,person,variant,state):
  if variant not in state['variants']:raise ValueError('追聊动作不在当前允许范围')
  if variant=='clarify_previous':
@@ -138,7 +179,8 @@ def render(case,person,variant,state):
   return '补充回复您之前的问题：'+answer['text'],correction_key(answer)
  # 不再轮换“联系方式可以之后再交流”这类话术：对方没问过联系方式时读起来不对题。
  if state['anchor']=='initial':
-  return '您好，想再确认一下您是否愿意了解这个机会；有兴趣的话方便时发份简历即可，暂时不考虑也没关系。',None
+  from .pacing import stable_fraction
+  return INITIAL_NUDGE_TEXTS[int(stable_fraction('nudge_text',person.get('id'),case.get('id'))*len(INITIAL_NUDGE_TEXTS))],None
  texts=['您好，方便时发一份最新版简历吗？我先了解您的经历，再和您进一步沟通。',
         '最后跟进一次，若您仍有兴趣，方便时发份简历即可；暂时不考虑也没关系，后续我就不再主动打扰。']
  return texts[min(state['attempts'],1)],None

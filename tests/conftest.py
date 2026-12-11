@@ -30,6 +30,8 @@ def _pinned_limits(request, monkeypatch):
     # 12-11：状态快照没变化就沿用上一份、两次重算至少隔约 10 秒（workbench.SNAPSHOT_REUSE）另有用例；默认关掉，用例改完数据马上能读到新状态。
     monkeypatch.setattr('cloakup.workbench.SNAPSHOT_REUSE', False, raising=False)
     if request.node.get_closest_marker('real_limits'):return
+    # 12-11：主动追聊的账号级节奏（followup.CHASE_LIMITS／CHASE_GAP）另有用例；其他用例一轮里会连发多条追聊，这里不限。
+    monkeypatch.setattr('cloakup.followup.CHASE_LIMITS', None)
     from cloakup import autopilot
     monkeypatch.setattr(autopilot, 'FIRST_CONTACT_REVIEWS_PER_BATCH', (autopilot.FIRST_CONTACT_REVIEWS_PER_BATCH[1],) * 2)
     # 有级别的平台（猎聘）每批审阅份数在 1 到当前级别的每批上限之间抽（12-02 第 3b 批）；同样固定取上限。

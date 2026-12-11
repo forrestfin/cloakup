@@ -57,8 +57,9 @@ def test_no_unknown_receipt_spam_or_night_nudge_even_if_config_allows_it():
  c,p=setup();p['resumes']=['file'];assert evaluate(c,p,NOW)['state']=='closed'
 
 def test_follow_up_text_fits_the_conversation():
+ from cloakup.followup import INITIAL_NUDGE_TEXTS
  c,p=setup();s=evaluate(c,p,NOW);text,_=render(c,p,'remind_resume',s)
- assert '简历' in text and '不考虑也没关系' in text and '联系方式' not in text
+ assert text in INITIAL_NUDGE_TEXTS and '联系方式' not in text
  inbox=[{'external_id':'r1','text':'在的','observed_at':NOW-400*HOUR}]
  c,p=setup(age=300,inbox=inbox);s=evaluate(c,p,NOW)
  text,_=render(c,p,'remind_resume',s);assert '最新版简历' in text
@@ -129,3 +130,57 @@ def test_admin_on_behalf_first_contact_is_a_nudge_anchor_like_an_automated_one()
  c,p=setup(age=71);p['outbox'][0]['approval_actor']='admin_on_behalf';assert not evaluate(c,p,NOW)['due']
  c,p=setup(status='delivered',age=30);p['outbox'][0]['approval_actor']='admin_on_behalf';assert evaluate(c,p,NOW)['state']=='waiting_read'
  c,p=setup(age=94);p['outbox'][0]['approval_actor']='admin';assert evaluate(c,p,NOW)['state']=='no_verified_send'
+
+
+def test_initial_nudge_text_rotates_stably_per_candidate_12_11():
+ # 12-11 猎聘现场：38 条主动追聊一字不差。三句里按候选人稳定选一句；都要简历、都不含联系方式，也都给对方台阶。
+ from cloakup.followup import INITIAL_NUDGE_TEXTS
+ from cloakup.contact_filter import find
+ assert len(INITIAL_NUDGE_TEXTS)==3 and all('简历' in t and not find(t) for t in INITIAL_NUDGE_TEXTS)
+ seen=set()
+ for i in range(30):
+  c,p=setup(pid='p%d'%i);c['id']='case';s=evaluate(c,p,NOW)
+  first,_=render(c,p,'remind_resume',s);again,_=render(c,p,'remind_resume',s)
+  assert first==again;seen.add(first)
+ assert seen==set(INITIAL_NUDGE_TEXTS)
+
+
+@pytest.mark.real_limits
+def test_chase_pace_caps_hour_day_and_spacing_per_platform_12_11(monkeypatch):
+ # 12-11 猎聘现场：11:02–11:15 连发 13 条追聊。账号级：每小时、每天上限，两条之间至少 6–15 分钟。
+ import cloakup.followup as F
+ monkeypatch.setattr(F,'CHASE_DAY_SPREAD',None)
+ assert F.chase_pace([],'liepin',NOW)['allowed']
+ r=F.chase_pace([NOW-60],'liepin',NOW);assert not r['allowed'] and r['why']=='gap' and NOW-60+360<=r['next_at']<=NOW-60+900
+ assert F.chase_pace([NOW-901],'liepin',NOW)['allowed']
+ hour=[NOW-3500,NOW-2700,NOW-1800,NOW-950]
+ r=F.chase_pace(hour,'liepin',NOW);assert r['why']=='hour_cap' and r['next_at']==NOW-3500+3600
+ assert F.chase_pace(hour[:3],'liepin',NOW)['allowed']
+ assert F.chase_pace(hour[:3],'boss',NOW)['why']=='hour_cap'  # BOSS 每小时 3 条
+ day=[NOW-HOUR*k for k in range(2,22)]  # 当天 20 条（NOW 是 10 点，往前推到前一天的也不算今天）
+ today=[t for t in day if datetime.fromtimestamp(t,ZoneInfo('Asia/Shanghai')).date()==datetime.fromtimestamp(NOW,ZoneInfo('Asia/Shanghai')).date()]
+ assert F.chase_pace(today,'liepin',NOW)['allowed']==(len(today)<20)
+ many=[NOW-1000-i for i in range(10)];monkeypatch.setattr(F,'CHASE_LIMITS',{'boss':(99,10)})
+ assert F.chase_pace(many,'boss',NOW)['why']=='day_cap'
+ assert F.chase_pace(many,'other',NOW)['allowed']  # 没有设置的平台不限
+
+
+@pytest.mark.real_limits
+def test_chase_daily_cap_takes_85_to_100_percent_stably_12_11():
+ import cloakup.followup as F
+ caps=set()
+ for d in range(40):
+  at=NOW+d*86400;n=0
+  while F.chase_pace([at-HOUR*5-k for k in range(n)],'liepin',at)['why']!='day_cap' and n<30:n+=1
+  caps.add(n)
+ assert caps<=set(range(17,21)) and len(caps)>1
+
+
+def test_chase_times_only_counts_nudges_on_the_platform_12_11():
+ from cloakup.followup import chase_times
+ import time
+ now=time.time()
+ m=lambda nudge,status='sent',at=now-60:{'status':status,'claimed_at':at,'decision':{'nudge':True} if nudge else {}}
+ cases=[{'platform':'liepin','candidates':{'a':{'outbox':[m(True),m(False),m(True,'aborted'),m(True,at=now-3*86400)]}}},
+        {'candidates':{'b':{'outbox':[m(True)]}}}]
+ assert len(chase_times(cases,'liepin'))==1 and len(chase_times(cases,'boss'))==1
