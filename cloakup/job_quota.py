@@ -10,6 +10,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from . import job_members, outreach_level
+from .account_handover import case_handover_at, handed_over
 from .autonomy import day_key
 from .logbook import log
 from .pacing import stable_fraction
@@ -107,7 +108,7 @@ def _admin_sent(m:dict)->bool:
 
 def attempted_on(m:dict,day:str,intent:str|None=None)->bool:
     """这条消息是否算作 day 当天的一次占位。"""
-    if intent and m.get('intent')!=intent:return False
+    if handed_over(m) or intent and m.get('intent')!=intent:return False
     if m.get('abort_reason'):return False  # 点发送前中止，一定没发出
     if m.get('claimed_at'):return day_key(m['claimed_at'])==day
     if _admin_sent(m):return day_key(m['sent_at'])==day
@@ -124,7 +125,7 @@ def hour_attempts(store,now:float,*,platform:str|None=None)->int:
     platform：只数这个平台的岗位（12-02 猎聘第 3b 批：各平台账号各算各的小时）。"""
     start,end=hour_bounds(now);local=datetime.fromtimestamp(start,HOUR_TZ);prefix=local.strftime('%Y-%m-%d %H:')
     def counted(m):
-        if m.get('intent')!='first_contact' or m.get('abort_reason'):return False
+        if handed_over(m) or m.get('intent')!='first_contact' or m.get('abort_reason'):return False
         if m.get('claimed_at'):return start<=m['claimed_at']<end
         if _admin_sent(m):return start<=m['sent_at']<end
         return m.get('origin')=='external_observed' and str(m.get('receipt',{}).get('platform_time','')).startswith(prefix)
@@ -135,7 +136,7 @@ def latest_attempt_at(store,*,platform:str|None=None)->float|None:
     """账号最近一次首聊占位时间（含送达未知；点发送前中止的不算）；批次间隔以它为锚，存在岗位记录里，换运行记录也不丢。
     platform：只看这个平台的岗位（另一个平台刚占位不推迟这个平台的下一批）。"""
     return max((m['claimed_at'] for case in store.list() if _on(case,platform) for c in case['candidates'].values() for m in c['outbox']
-                if m.get('intent')=='first_contact' and not m.get('abort_reason') and isinstance(m.get('claimed_at'),(int,float))),default=None)
+                if not handed_over(m) and m.get('intent')=='first_contact' and not m.get('abort_reason') and isinstance(m.get('claimed_at'),(int,float))),default=None)
 
 
 def window_hours(schedule,now:float)->float:
@@ -253,7 +254,7 @@ def views_by_case(store,case_ids:list[str]|None,day:str,*,platform:str|None=None
     for case in store.list():
         if case_ids is not None and case['id'] not in views:continue
         if not _on(case,platform):continue
-        views[case['id']]=views.get(case['id'],0)+sum(isinstance(c.get('profile_reviewed_at'),(int,float)) and day_key(c['profile_reviewed_at'])==day for c in case['candidates'].values())
+        views[case['id']]=views.get(case['id'],0)+sum(isinstance(c.get('profile_reviewed_at'),(int,float)) and day_key(c['profile_reviewed_at'])==day and c['profile_reviewed_at']>=(case_handover_at(case) or 0) for c in case['candidates'].values())
     return views
 
 

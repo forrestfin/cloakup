@@ -1603,3 +1603,89 @@ def test_reconcile_does_not_rewrite_unchanged_todos_12_11(tmp_path):
     r={'id':'a'*32,'status':'waiting','interaction':{'kind':'browser_access','reason':'login','prompt':'请登录'}}
     assert s.reconcile([r],[]);before=db.change_mark()
     assert s.reconcile([r],[]) and db.change_mark()==before
+
+
+def test_handover_todos_open_and_close_with_state_12_12(tmp_path,liepin_adapter):
+    # 12-12 账号交接：重新绑定（每岗位）、登录新账号、放弃的简历、交接没完成四种待办随交接记录与岗位状态出现和关闭。
+    db=Database(tmp_path);s=AttentionStore(db)
+    db.put('account_task','t1',{'id':'t1','environment_id':'liepin:default','status':'paused','case_ids':['c'*32]});db.put('account_task','t2',{'id':'t2','environment_id':'boss:default','status':'paused','case_ids':['b'*32]})
+    lp={'id':'c'*32,'platform':'liepin','job':{'label':'测试职位A'},'needs_rebind':True,'candidates':{'x':{'id':'x','inbox':[],'outbox':[]},'p':{'id':'p','inbox':[],'outbox':[],'profile':{'display_name':'王某某'}}}}
+    boss={'id':'b'*32,'platform':'boss','job':{'label':'测试职位B'},'needs_rebind':True,'candidates':{}}
+    def put(rid,**kw):
+        db.put('account_handover',rid,{'id':rid,'platform':'liepin','state':'waiting_login','abandoned_resumes':[],'error':None,**kw});db.put('account_handover_current','liepin',{'id':rid})
+    def live(*cases):return [t for t in s.reconcile([],list(cases or (lp,boss))) if t['kind'].startswith('account_') and t['status']!='resolved']
+    put('h1',abandoned_resumes=[['c'*32,'p']])
+    todos=live()
+    rebind={t['case_id']:t for t in todos if t['kind']=='account_rebind'}
+    assert set(rebind)=={lp['id'],boss['id']} and not any(t['manual_close'] for t in rebind.values())
+    assert '在岗位页重新选择猎聘职位' in rebind[lp['id']]['detail'] and '测试职位A' in rebind[lp['id']]['title'] and rebind[lp['id']]['title'].startswith('【猎聘】')
+    assert '在岗位页点重新绑定' in rebind[boss['id']]['detail']
+    [login]=[t for t in todos if t['kind']=='account_handover_login']
+    assert login['platform']=='liepin' and not login['manual_close'] and login['title'].startswith('【猎聘】')
+    for part in ('登录','读一次职位列表','重新绑定','验收','发布','恢复任务','不会自动恢复'):assert part in login['detail'],part
+    [resumes]=[t for t in todos if t['kind']=='account_handover_resumes']
+    assert resumes['manual_close'] and '测试职位A' in resumes['detail'] and '编号 2' in resumes['detail'] and '王某某' not in str(resumes)
+    assert not [t for t in todos if t['kind']=='account_handover_failed']
+    # 登录通过：登录待办关；重新绑定待办留到各岗位绑定为止。
+    put('h1',state='done',abandoned_resumes=[['c'*32,'p']])
+    assert sorted(t['kind'] for t in live())==['account_handover_resumes','account_rebind','account_rebind']
+    lp.pop('needs_rebind')
+    assert [t['case_id'] for t in live() if t['kind']=='account_rebind']==[boss['id']]
+    # 写库中途出错（archived 带 error）：交接卡住待办，只随状态解除自动关闭（终审 M-6：手动关了就没人知道平台一直被挡着）。
+    put('h2',state='archived',error='清理与标记中途出错（OSError: x），快照已保存，服务重启后会按快照接着完成。')
+    [stuck]=[t for t in live() if t['kind']=='account_handover_stuck']
+    assert not stuck['manual_close'] and '清理与标记中途出错' in stuck['detail'] and '需要' in stuck['detail']
+    with pytest.raises(ValueError,match='自动解除'):s.update(stuck['id'],{'status':'resolved','note':'已看过'})
+    assert not [t for t in live() if t['kind']=='account_handover_failed']
+    assert not [t for t in live() if t['kind']=='account_handover_resumes']   # 指针换到新记录：上一次的简历待办关闭
+    put('h3',state='aborted',error='等了 10 分钟，猎聘浏览器仍被运行占用，没有改动登录资料和数据；任务保持暂停。')
+    [failed]=[t for t in live() if t['kind']=='account_handover_failed']
+    assert failed['manual_close'] and '浏览器仍被运行占用' in failed['detail'] and '重新发起交接' in failed['detail']   # 中止的可写说明关闭
+    assert not [t for t in live() if t['kind']=='account_handover_stuck']
+    # 回滚改回了登录资料目录、恢复记录没完成（终审 I-4）：同样是卡住待办，回滚完成后自动关闭。
+    put('h5',state='waiting_login',step='rollback_dirs',error='回滚恢复记录中途出错（RuntimeError: x）')
+    [stuck]=[t for t in live() if t['kind']=='account_handover_stuck']
+    assert not stuck['manual_close'] and '回滚' in stuck['title']+stuck['detail'] and not [t for t in live() if t['kind']=='account_handover_login']
+    put('h5',state='rolled_back',step='rolled_back')
+    assert not [t for t in live() if t['kind']=='account_handover_stuck']
+    put('h4',state='preparing')
+    assert not [t for t in live() if t['kind'] in ('account_handover_failed','account_handover_stuck')]
+
+
+def test_candidate_todos_disappear_for_handed_over_people_12_12(tmp_path):
+    # 12-12 账号交接：旧账号的发件（handed_over）和还没在新账号出现的旧候选人，不再生成回执不明、待回复、简历未能归档、会话打不开等待办；
+    # 同一个人在新账号来信后，新发件照常有待办。
+    import time
+    def case(handed):
+        now=time.time();mark={'account_handover':{'at':now-60,'id':'h1'}} if handed else {}
+        old={'id':'old','status':'delivery_unknown','claimed_at':now-25*3600,**({'handed_over':True} if handed else {})}
+        conv={'chat_id':'12-0'}
+        one={'id':'one','status':'waiting_reply','inbox':[{'external_id':'q1','text':'社保怎么缴纳？'}],'outbox':[dict(old)],'profile':{'display_name':'候选人 1'},
+             'resume_archives':{'platform-message:m1':{'status':'failed','error':'未取得唯一PDF原文件','at':1}},
+             **({'handed_over_conversation':conv} if handed else {'conversation':conv}),**mark}
+        return {'id':'c'*32,'job':{'label':'岗位'},'faq':[],'candidates':{'one':one},'deferred_chat_ids':['12-0'],'deferred_chat_since':{'12-0':now-25*3600},'missing_chat_ids':['12-0'],
+                **({'account_handover':{'at':now-60,'id':'h1'}} if handed else {})}
+    kinds=lambda c,root:sorted(t['kind'] for t in AttentionStore(Database(tmp_path/root)).reconcile([],[c]))
+    assert kinds(case(False),'a')==['delivery_unconfirmed','isolated_chat','missing_chat','question','resume_archive']
+    assert kinds(case(True),'b')==[]
+    back=case(True);person=back['candidates']['one']
+    person['conversation']={'chat_id':'new-1'};person['outbox'].append({'id':'new','status':'delivery_unknown','claimed_at':time.time()-25*3600})
+    todos=[t for t in AttentionStore(Database(tmp_path/'c')).reconcile([],[back]) if t['kind']=='delivery_unconfirmed']
+    assert [t['message_id'] for t in todos]==['new']
+
+
+def test_old_questions_and_archive_failures_stay_closed_when_the_person_writes_in_again_12_12(tmp_path):
+    # 12-12 账号交接：旧候选人在新账号来信（有了新会话）后，交接前的来信问题和简历归档失败不再出待办；交接后的新来信、新失败照常出。
+    import time
+    now=time.time();at=now-3600
+    person={'id':'one','status':'replied','profile':{'display_name':'候选人 1'},'account_handover':{'at':at,'id':'h1'},'conversation':{'chat_id':'new-1'},
+            'inbox':[{'external_id':'q-old','text':'社保怎么缴纳？','observed_at':at-60}],'outbox':[],
+            'resume_archives':{'platform-message:old':{'status':'failed','error':'未取得唯一PDF原文件','at':at-60}}}
+    case={'id':'c'*32,'job':{'label':'岗位'},'faq':[],'candidates':{'one':person},'account_handover':{'at':at,'id':'h1'}}
+    s=AttentionStore(Database(tmp_path))
+    def live():return sorted((t['kind'],t.get('reply_id') or t['id']) for t in s.reconcile([],[case]) if t['status']!='resolved' and t['kind'] in ('question','resume_archive'))
+    assert live()==[]
+    person['inbox'].append({'external_id':'q-new','text':'公积金怎么缴纳？','observed_at':now})
+    person['resume_archives']['platform-message:new']={'status':'failed','error':'未取得唯一PDF原文件','at':now}
+    kinds=live()
+    assert ('question','q-new') in kinds and [k for k,_ in kinds].count('resume_archive')==1 and ('question','q-old') not in kinds

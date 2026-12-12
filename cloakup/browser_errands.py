@@ -550,7 +550,9 @@ async def _run_one(manager, job, session, record, actor):
         manager.event(job, 'step', '浏览器代办暂缓：' + label(record) + '（' + str(exc)[:60] + '）；已放回排队，预算恢复后执行器在安全点重做，不需要处理')
         return None
     except Exception as exc:
-        if platform_of(record) != 'boss':return await _platform_failed(manager, job, session, record, actor, exc)
+        if platform_of(record) != 'boss':
+            try:return await _platform_failed(manager, job, session, record, actor, exc)
+            finally:_after_rebind(manager, record)
         page = exc if isinstance(exc, SourcingError) and str(exc) in (boss_jobs.LOGIN, boss_jobs.CHALLENGE) else None
         if page is None and record['kind'] == 'job_bind':page = await _page_problem(session)
         error = str(page or exc)[:300] or type(exc).__name__
@@ -560,10 +562,18 @@ async def _run_one(manager, job, session, record, actor):
         await _to_chat(session)
         return record
     _finish(manager, record, 'done', actor=actor, result=result)
+    _after_rebind(manager, record)
     manager.event(job, 'step', '浏览器代办已完成：' + label(record) + '；' + summary)
     if isinstance(result, dict) and result.get('must_have_drafts'):
         manager.event(job, 'step', DRAFTS_READY.format(n=result['must_have_drafts'], platform=PLATFORM_NAMES.get(platform_of(record), platform_of(record))))
     return record
+
+
+def _after_rebind(manager, record):
+    """12-12 账号交接 §5.8：这条绑定代办在交接后重新绑定了职位（读 JD 之后、不论成败）：全部岗位都绑好时系统自动验收发布，不恢复任务。
+    放在代办做完之后，免得验收草案取的是读 JD 之前的岗位快照、发布时又因岗位事实变了被拒。"""
+    hook = getattr(manager, 'maybe_handover_release', None)
+    if record.get('handover_rebound') and callable(hook):hook(platform_of(record))
 
 
 async def _run_platform(manager, session, record):
@@ -588,8 +598,12 @@ async def _run_platform(manager, session, record):
     taken = _bound(manager, platform).get(record['encrypt_id'])
     if taken and taken['id'] != case['id']:raise SourcingError('职位已绑定到另一个岗位，未重复绑定')
     case['platform_job'] = {'platform': platform, 'encrypt_id': job['encrypt_id'], 'title': job['title'], 'city': job.get('city', ''), 'bound_at': time.time(), 'errand_id': record['id']}
+    rebound = case.pop('needs_rebind', None)  # 12-12 账号交接 §5.8：交接后在新账号里重新绑定（经 CaseStore.save 换版本号，执行器的 needs_rebind 门槛随之失效）
     manager.cases.save(case)
     log('state', type='browser_errand', step='platform_job_bound', errand_id=record['id'], case_id=case['id'], platform=platform, actor='admin', reason='管理员登记的职位绑定')
+    if rebound:
+        log('state', type='account_handover', step='rebind', platform=platform, case_id=case['id'], errand_id=record['id'], actor='admin', reason='admin_rebind')
+        record['handover_rebound'] = True  # 这条代办做完（含读 JD）后由 _run_one 看要不要发起交接后的自动验收发布（_after_rebind）
     record['platform_job_bound'] = True  # 之后读 JD 遇到页面级问题时，失败原因写明职位已绑定（_platform_failed）
     summary = '岗位「' + str(case.get('job', {}).get('label') or case['id'][:8]) + '」已绑定职位「' + job['title'] + '」'
     jd = await _read_jd(manager, session, case, record)

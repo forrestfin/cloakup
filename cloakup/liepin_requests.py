@@ -16,6 +16,7 @@ import time
 import uuid
 
 from . import liepin_chat
+from .account_handover import handed_over, lease_key
 from .account_execution import case_env_kw
 from .action_gateway import ActionBlocked, ActionLedger
 from .liepin_selectors import inject, selector
@@ -101,7 +102,7 @@ def available(case, person, observed):
     from .autonomy import day_key, intent_labels
     if set(intent_labels(person['inbox'][-1]['text'])) & {'decline', 'later'}:return {}
     # 与 boss_requests 同类上限（每位候选人每天的发送与平台申请合计），按本平台的记录计。
-    count = sum(1 for m in person.get('outbox', []) if m.get('claimed_at') and day_key(m['claimed_at']) == day_key()) + sum(1 for a in person.get('platform_actions', []) if a.get('at') and day_key(a['at']) == day_key())
+    count = sum(1 for m in person.get('outbox', []) if m.get('claimed_at') and not handed_over(m) and day_key(m['claimed_at']) == day_key()) + sum(1 for a in person.get('platform_actions', []) if a.get('at') and day_key(a['at']) == day_key())
     if count >= case.get('autonomy', {}).get('max_messages_per_candidate_day', 6):return {}
     # 本会话有过申请记录（含等管理员点击）就不再给；过期的不算。
     if any(a.get('kind') in KINDS and a.get('status') not in ('expired', 'not_executed', 'superseded') for a in person.get('platform_actions', [])):return {}
@@ -121,7 +122,7 @@ async def execute(manager, job, session, case, person, kind):
     reconcile(manager.cases, fresh, person, controls)
     if kind not in available(fresh, person, controls):return 'not_available'
     ledger = ActionLedger(manager.cases.db)
-    try:op = ledger.claim(task_id='case:' + case['id'], resource='candidate:' + person['id'] + ':platform-request', capability=kind, identity=kind, run_id=job['id'], expectation={'case_id': case['id'], 'candidate_id': person['id'], 'admin_manual': True})
+    try:op = ledger.claim(task_id='case:' + case['id'], resource='candidate:' + lease_key(person) + ':platform-request', capability=kind, identity=kind, run_id=job['id'], expectation={'case_id': case['id'], 'candidate_id': person['id'], 'admin_manual': True})
     except ActionBlocked:return 'blocked'
     reason = '人工阶段：系统不点击，等管理员在猎聘会话里亲手点一次'
     # 占位转为 unknown：执行器结束、服务重启都不会把它当成“没执行”释放；管理员确认、页面线索或过期时才了结。
@@ -156,7 +157,7 @@ async def _execute_auto(manager, job, session, case, person, kind):
     headroom = getattr(session, 'page_budget_headroom', None)
     if headroom and not headroom(1):return 'blocked'
     ledger = ActionLedger(manager.cases.db)
-    try:op = ledger.claim(task_id='case:' + case['id'], resource='candidate:' + person['id'] + ':platform-request', capability=kind, identity=kind, run_id=job['id'], expectation={'case_id': case['id'], 'candidate_id': person['id']})
+    try:op = ledger.claim(task_id='case:' + case['id'], resource='candidate:' + lease_key(person) + ':platform-request', capability=kind, identity=kind, run_id=job['id'], expectation={'case_id': case['id'], 'candidate_id': person['id']})
     except ActionBlocked:return 'blocked'
     action = {'id': uuid.uuid4().hex, 'kind': kind, 'status': 'claimed', 'operation_id': op, 'at': time.time(), 'source': 'auto'}
     person.setdefault('platform_actions', []).append(action)

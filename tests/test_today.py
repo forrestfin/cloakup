@@ -143,6 +143,9 @@ def test_waiting_now_counts_conversations_not_messages(env):
     ([{'state': 'job_not_validated', 'reason': '该岗位验收已失效，只停这个岗位'}] * 2, 'blocked', '受阻'),
     ([{'state': 'planning', 'reason': '等待任务规划完成'}, {'state': 'open'}], 'blocked', '受阻'),
     ([{'state': 'job_not_validated', 'reason': '该岗位验收已失效，只停这个岗位'}, {'state': 'open'}], 'running', '运行中'),
+    # 12-12 账号交接：待重新绑定的岗位与验收失效的岗位一样只停这个岗位。
+    ([{'state': 'needs_rebind', 'reason': '账号已交接，请在新账号里重新绑定职位'}] * 2, 'blocked', '受阻'),
+    ([{'state': 'needs_rebind', 'reason': '账号已交接，请在新账号里重新绑定职位'}, {'state': 'open'}], 'running', '运行中'),
 ])
 def test_status_mapping(env, states, state, label):
     cases = [env.case('岗位%d' % i) for i in range(len(states))]

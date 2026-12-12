@@ -213,3 +213,24 @@ def test_realign_reads_only_the_given_jobs_12_11(setup):
         assert fa.realign_owed_questions(m,case_ids=[c['id']])==1 and loaded[0]==c['id']
     finally:del m.cases.load,m.cases.list
     assert m.cases.load(c['id'])['candidates'][p['id']]['pending_question_id']=='q3'
+
+
+def _handover(m,state):
+    import json
+    from cloakup import account_handover as ah
+    rec={'id':'h1','platform':'boss','state':state,'step':state,'requested_at':1.0,'abandon_resumes':False,'abandoned_resumes':[],'paused_tasks':[],'error':None,'archived_dir':None,'planned_dir':None}
+    if state=='archived':
+        path=m.root/'account_handover'/'h1'/'snapshot.json';path.parent.mkdir(parents=True);path.write_text(json.dumps(ah.snapshot(m,'boss')),encoding='utf-8')
+        rec.update(snapshot_path=str(path),handover_at=2.0)
+    m.db.put('account_handover','h1',rec);m.db.put('account_handover_current','boss',{'id':'h1'})
+
+
+@pytest.mark.parametrize('state,after',[('archived','waiting_login'),('preparing','aborted')])
+def test_resume_open_applies_answers_queued_during_the_handover_12_12(setup,state,after):
+    # 12-12 账号交接 Task 4 审阅：交接期间排队的问答，在服务重启后接着写完（archived）或如实中止（preparing → aborted）时都要应用，不能一直挂着。
+    from cloakup import account_handover as ah
+    m,t,c,p,todo,busy=setup;busy['job']={'id':'run'}
+    record=fa.submit(m,t['id'],body(todo));assert record['status']=='pending'
+    busy['job']=None;_handover(m,state)
+    ah.resume_open(m)
+    assert m.db.get('account_handover','h1')['state']==after and m.db.get('faq_application',record['id'])['status']=='applied'

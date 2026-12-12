@@ -28,6 +28,7 @@ from zoneinfo import ZoneInfo
 
 from . import liepin_chat, liepin_jobs, liepin_readonly
 from .account_execution import ActionBudgetExhausted
+from .account_handover import handed_over
 from .liepin_search import RESUME_PATH, WAIT_READS, _click, _escape, _item, _on, _pause, _read, _res_id, _until
 from .liepin_selectors import (CONTACT_CONTINUE, CONTACT_DIALOG_TITLE, CONTACT_FORBIDDEN, CONTACT_NEVER_CLICK_WORDS, CONTACT_RECOMMEND_TITLE_HEAD, CONTACT_RECOMMEND_TITLE_PART, CONTACT_SENT_TOAST,
                                CONTACT_START, CONTACT_SUBMIT, REGISTRY, inject)
@@ -468,7 +469,8 @@ def settle_setup_holds(store, running_ids, *, cases=None):
 
 def admin_handoffs(case):
     """本岗位交给管理员代点过的首聊记录 [(候选人, 消息)]（带 admin_pending_at；现在可能还在等、已对上转 sent、或已作废 expired）。"""
-    return [(p, m) for p in (case.get('candidates') or {}).values() if not p.get('alias_of') for m in p.get('outbox', []) if m.get('intent') == 'first_contact' and m.get('admin_pending_at')]
+    # 12-12 账号交接：旧账号交出的代点记录（handed_over）不再等、不再作废、不再挡开批，也不再生成代点待办。
+    return [(p, m) for p in (case.get('candidates') or {}).values() if not p.get('alias_of') for m in p.get('outbox', []) if m.get('intent') == 'first_contact' and m.get('admin_pending_at') and not handed_over(m)]
 
 
 def expire_admin_pending(store, now=None, *, cases=None):
@@ -600,8 +602,9 @@ def reference_at(message):
 
 
 def _first_contacts(case):
+    # 12-12 账号交接：旧账号的首聊记录（handed_over）不再与“我发起的”对会话，也不再出“没能对上”待办。
     return [(p, m) for p in (case.get('candidates') or {}).values() if not p.get('alias_of') for m in p.get('outbox', [])
-            if m.get('intent') == 'first_contact' and not m.get('abort_reason') and isinstance(reference_at(m), (int, float))]
+            if m.get('intent') == 'first_contact' and not m.get('abort_reason') and not handed_over(m) and isinstance(reference_at(m), (int, float))]
 
 
 def unreconciled(case, now=None):

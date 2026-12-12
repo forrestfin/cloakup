@@ -161,6 +161,8 @@ class AccountExecution:
         if any(cid in r.get('case_ids',[]) and r['status'] in ('queued','running','failed') for r in self.db.list('planning_request')):return {'allowed':False,'state':'planning','reason':'等待任务规划完成','next_at':None}
         member=next((m for m in self.members(env) if m['status']=='running' and cid in m['case_ids']),None)  # 只在本平台环境的成员里找：别的平台的岗位对本执行器算暂停
         if not member:return {'allowed':False,'state':'paused','reason':'任务已暂停','next_at':None}
+        # 12-12 账号交接：岗位还没在新账号里重新绑定职位，只停这个岗位（与 job_not_validated 相同），任务不暂停，其他岗位照常。
+        if self._needs_rebind(cid,env.split(':',1)[0]):return {'allowed':False,'state':'needs_rebind','reason':'账号已交接，请在新账号里重新绑定职位','next_at':None}
         from .agent_workspace import task_release_exempt,task_platform
         # 12-01 3a 终审 C1：非 BOSS 平台、不豁免发布门槛的在跑成员没绑定发布版本（只读期间启动、打开写入后没重新启动）按发布版本已变化不放行；BOSS 不变。
         if not member.get('release_id') and task_platform(self.db,member['id'])!='boss' and not task_release_exempt(self.db,member['id']):return {'allowed':False,'state':'release_changed','reason':'发布版本已变化，请暂停并恢复任务以绑定新版本','next_at':None}
@@ -178,6 +180,16 @@ class AccountExecution:
         state=boss_window_status(task['config']['schedule'],now)
         if not state['allowed']:return state
         return state
+    def _needs_rebind(self,cid,platform):
+        """岗位带 needs_rebind（账号交接后还没重新绑定职位）。执行器等待时每秒经过这里，岗位文档很大：该平台从没交接过就不读；
+        交接过的按岗位修订号缓存，岗位没改动不重读。"""
+        db=self.db
+        if not hasattr(db,'revision') or not db.revision('account_handover_current',platform):return False
+        rev=db.revision('case',cid);cache=self.__dict__.setdefault('_rebind_cache',{});hit=cache.get(cid)
+        if hit and hit[0]==rev:return hit[1]
+        try:flag=bool(db.get('case',cid).get('needs_rebind'))
+        except (FileNotFoundError,KeyError):flag=False
+        cache[cid]=(rev,flag);return flag
     def _duty(self,env=BOSS_ENV):
         try:return self.db.get(DUTY,env)
         except (FileNotFoundError,KeyError):return {}

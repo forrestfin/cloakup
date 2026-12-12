@@ -1,6 +1,7 @@
 """Once-only native resume/contact requests. All page/contact data stays local."""
 import asyncio,time,uuid,re
 from . import boss_chat
+from .account_handover import handed_over, lease_key, unsettled
 from .boss_selectors import inject
 from .sourcing import SourcingError,TERMINAL
 from .account_execution import case_env_kw
@@ -103,7 +104,7 @@ def available(case,person,observed):
  if not person.get('inbox') or person.get('status') in TERMINAL:return {}
  from .autonomy import intent_labels,day_key
  if set(intent_labels(person['inbox'][-1]['text']))&{'decline','later'}:return {}
- count=sum(1 for m in person.get('outbox',[]) if m.get('claimed_at') and day_key(m['claimed_at'])==day_key())+sum(1 for a in person.get('platform_actions',[]) if a.get('at') and day_key(a['at'])==day_key())
+ count=sum(1 for m in person.get('outbox',[]) if m.get('claimed_at') and not handed_over(m) and day_key(m['claimed_at'])==day_key())+sum(1 for a in person.get('platform_actions',[]) if a.get('at') and day_key(a['at'])==day_key())
  if count>=case.get('autonomy',{}).get('max_messages_per_candidate_day',6):return {}
  if any(a.get('kind') in BUTTONS for a in person.get('platform_actions',[])):
   # One outstanding channel at a time; never switch channels to bypass refusal.
@@ -134,14 +135,14 @@ async def execute(manager,job,session,case,person,kind):
  reconcile(manager.cases,fresh,person,controls)
  if kind not in available(fresh,person,controls):return 'not_available'
  from .receipt_policy import continuation
- has_unknown=any(m['status'] in ('sending','delivery_unknown') for m in person.get('outbox',[]))
+ has_unknown=unsettled(person)
  if has_unknown and kind not in continuation(person,snapshot):return 'blocked'
  # 11-28 二批终审：申请最多两次点击（申请、确认）。开始前本小时和今天都要够这两次，免得点了申请却因预算点不了确认。
  headroom=getattr(session,'page_budget_headroom',None)
  if headroom and not headroom(REQUEST_ACTIONS):return 'blocked'
  # The old send lease remains locked. A distinct, explicitly requested contact
  # exchange uses its own lease and can never authorize another text send.
- resource='candidate:'+person['id']+':platform-request'
+ resource='candidate:'+lease_key(person)+':platform-request'  # 12-12 终审 I-3：交接过的人在新账号另起占位
  ledger=ActionLedger(manager.cases.db)
  try:op=ledger.claim(task_id='case:'+case['id'],resource=resource,capability=kind,identity=kind,run_id=job['id'],expectation={'case_id':case['id'],'candidate_id':person['id']})
  except ActionBlocked:return 'blocked'
@@ -154,7 +155,7 @@ async def execute(manager,job,session,case,person,kind):
   latest=manager.cases.load(case['id']);p=manager.cases.candidate(latest,person['id'])
   if not latest.get('autonomy',{}).get('enabled') or latest.get('config_revision')!=case.get('config_revision') or p['status'] in TERMINAL:raise SourcingError('申请授权或状态已变化')
   if job.get('account_runner') and not manager.account_execution.can_send(case['id'],**case_env_kw(case)):raise SourcingError('岗位已暂停')
-  if any(m['status'] in ('sending','delivery_unknown') for m in p.get('outbox',[])) and kind not in continuation(p,current_snapshot):raise SourcingError('后续意向已变化，保留旧消息防重发保护')
+  if unsettled(p) and kind not in continuation(p,current_snapshot):raise SourcingError('后续意向已变化，保留旧消息防重发保护')
   current=await inspect(session);button=current.get('buttons',{}).get(kind)
   if not button or not button['enabled']:raise SourcingError('申请按钮不可用')
   loc=session.page.locator(button['selector'])

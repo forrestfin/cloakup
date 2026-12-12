@@ -271,6 +271,24 @@ def validation_state(db,task_id):
 def validated_cases(db,task_id):return validation_state(db,task_id)[1]
 
 
+def rebound_jobs(cases,bundle):
+    """12-12 账号交接 §5.8：交接后岗位在新账号里重新绑定（BOSS 只换 job.url，岗位记着 handed_over_job_url；猎聘记着 handed_over_platform_job，
+    job 本身不变）。生效版本里的岗位快照是交接前的，按它建的草案（管理员“重新验收”、交接后的自动验收发布）在 normalize 里会被当成改了岗位地址而拒绝。
+    只在这样的岗位上、草案里的 job 与岗位当前的 job 只差地址（或地址正是交接前的旧地址）时，把地址换成岗位当前的；其他改动原样交给 normalize 照旧拒绝。"""
+    if not isinstance(bundle,dict) or not isinstance(bundle.get('sources'),list):return bundle
+    value=None
+    for i,item in enumerate(bundle['sources']):
+        try:job=item['job'];current=cases.db.get('case',item['case_id'])
+        except (KeyError,TypeError,FileNotFoundError):continue
+        now=current.get('job')
+        if not (current.get('handed_over_job_url') or current.get('handed_over_platform_job')):continue
+        if not isinstance(job,dict) or not isinstance(now,dict) or job.get('url')==now.get('url'):continue
+        only_url={k:v for k,v in job.items() if k!='url'}=={k:v for k,v in now.items() if k!='url'}
+        if not only_url and job.get('url')!=current.get('handed_over_job_url'):continue
+        value=value or copy.deepcopy(bundle);value['sources'][i]['job']['url']=now['url']
+    return value or bundle
+
+
 class StartBlocked(ValueError):
     """任务不能启动的明确原因；code 写进任务状态历史（auto_resume_failed:<code>）和管理员待办。"""
     def __init__(self,message,code):
@@ -279,6 +297,13 @@ class StartBlocked(ValueError):
 
 def assert_release_ready(manager,task_id):
     if task_release_exempt(manager.db,task_id):return  # R1：只读接入平台的任务本批不过发布门槛（启动处记 release_gate_exempt 日志）
+    from .account_handover import gate_id
+    handover=gate_id(manager.db,task_platform(manager.db,task_id))
+    if handover:
+        # 12-12 账号交接 §5.8：交接后已发布版本作废，要在新账号里重新绑定、验收发布（发布时记下交接编号）后才能启动，不看代码签名变没变。
+        try:prior=manager.db.get('agent_release',task_id).get('handover_id')
+        except FileNotFoundError:prior=None
+        if prior!=handover:raise StartBlocked('账号已交接：请在新账号里重新绑定岗位，系统验收发布后再恢复任务','account_handover')
     try:release=manager.db.get('agent_release',task_id)
     except FileNotFoundError:
         # 12-01 3a 终审 C1：只读期间（R1）保存的猎聘任务没有发布记录；打开写入后不能因为还没人读过状态（catalog 建发布）就放行。
@@ -528,7 +553,7 @@ class AgentWorkspace:
             log('state',type='agent_draft_rebased',task_id=task_id,draft_id=old['id'],actor='workspace',reason='base_release_changed',
                 from_release=old['base_release_revision'],to_release=release['revision'],from_task=old['base_task_revision'],to_task=task['revision'])
             old={**old,'base_release_revision':release['revision'],'base_task_revision':task['revision'],'base_source_digests':{}}
-        bundle=self.normalize(task_id,wanted)
+        bundle=self.normalize(task_id,rebound_jobs(self.m.cases,wanted))
         now=time.time();record={'id':ident or uuid.uuid4().hex,'task_id':task_id,'revision':old['revision']+1 if old else 1,'status':'draft',
             'base_release_revision':old['base_release_revision'] if old else release['revision'],
             'base_version_id':base['id'],
@@ -655,7 +680,10 @@ class AgentWorkspace:
         prepared=self.m.definitions.save({'expected_revision':task['revision'],'config':bundle['config']},task_id,validate_only=True)
         now=time.time();version_id=uuid.uuid4().hex
         version={'id':version_id,'task_id':task_id,'bundle':bundle,'digest':digest(bundle),'validation':'passed','test_id':test['id'],'created_at':now,'origin':'validated_draft'}
-        next_release={'id':task_id,'version_id':version_id,'task_revision':prepared['revision'],'revision':release['revision']+1,'released_at':now,'validation':'passed','test_id':test['id']}
+        from .account_handover import all_rebound,flag_stale_binding,gate_id
+        platform=task_platform(self.db,task_id);flagged=[]
+        next_release={'id':task_id,'version_id':version_id,'task_revision':prepared['revision'],'revision':release['revision']+1,'released_at':now,'validation':'passed','test_id':test['id'],
+                      'handover_id':gate_id(self.db,platform)}  # 12-12 §5.8：完整验收发布时本平台的交接编号；岗位问答、岗位变更派生的版本原样带上（不重新验收账号）
         items=[('agent_bundle',version_id,version,0,True),('task',task_id,prepared,self.db.revision('task',task_id),True)]
         updated_cases=[]
         from .task_policy import overlay
@@ -668,12 +696,15 @@ class AgentWorkspace:
                 case.setdefault('source_job_snapshot',copy.deepcopy(case['job']['snapshot']))
                 case['job']['snapshot']['requirements']=item['job']['snapshot']['requirements'];case['job']['revision']+=1
             overlay(case,prepared);case.setdefault('autonomy',{})['revision']=case.get('autonomy',{}).get('revision',0)+1
+            if flag_stale_binding(case):flagged.append(cid)  # 12-12 终审 I-2：交接时不在用、职位仍是旧账号的岗位，进任务时要先重新绑定
             for p in case['candidates'].values():
                 p.pop('decision_wait_until',None);p.pop('harness_decision',None);p.pop('conversation_semantics',None)
                 for msg in p.get('outbox',[]):
                     if msg['status'] in ('draft','approved'):msg.update(status='stale',approved_fingerprint=None)
             case['updated_at']=now;updated_cases.append(case)
             items.append(('case',cid,__import__('cloakup.case_audit',fromlist=['x']).detach(self.db,case),self.db.revision('case',cid),True))
+        # 12-12 终审 M-2：本平台还有在用的岗位没重新绑定（或这次发布刚标上）时不带交接编号，最后一个岗位绑定后系统的自动验收发布照常发起。
+        if next_release['handover_id'] and (flagged or not all_rebound(self.db,platform)):next_release['handover_id']=None
         from .task_planning import planning_signature
         plan_id=uuid.uuid4().hex
         plan_definition=copy.deepcopy(prepared)

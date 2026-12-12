@@ -678,3 +678,50 @@ async def test_condition_memory_read_failure_does_not_stop_the_search_12_11(plan
     monkeypatch.setattr(ls, '_memory', broken)
     s = Session()
     assert len(await ls.open_list(s, CASE)) == 4 and s._liepin_search['total'] == 128
+
+
+async def test_next_batch_of_the_same_job_continues_the_open_list_12_12(plans):
+    # 12-12 猎聘现场：当天 750 次页面操作 16:08 用完；有记录的 5 批每批搜出 29–30 张卡片、只看了 1–5 张，剩 24–29 张没看，
+    # 下一批又重新填一遍条件搜索（一次约 19 次页面操作）。上一批的列表还开着、还有没看的卡片时，同一岗位的下一批接着看，不再搜索。
+    audits = [];s = Session(totals=(128, 128));s.manager.cases = NS(audit=lambda case, kind, **kw: audits.append(kind))
+    assert ls.continuable(s) is None
+    first = await ls.open_list(s, CASE)
+    assert ls.continuable(s) is None  # 批次还没结束
+    ls.finish(s, 24)
+    assert ls.continuable(s) == 'case1'
+    kinds = list(s.kinds);ls.reset(s, 'case1')
+    cards = await ls.open_list(s, CASE)
+    assert [c['geek_id'] for c in cards] == [c['geek_id'] for c in first] and len(plans) == 1 and s.navs == [ls.SEARCH_URL] and s.kinds == kinds
+    assert audits == ['search_run'] and s._liepin_search['batches'] == 2 and s._liepin_search['searches'] == [] and ls.continued(s)
+    assert len(await ls.open_list(s, CASE)) == 4 and len(plans) == 1  # 同一批里再次进入照旧只重读
+    # 连着做满 LIST_CONTINUE_BATCHES 批后不再接着看，重新搜索
+    ls.finish(s, 20);assert ls.continuable(s) == 'case1'
+    ls.reset(s, 'case1');await ls.open_list(s, CASE);ls.finish(s, 16)
+    assert s._liepin_search['batches'] == 3 == ls.LIST_CONTINUE_BATCHES and ls.continuable(s) is None
+    ls.reset(s, 'case1');assert s._liepin_search is None
+
+
+async def test_open_list_is_not_continued_when_it_should_not_be_12_12(monkeypatch):
+    plans = []
+    async def plan_search(manager, case, history, *, llm=None):
+        plans.append(1);return COND
+    monkeypatch.setattr(ls, 'plan_search', plan_search)
+    async def batch(s, left=24):
+        await ls.open_list(s, CASE);ls.finish(s, left);return s
+    assert ls.continuable(await batch(Session(), 0)) is None and ls.continuable(await batch(Session(), None)) is None  # 看完了，或没有计数
+    s = await batch(Session());s._liepin_search['started_at'] -= ls.LIST_CONTINUE_SECONDS + 1
+    assert ls.continuable(s) is None  # 列表太旧
+    s = await batch(Session());await s.navigate(liepin_chat.CHAT_URL)
+    assert ls.continuable(s) is None  # 中间去读了沟通列表，结果页已经不在
+    s = await batch(Session(totals=(128, 128)));ls.reset(s, 'other')
+    assert s._liepin_search is None  # 换了岗位：清掉，照旧搜索
+    s = await batch(Session(totals=(128, 128)));ls.reset(s)
+    assert s._liepin_search is None  # 演练等不带岗位的调用：清掉
+    await ls.open_list(s, CASE);assert len(plans) == 7 and not ls.continued(s)  # 六次各搜一次，清掉之后这一次也重新搜
+
+
+async def test_continued_list_that_cannot_be_read_falls_back_to_a_fresh_search_12_12(plans):
+    s = Session(totals=(128, 128));await ls.open_list(s, CASE);ls.finish(s, 24);ls.reset(s, 'case1')
+    s.page.html = '<html><body></body></html>'
+    cards = await ls.open_list(s, CASE)
+    assert len(cards) == 4 and len(plans) == 2 and s.navs == [ls.SEARCH_URL] * 2 and not ls.continued(s)

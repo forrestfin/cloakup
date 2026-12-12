@@ -5,6 +5,7 @@ file/shell/browser tools stay disabled; a proposal never authorizes execution.
 """
 import asyncio,hashlib,json,random,re,time,uuid
 from .sourcing_platform import adapter_for,adapter_of
+from .account_handover import handed_over, unsettled
 from .autonomy import intent_labels,local_brief,validate_reply,day_key
 from .answering import answer_question,UNCERTAIN,SENSITIVE
 from .sourcing import SourcingError,TERMINAL,page_level
@@ -94,7 +95,7 @@ def _capabilities(case,person,snapshot,controls,platform:str='boss'):
     if semantic in ('decline','later','identity'):labels=[semantic]
     if incoming and re.search(r'不要再联系|别再联系|请勿联系|勿扰|停止联系',incoming['text']):labels=['decline']
     actions={'wait':'等待状态变化，保持会话；不发送消息'}
-    unknown=any(m['status'] in ('sending','delivery_unknown') for m in person.get('outbox',[]))
+    unknown=unsettled(person)  # 12-12 终审 I-3：旧账号上回执不明的发件（handed_over）不挡新账号
     if person['status'] in TERMINAL:return actions,answer,labels
     if 'decline' in labels:
         if fresh:actions['stop']='记录拒绝并停止联系'
@@ -139,7 +140,7 @@ def _capabilities(case,person,snapshot,controls,platform:str='boss'):
     from .followup import evaluate as followup_evaluate
     if not fresh and followup_evaluate(case,person,platform=platform)['state']=='exhausted':return actions,answer,labels
     native=adapter_for(platform).requests.available(case,person,controls) if ex.get('follow_up',True) and answer.get('resume_readiness')!='understand_first' and (answer['action']=='continue' or (not fresh and (not person.get('pending_question_id') or any(m.get('decision',{}).get('pending_ack') and m['decision'].get('reply_id')==person.get('pending_question_id') and m['status']=='sent' for m in person.get('outbox',[]))))) else {}
-    count=sum(1 for m in person.get('outbox',[]) if m.get('claimed_at') and day_key(m['claimed_at'])==day_key())+sum(1 for a in person.get('platform_actions',[]) if a.get('at') and day_key(a['at'])==day_key())
+    count=sum(1 for m in person.get('outbox',[]) if m.get('claimed_at') and not handed_over(m) and day_key(m['claimed_at'])==day_key())+sum(1 for a in person.get('platform_actions',[]) if a.get('at') and day_key(a['at'])==day_key())
     if count>=case.get('autonomy',{}).get('max_messages_per_candidate_day',6):native={}
     actions.update(native)
     if ex.get('follow_up',True) and incoming and answer['action']=='defer' and person.get('pending_question_id')==incoming['external_id'] and not any(m.get('decision',{}).get('pending_ack') and m['decision'].get('reply_id')==incoming['external_id'] and m['status'] in ('sending','delivery_unknown','sent') for m in person.get('outbox',[])) and count<case.get('autonomy',{}).get('max_messages_per_candidate_day',6):actions['acknowledge_pending']='确认收到待核实问题，不编造答案、不承诺时间；每个问题只回应一次，管理员待办保持未解决'
@@ -151,7 +152,7 @@ def _capabilities(case,person,snapshot,controls,platform:str='boss'):
                 if variant=='resume_after_interest':actions['nudge_'+variant]='候选人已有正向回复但尚未给出简历：可温和文字索要一次简历，不重复点击平台申请'
                 else:actions['nudge_'+variant]='依据送达或已读状态和上下文进行低频追聊：'+variant+'；受对话体验底线约束，无回应后停止'
     if not fresh or not ex.get('follow_up',True):return actions,answer,labels
-    count=sum(1 for m in person.get('outbox',[]) if m.get('claimed_at') and day_key(m['claimed_at'])==day_key())
+    count=sum(1 for m in person.get('outbox',[]) if m.get('claimed_at') and not handed_over(m) and day_key(m['claimed_at'])==day_key())
     if count>=case.get('autonomy',{}).get('max_messages_per_candidate_day',6):return actions,answer,labels
     if answer['action']=='defer':
         actions['escalate']='缺少完整确认事实，创建管理员待办，补充和重规划后再回复'
@@ -162,7 +163,7 @@ def _capabilities(case,person,snapshot,controls,platform:str='boss'):
         contact=ex.get('request_contacts',False) and not person.get('contacts')
         if native:return actions,answer,labels
         blocked_request=next((a for a in reversed(person.get('platform_actions',[])) if a.get('kind')=='ask_resume' and a['status'] in ('claimed','awaiting_verification','pending')),None)
-        if resume and blocked_request and 'interest' in labels and incoming.get('observed_at',0)>=blocked_request.get('at',0) and not any(m['status'] in ('sending','delivery_unknown') for m in person.get('outbox',[])):
+        if resume and blocked_request and 'interest' in labels and incoming.get('observed_at',0)>=blocked_request.get('at',0) and not unsettled(person):
             actions['invite_resume']='候选人新正向回复后发送一次文字简历邀请；不重复点击已有平台申请，不按冷追聊等待';return actions,answer,labels
         if any(a.get('kind') in ('ask_resume','exchange_phone','exchange_wechat') for a in person.get('platform_actions',[])):return actions,answer,labels
         if resume:actions['request_resume']='礼貌索取尚未取得的简历'
@@ -318,7 +319,7 @@ async def run_conversation(manager,job,session,case_id,candidate_id,snapshot):
         # 隐私暂缓只挡模型理解与模型回复；不需要理解对话的程序事务（收到简历的致谢）照常执行。
         privacy_hold=False
         semantic_required=bool(consent(manager) and incoming and person['status'] not in TERMINAL and
-            not any(m['status'] in ('sending','delivery_unknown') for m in person.get('outbox',[])) and
+            not unsettled(person) and
             (incoming['external_id']!=person.get('handled_reply_id') or person.get('pending_question_id') or person.get('harness_feedback_pending')))
         if semantic_required:
             semantic_plan=plan_context(manager,case_id)

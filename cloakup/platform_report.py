@@ -144,6 +144,23 @@ def restarts_section(states, platform, attr):
     return {'service_restarts': service, 'auto_restart': dict(steps)}
 
 
+def handovers_section(states, platform, db=None):
+    """12-12 账号交接：当天本平台每次交接一行（来源 state 日志 account_handover：marked 带候选人数与清零的计数种类，rolled_back／aborted 标注结果）。
+    未完成的原因读交接记录的 error（日志里不放错误原文）；读不到就用日志里失败的步骤。"""
+    rows = {}
+    for s in states:
+        if s.get('type') != 'account_handover' or s.get('platform') != platform or not s.get('handover_id'):continue
+        row = rows.setdefault(s['handover_id'], {'id': s['handover_id'], 'marked': None, 'at': None, 'candidates': 0, 'counters': [], 'outcome': None})
+        step = s.get('step')
+        if step == 'marked':row.update(marked=s.get('at'), at=row['at'] or s.get('at'), candidates=s.get('candidates') or 0, counters=list(s.get('counters') or []))
+        elif step == 'rolled_back':row['at'] = row['at'] or s.get('at');row['outcome'] = ('rolled_back', None)
+        elif step == 'aborted':
+            try:rec = (db.get('account_handover', s['handover_id']) if db is not None else None) or {}
+            except (FileNotFoundError, KeyError):rec = {}  # 交接记录读不到：用日志里失败的步骤，不让整份日报失败
+            row['at'] = row['at'] or s.get('at');row['outcome'] = ('aborted', str(rec.get('error') or s.get('failed_step') or '')[:30])
+    return [r for r in rows.values() if r['marked'] or r['outcome']]
+
+
 def model_section(models):
     calls = [m for m in models if m.get('type') == 'harness_call']
     failed = [m for m in calls if m.get('finish_reason') == 'failed']
@@ -259,7 +276,7 @@ def funnel_section(cases, platform, start, end, db=None):
     asks = Counter()
     for c in pcases:
         for p in (c.get('candidates') or {}).values():
-            for a in p.get('platform_actions') or []:
+            for a in [*(p.get('platform_actions') or []), *(p.get('handed_over_platform_actions') or [])]:  # 12-12：交接时挪开的旧申请当天照常计数
                 if a.get('kind') == 'ask_resume' and start <= (a.get('at') or 0) < end:asks[a.get('status')] += 1
     return {'jobs': [r.get('job') for r in _per_job], 'totals': dict(totals), 'unanswered_replies': unanswered,
             'screening': dict(screen), 'rejected_by': dict(rejected_by.most_common()), 'searches': searches,
@@ -294,7 +311,7 @@ def build(db, cases, root, day: date, platform: str, *, now=None):
     report = {'id': f'{day.isoformat()}:{platform}', 'version': VERSION, 'day': day.isoformat(), 'platform': platform, 'label': LABELS[platform],
               'generated_at': now, 'complete': now >= end or datetime.fromtimestamp(now, tz) >= datetime.combine(day, datetime.min.time(), tz).replace(hour=READY_AT[0], minute=READY_AT[1]),
               'errors': errors_section(errors, platform, attr), 'signals': signals_section(events, platform, attr),
-              'restarts': restarts_section(states, platform, attr), 'pauses': pauses_section(db, platform, attr, start, end, now, events, tz),
+              'restarts': restarts_section(states, platform, attr), 'handovers': handovers_section(states, platform, db), 'pauses': pauses_section(db, platform, attr, start, end, now, events, tz),
               'validations': validations_section(db, platform, attr, start, end), 'model': model_section(models),
               'funnel': funnel_section(cases, platform, start, end, db), 'behaviour': behaviour, 'todos': todos_section(db, platform, attr)}
     report['markdown'] = render_markdown(report)
@@ -303,6 +320,13 @@ def build(db, cases, root, day: date, platform: str, *, now=None):
 
 
 LEVEL_TEXT = {'low': '低', 'medium': '中', 'high': '高'}
+
+
+def _handover_line(h):
+    t = _clock(h['at'], _tz()) if h['at'] else '—'
+    kind, why = h['outcome'] or (None, None)
+    if not h['marked']:return f"- 账号交接（{t}）" + ('已回滚' if kind == 'rolled_back' else f"未完成：{why}")
+    return f"- 账号交接：{t}，标记候选人 {h['candidates']} 位，清零 {'、'.join(h['counters']) or '—'}" + ('（已回滚）' if kind == 'rolled_back' else f"（未完成：{why}）" if kind else '')
 
 
 def render_markdown(r):
@@ -318,6 +342,7 @@ def render_markdown(r):
     L += [f"- {p['paused']} → {p['resumed']}（{p['minutes']} 分钟）：{p['reason']}，恢复：{p['resumed_by']}" for p in r['pauses']] or ['- 当天没有暂停']
     rs = r['restarts']
     L += ['', f"### 重启：服务重启 {rs['service_restarts']} 次；执行器自动重启 " + ('、'.join(f'{k} {v}' for k, v in rs['auto_restart'].items()) or '0'), '']
+    L += ['### 账号交接', ''] + [_handover_line(h) for h in r['handovers']] if r.get('handovers') else []
     L += ['### 异常信号', ''] + ([f"- {s['name']}：{s['count']} 次" for s in r['signals']] or ['- 无'])
     mo = r['model']
     L += ['', f"### 模型网关（两个平台共用）：调用 {mo['calls']}，失败 {mo['failed']}（超时 {mo['timeouts']}），耗时中位 {mo['median_seconds']} 秒、最长 {mo['max_seconds']} 秒", '']

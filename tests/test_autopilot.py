@@ -28,6 +28,20 @@ def _manager(db, cases, limit=50):
     return NS(db=db, cases=NS(list=lambda: cases), definitions=NS(get=lambda tid: {'id': tid, 'config': cfg}))
 
 
+def test_pick_outreach_case_prefers_the_job_whose_list_is_still_open_12_12():
+    # 12-12：上一批的找人列表还开着、还有没看的卡片时，下一批先做同一个岗位（不用重新搜索）；它的当天份额用完、暂时不能开聊或已让出额度时照旧按权重选。
+    day = day_key();ready = lambda cid: True
+    cases = [_case('a', 0, platform='liepin'), _case('b', 3, platform='liepin')]
+    m = _manager(FakeDb(5), cases);member = {'id': 't', 'case_ids': ['a', 'b']}
+    assert ap._pick_outreach_case(m, member, ready, [], day, 'liepin') == 'a'
+    assert ap._pick_outreach_case(m, member, ready, [], day, 'liepin', prefer='b') == 'b'
+    assert ap._pick_outreach_case(m, member, ready, [], day, 'liepin', prefer='x') == 'a'
+    assert ap._pick_outreach_case(m, member, lambda cid: cid != 'b', [], day, 'liepin', prefer='b') == 'a'
+    assert ap._pick_outreach_case(m, member, ready, ['b'], day, 'liepin', prefer='b') == 'a'
+    cases[1]['candidates']['p']['outbox'] *= 9  # b 27 次，已超过当天份额（各 25）
+    assert ap._pick_outreach_case(m, member, ready, [], day, 'liepin', prefer='b') == 'a'
+
+
 def test_hour_cap_uses_the_level_ceiling_for_liepin_and_two_for_boss():
     # 时段未知按 7 小时：第 5 级 ceil(50 ÷ 7 × 1.5)=11，封顶 11；第 3 级 ceil(20 ÷ 7 × 1.5)=5；第 1 级当天只有 5 次，封顶 2。BOSS 配置再大也是 8 次、每小时 2 次。
     members = [{'id': 't1', 'case_ids': ['l']}];now = time.time()
@@ -743,6 +757,29 @@ def test_unanswered_replies_are_revealed_from_the_virtual_list_12_03():
     assert reveal == ['2-0', '3-0', '4-0', '5-0', '6-0'][:ap.REPLY_REVEAL_PER_ROUND] and ap.REPLY_REVEAL_PER_ROUND == 5
 
 
+def test_conversations_the_system_will_not_answer_are_not_scrolled_into_view_12_12():
+    # 12-12 猎聘现场：一条 12-07 的来信（对方已明确不考虑、已转人工）每轮都被从列表里滚出来，一次 18 屏、当天 9 轮约 160 次页面操作，
+    # 16:08 当天 750 次用完。12-08 起“有没有来信积压”已不算转人工、下一步是停止、有回执不明消息、已交接的会话，滚出来的口径没跟着改。
+    # 两处用同一个口径（ap._reply_expected）：系统本来就不会回的不滚。
+    import time as _t
+    def person(i, **kw):
+        return {'id': f'p{i}', 'status': 'replied', 'outbox': [], 'conversation': {'chat_id': f'{i}-0', 'receiver': f'候选人{i}', 'job_title': '测试职位A'},
+                'inbox': [{'external_id': f'm{i}', 'text': '请问工作地点在哪？', 'observed_at': _t.time() - 3600 * (10 - i)}], **kw}
+    people = {f'p{i}': person(i) for i in range(5)}
+    people['p0']['manual_review'] = {'reason': 'card'}
+    people['p1']['handoff'] = {'at': 1}
+    people['p2']['outbox'] = [{'status': 'delivery_unknown', 'text': 'x'}]
+    people['p3']['inbox'][-1]['text'] = '不考虑了，请不要再联系'
+    case = {'id': 'c', 'candidates': people, 'execution': {}}
+    assert ap.next_step(people['p3'])['action'] == 'stop'
+    m = NS(cases=NS(load=lambda cid: case), account_execution=NS())
+    _, _, reveal = ap.reveal_targets(m, {'id': 'job'}, case)
+    assert reveal == ['4-0']
+    assert ap._reply_backlog(m, ['c']) is True
+    del people['p4']
+    assert not ap._reply_backlog(m, ['c']) and ap.reveal_targets(m, {'id': 'job'}, case)[2] == []
+
+
 def test_recovery_round_opens_only_the_conversations_it_must_verify_12_04():
     # 12-04 9:30 现场：Mac 夜里睡眠，执行浏览器断开，开窗后执行器出错重启；重启后的只读轮把 qe 岗位二十多个“新未读／列表摘要变化”会话逐个打开，
     # 9:38 本小时 80 次页面操作用完，10:00 又打开 25 个，一条没回。恢复／重启后的只读轮（recovery_pass）只打开要核验的：原会话核验、同意接收简历、资料或回执待核验；
@@ -981,3 +1018,22 @@ def test_chase_pace_now_reads_jobs_only_when_the_platform_is_limited_12_11(monke
     assert A.chase_pace_now(Store(), 'liepin')['allowed'] and Store.calls == 0
     monkeypatch.setattr(F, 'CHASE_LIMITS', {'liepin': (4, 20)})
     assert A.chase_pace_now(Store(), 'liepin')['allowed'] and Store.calls == 1
+
+
+def test_handed_over_first_contact_is_never_confirmed_against_the_new_chat_12_12():
+    # 12-12 账号交接：同一个人在旧账号有回执不明的系统首聊（handed_over），现在在新账号有了会话。旧记录不能在新会话里被核实送达，
+    # 也不能让新会话被判成“系统发起”；记录原样不动。
+    old = {'id': 'old', 'intent': 'first_contact', 'status': 'delivery_unknown', 'approval_actor': 'automation', 'text': '您好，想聊聊这个机会', 'claimed_at': 1000.0, 'handed_over': True}
+    person = {'id': 'p', 'outbox': [copy.deepcopy(old)], 'account_handover': {'at': 2000.0, 'id': 'h1'}, 'conversation': {'chat_id': 'new-1', 'receiver': '王某'}, 'profile': {}}
+    case = {'id': 'c' * 32, 'platform': 'boss', 'job': {'label': 'J'}, 'candidates': {'p': person}}
+    snapshot = {'first_direction': 'out', 'messages': [{'direction': 'out', 'text': old['text'], 'status': 'read', 'external_id': 'x1'}]}
+    confirmed = []
+    store = NS(save=lambda c: None, confirm_delivery=lambda *a: confirmed.append(a))
+    ap.reconcile_delivery(store, case, person, snapshot, person['conversation'])
+    assert confirmed == [] and person['outbox'][0] == old
+    assert not ap._automated_first_contact(person['outbox'][0], ('delivery_unknown',))
+    assert ap.conversation_origin(case, person, snapshot) == 'admin_manual'
+    # 不带标记的同一条记录照旧会被核实（对照）。
+    fresh = {**copy.deepcopy(old)}; fresh.pop('handed_over'); person['outbox'] = [fresh]
+    ap.reconcile_delivery(store, case, person, snapshot, person['conversation'])
+    assert len(confirmed) == 1

@@ -480,9 +480,53 @@ async def _search(session, conditions):
     return total, skipped
 
 
-def reset(session):
-    """新的一批开始前清掉上一批的找人记录（Task 6 在开批时调用）。"""
+# 12-12 猎聘现场（当天 750 次页面操作 16:08 用完；有记录的 5 批每批搜出 29–30 张卡片，只看 1–5 张，下一批又重新搜索，一次约 19 次页面操作）：
+# 上一批的找人列表还开着、还有没看的卡片时，同一岗位的下一批接着看，不再搜索。列表最多用这么久、最多连着做这么多批；只能调小。
+LIST_CONTINUE_SECONDS = 1800
+LIST_CONTINUE_BATCHES = 3
+
+
+def finish(session, left):
+    """一批首聊结束（执行器调用）：记下这一批的列表上还有几张卡片没看。只记在本批记录里，不碰页面。"""
+    state = getattr(session, '_liepin_search', None)
+    if isinstance(state, dict):state.update(ended=True, left=left)
+
+
+def continuable(session):
+    """上一批留下的找人列表还能接着看时返回那个岗位的编号，否则 None。只读、不碰页面：
+    上一批已结束、搜到了人、还有没看的卡片，没超过 LIST_CONTINUE_SECONDS、没连着做满 LIST_CONTINUE_BATCHES 批，页面还在找人页（中间读过沟通列表就不在了）。"""
+    state = getattr(session, '_liepin_search', None)
+    if not isinstance(state, dict) or not state.get('ended') or not state.get('total') or not state.get('left'):return None
+    if state.get('batches', 1) >= LIST_CONTINUE_BATCHES or time.time() - (state.get('started_at') or 0) > LIST_CONTINUE_SECONDS:return None
+    return state.get('case_id') if _on(getattr(session, 'page', None), SEARCH_PATH) else None
+
+
+def continued(session):
+    """这一批是接着上一批的列表看的（没有重新搜索）。"""
+    state = getattr(session, '_liepin_search', None)
+    return isinstance(state, dict) and state.get('batches', 1) > 1 and not state.get('ended')
+
+
+def reset(session, case_id=None):
+    """新的一批开始前清掉上一批的找人记录（Task 6 在开批时调用）。12-12：这一批还是同一个岗位、上一批的列表还能接着看时留着，由 open_list 接着看。"""
+    state = getattr(session, '_liepin_search', None)
+    if case_id is not None and continuable(session) == case_id:state['resume'] = True;return
     session._liepin_search = None
+
+
+async def _continue_list(session, state):
+    """接着看上一批留下的列表：不跳转、不点击，只重读结果数和卡片；结果数变了或读不出来返回空列表（调用方照旧重新搜索）。页面级问题照常抛出。"""
+    try:
+        page = session.page
+        await _guard(session, page, SEARCH_PATH)
+        result = await _read(page, SEARCH_PATH, RESULT_JS)
+        if not (_loaded(result) and result.get('total') == state.get('total')):raise _item('猎聘找人结果已经变了')
+        return await read_cards(session)
+    except Exception as exc:
+        if liepin_jobs._page_level(exc) or isinstance(exc, asyncio.CancelledError):raise
+        from .account_execution import ActionBudgetExhausted
+        if isinstance(exc, ActionBudgetExhausted):raise
+        log('state', type='liepin_search', step='continue_failed', case_id=state.get('case_id'), exception_type=type(exc).__name__);return []
 
 
 def _prior_history(case, db=None):
@@ -506,6 +550,14 @@ async def open_list(session, case):
     同一批里再次进入（关不掉详情后重新进入列表）不再定条件、不再搜索：还在找人页就重读卡片，否则返回空列表结束这一批。"""
     job_id = liepin_readonly._job_identity(case)
     state = getattr(session, '_liepin_search', None)
+    if isinstance(state, dict) and state.get('case_id') == case.get('id') and state.pop('resume', None):
+        # 12-12：同一岗位的下一批接着看上一批的列表（reset 留下的）。读得出来就不搜索；读不出来照旧重新搜索。
+        cards = await _continue_list(session, state)
+        if cards:
+            state.update(ended=False, left=None, searches=[], batches=state.get('batches', 1) + 1)
+            log('action', type='liepin_search', case_id=case.get('id'), attempt=0, total=state.get('total'), skipped=[], reused=False, continued=True, batches=state['batches'])
+            return cards
+        state = session._liepin_search = None
     if isinstance(state, dict) and state.get('case_id') == case.get('id') and not state.get('ended'):
         if state.get('total') and _on(session.page, SEARCH_PATH):return await read_cards(session)
         log('state', type='liepin_search', step='reentry_without_list', case_id=case.get('id'));return []

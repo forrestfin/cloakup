@@ -81,7 +81,7 @@ async def execute(manager,job,session,case,person,kind):
  request=next(r for r in controls['contact_requests'] if r['kind']==kind)
  fingerprint=digest([person['conversation']['chat_id'],kind,request['request_id'],request['text']])
  ledger=ActionLedger(manager.cases.db)
- try:op=ledger.claim(task_id='case:'+case['id'],resource='candidate:'+person['id']+':incoming-permission',capability=kind,identity=fingerprint,run_id=job['id'],expectation={'case_id':case['id'],'candidate_id':person['id']})
+ try:op=ledger.claim(task_id='case:'+case['id'],resource='candidate:'+__import__('cloakup.account_handover',fromlist=['x']).lease_key(person)+':incoming-permission',capability=kind,identity=fingerprint,run_id=job['id'],expectation={'case_id':case['id'],'candidate_id':person['id']})
  except ActionBlocked:return 'blocked'
  action={'id':uuid.uuid4().hex,'kind':kind,'fingerprint':fingerprint,'operation_id':op,'status':'claimed','at':time.time(),'accepted_before':controls.get('contact_accepted',[])}
  person.setdefault('platform_actions',[]).append(action);manager.cases.audit(latest,'contact_permission_claimed',candidate_id=person['id'],action_id=action['id'],request_kind=kind)

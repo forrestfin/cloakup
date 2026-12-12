@@ -254,6 +254,18 @@ def test_job_validation_lapse_is_classified_and_reported(env):
     assert '部分岗位验收失效' in dr.render_markdown(report)
 
 
+def test_job_needing_rebind_is_classified_and_reported_12_12(env):
+    # 12-12 账号交接：待重新绑定的岗位只停这些岗位，不是任务暂停；日报能归类并渲染。
+    manager, case = env
+    message = '账号已交接，部分岗位要在新账号里重新绑定职位，这些岗位暂停收件和首聊，其他岗位继续'
+    assert dr._classify({'message': message}) == ('account_rebind', 'needs_rebind')
+    manager.db.append('r' * 32, {'at': at('16:00'), 'kind': 'step', 'message': message})
+    report = dr.build(manager.db, manager.cases.list(), DAY, tz=TZ, now=at('23:00') + 7200)
+    row = next(r for r in report['anomalies'] if r['category'] == 'account_rebind')
+    assert row['outcomes'] == {'needs_rebind': 1} and row['fixability'] == 'manual' and row['pauses'] == 0
+    assert '岗位待重新绑定' in dr.render_markdown(report)
+
+
 def test_job_change_event_is_classified_and_reported(env):
     # 岗位增量变更在安全点生效：归入“岗位变更生效”，不算暂停，日报能渲染。
     manager, case = env
@@ -374,6 +386,18 @@ def test_auto_release_events_are_classified():
     for message, outcome in messages.items():
         assert dr._classify({'kind': 'step', 'message': message}) == ('auto_release', outcome)
     assert dr.CATEGORIES['auto_release'][1] == 'partial'
+
+
+def test_account_handover_release_events_are_classified_12_12():
+    # 12-12 账号交接 §5.8：全部岗位重新绑定后的自动验收发布（开始、再试、通过但不恢复、未通过）归入“账号交接后自动验收发布”
+    messages = {'账号交接后系统开始自动验收：任务「寻访任务」的岗位都已在新账号里重新绑定，系统正在建草案并跑完整隔离验收（第 1/2 次），通过后自动发布；任务保持暂停、不会自动恢复，暂不需要处理': 'waiting',
+                '账号交接后自动验收这次有场景没通过：岗位「招聘顾问」的 salary_boundary 场景；模型判断偶有不一致，系统马上再跑一次完整隔离验收，通过才发布；任务保持暂停，暂不需要处理': 'retry',
+                '账号交接后自动验收这次没有完成（在完整隔离验收出错：gateway down），约 5 分钟后系统再试一次；任务保持暂停，暂不需要处理': 'retry',
+                '账号交接后自动验收通过并已发布：任务「寻访任务」的完整隔离验收全部通过，系统已发布；任务保持暂停、没有自动恢复，请管理员确认新账号正常后在任务页点继续': 'manual',
+                '账号交接后自动验收未通过：已自动尝试 2 次仍没有完成（最后一次在发布出错：x）；任务保持暂停，没有发送任何消息；请管理员在 Agent 工作空间验收发布后确认新账号正常再恢复任务': 'manual'}
+    for message, outcome in messages.items():
+        assert dr._classify({'kind': 'step', 'message': message}) == ('account_handover_release', outcome)
+    assert dr.CATEGORIES['account_handover_release'][1] == 'partial'
 
 
 def test_job_read_hold_event_is_classified_apart_from_page_stop(env):

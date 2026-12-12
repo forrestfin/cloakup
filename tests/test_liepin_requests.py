@@ -278,3 +278,10 @@ async def test_confirm_dialog_still_open_after_the_click_is_clicked_once_more_12
     monkeypatch.setattr(lr, '_confirm_state', changing)
     with pytest.raises(SourcingError):await lr.execute(manager, {'id': 'run'}, session, c, manager.cases.candidate(c, 'liepin-res:p'), 'ask_resume')
     assert clicks == ['click', 'confirmed']
+
+
+def test_daily_message_cap_ignores_handed_over_messages_12_12():
+    c = {'execution': {'request_resume': True}, 'autonomy': {'max_messages_per_candidate_day': 1}}
+    for flagged in (True, False):
+        p = person();p['outbox'] = [{'claimed_at': time.time(), 'status': 'sent', **({'handed_over': True} if flagged else {})}]
+        assert bool(lr.available(c, p, controls())) == flagged

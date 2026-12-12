@@ -1490,3 +1490,17 @@ def test_batch_funnel_is_written_as_counts_only_12_12(tmp_path):
  ap.note_outreach_batch(NS(cases=store),None,case['id'],0,None,'liepin')                                         # 没有计数器：不写
  ap.note_outreach_batch(NS(cases=NS(load=lambda cid:(_ for _ in ()).throw(RuntimeError('x')))),funnel,case['id'],0,None,'liepin')   # 写不进去：不抛
  assert len(store.audit_entries(case['id'],kinds='outreach_batch'))==1
+
+
+def test_daily_message_cap_ignores_handed_over_messages_in_capabilities_12_12(env,monkeypatch):
+ # 交接后旧发件不占每人每天条数：来信照常能答复（行 154 一带，fresh 路径）、原生按钮照常给出（行 142 一带）；不带标记的仍占。
+ m,c,p,plan,snap,controls=env;c['autonomy']['max_messages_per_candidate_day']=1
+ for flagged in (True,False):
+  p['outbox']=[{'id':'x','status':'sent','claimed_at':time.time(),**({'handed_over':True} if flagged else {})}]
+  a,_,_=dr.capabilities(c,p,snap,controls);assert ('answer' in a)==flagged
+ import cloakup.boss_requests as boss_requests
+ monkeypatch.setattr(boss_requests,'available',lambda *a:{'ask_resume':'x'})  # 只让 decision_runtime 自己的条数闸起作用
+ p['handled_reply_id']='question';p['online_resume_checked_at']=1
+ for flagged in (True,False):
+  p['outbox']=[{'id':'x','status':'sent','claimed_at':time.time(),**({'handed_over':True} if flagged else {})}]
+  a,_,_=dr.capabilities(c,p,snap,controls);assert ('ask_resume' in a)==flagged

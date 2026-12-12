@@ -10,8 +10,10 @@ def continuation(person,snapshot):
     Require an anchor in the pre-send history followed by a new incoming turn.
     """
     if not snapshot.get('valid') or snapshot.get('chat_id')!=person.get('conversation',{}).get('chat_id'):return []
-    unknown=[m for m in person.get('outbox',[]) if m['status']=='delivery_unknown']
-    if not unknown or any(m['status']=='sending' for m in person.get('outbox',[])):return []
+    from .account_handover import handed_over
+    live=[m for m in person.get('outbox',[]) if not handed_over(m)]  # 12-12 终审 I-3：旧账号的发件不在新账号的会话里核对
+    unknown=[m for m in live if m['status']=='delivery_unknown']
+    if not unknown or any(m['status']=='sending' for m in live):return []
     messages=snapshot.get('messages',[])
     conversational=[m for m in messages if m.get('direction') in ('in','out') and not m.get('platform_control')]
     if not conversational or conversational[-1]['direction']!='in':return []

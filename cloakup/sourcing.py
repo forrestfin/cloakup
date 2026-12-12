@@ -205,7 +205,8 @@ class CaseStore:
                 or message['job_revision'] != case['job']['revision']
                 or message['context_revision'] != candidate['context_revision']):
             raise SourcingError('自动沟通的消息或上下文已变化')
-        if candidate['status'] in TERMINAL or (not decision.get('resume_receipt_ack') and any(m['status'] in ('sending','delivery_unknown') for m in candidate['outbox'])):
+        from .account_handover import unsettled
+        if candidate['status'] in TERMINAL or (not decision.get('resume_receipt_ack') and unsettled(candidate)):  # 12-12 终审 I-3：旧账号上回执不明的发件不挡新账号
             raise SourcingError('候选人已停止推进或有发送结果待核实')
         message.update(status='approved', approval_actor='automation',
                        policy_revision=policy['revision'],
@@ -338,13 +339,14 @@ class CaseStore:
             raise SourcingError("岗位、会话或消息内容已变化，需要重新起草并确认")
         from .receipt_policy import continuation
         receipt_continuation=bool(message.get('approval_actor')=='automation' and message.get('decision',{}).get('resume_receipt_ack') and observed_snapshot and 'acknowledge_resume' in continuation(candidate,observed_snapshot))
-        if not receipt_continuation and any(m["id"] != message_id and m["status"] in ("sending", "delivery_unknown") for m in candidate["outbox"]):
+        from .account_handover import handed_over, lease_key
+        if not receipt_continuation and any(m["id"] != message_id and m["status"] in ("sending", "delivery_unknown") and not handed_over(m) for m in candidate["outbox"]):
             raise SourcingError("有发送状态待核实的消息，需先核实，不能重复发送")
         if message["intent"] == "first_contact" and any(m["id"] != message_id and m["intent"] == "first_contact" and m["status"] == "sent" for m in candidate["outbox"]):
             raise SourcingError("已联系过该候选人，不能重复开聊")
         from .action_gateway import ActionLedger
         ledger=ActionLedger(self.db)
-        operation=ledger.claim(task_id='case:'+case['id'],resource='candidate:'+candidate_id+(':resume-receipt' if receipt_continuation else ''),capability='send_message',identity={'intent':message['intent'],'reply_id':message.get('decision',{}).get('reply_id'),'text_hash':hashlib.sha256(message['text'].encode()).hexdigest(),**({'resume_receipt_key':message['decision']['resume_receipt_key']} if message.get('decision',{}).get('resume_receipt_key') else {})},run_id=run_id or message_id,expectation={'case_id':case['id'],'candidate_id':candidate_id,'message_id':message_id,'job_revision':case['job']['revision']})
+        operation=ledger.claim(task_id='case:'+case['id'],resource='candidate:'+lease_key(candidate,candidate_id)+(':resume-receipt' if receipt_continuation else ''),capability='send_message',identity={'intent':message['intent'],'reply_id':message.get('decision',{}).get('reply_id'),'text_hash':hashlib.sha256(message['text'].encode()).hexdigest(),**({'resume_receipt_key':message['decision']['resume_receipt_key']} if message.get('decision',{}).get('resume_receipt_key') else {})},run_id=run_id or message_id,expectation={'case_id':case['id'],'candidate_id':candidate_id,'message_id':message_id,'job_revision':case['job']['revision']})
         ledger.transition(operation,'executing')
         message.update(operation_id=operation,operation_state='executing',status="sending", claimed_at=time.time(), pre_claim_status=candidate["status"])
         candidate["status"] = "sending"

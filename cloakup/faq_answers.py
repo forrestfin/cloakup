@@ -12,7 +12,7 @@ import uuid
 
 from .faq import checked_faq
 from .sourcing import SourcingError, TERMINAL
-from .sourcing_platform import busy_on
+from .account_handover import writes_held
 
 KIND = 'faq_application'
 
@@ -79,7 +79,7 @@ def submit(manager, task_id, body):
     # 没有活动运行时没有其他写入方，可以立即生效；否则由执行器在下一轮开始时应用，避免整份岗位数据互相覆盖。
     # 11-29 猎聘第 2 批终审 Critical 1：只看该任务所在平台的运行（另一平台的执行器不写这个平台的岗位）。
     platform = _platform(manager, task_id)
-    if not busy_on(manager, platform):apply_pending(manager, platform=platform)
+    if not writes_held(manager, platform):apply_pending(manager, platform=platform)  # 12-12：账号交接写库期间同样要等
     return db.get(KIND, record['id'])
 
 

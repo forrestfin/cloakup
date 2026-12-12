@@ -557,3 +557,12 @@ async def test_greeting_alternates_change_applies_at_the_safe_point_12_09(setup)
     s.busy['job']=None
     assert jc.request(s.m,task['id'],{'action':'greeting_alternates','case_id':case['id'],'greeting_alternates':[]})['status']=='applied'
     assert job_sourcing.ALTERNATES not in s.m.cases.load(case['id'])['job_sourcing']
+
+
+async def test_add_flags_a_job_still_bound_to_the_handed_over_account_12_12(setup):
+    # 12-12 账号交接终审 I-2：交接时不在用的岗位没标 needs_rebind；之后加入任务时职位地址仍是旧账号的，在安全点标上，执行器不为它开工。
+    s=setup
+    raw=s.m.db.get('case',s.b['id']);raw.update(handed_over_job_url=raw['job']['url'],account_handover={'at':1.0,'id':'h1'});s.m.cases.save(raw)
+    record=jc.request(s.m,s.task['id'],{'action':'add','case_id':s.b['id']})
+    assert (await _validated(s,record))['status']=='applied'
+    assert s.m.db.get('case',s.b['id'])['needs_rebind'] is True and s.m.db.get('case',s.a['id']).get('needs_rebind') is None

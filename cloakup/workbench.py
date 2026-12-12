@@ -694,6 +694,8 @@ class Workbench:
         from .scenario_workspace import ScenarioWorkspace
         self.scenario_workspace=ScenarioWorkspace(self)
         self.preflight_task = None
+        self.account_handover_flows = {}  # 12-12 账号交接：平台 → 后台流程
+        self.account_handover_rollbacks = set()  # 12-12 账号交接：正在回滚的平台
         self.loop = asyncio.new_event_loop()
         self._closing = False;self._close_lock = threading.Lock()
         stop = self.loop.stop
@@ -743,6 +745,13 @@ class Workbench:
         # 不在 restart_resume 里：同样交给代码更新后的自动验收发布，每份执行代码的次数上限仍然有效。
         self.release_resume=[m['id'] for m in self.account_execution.members() if release_waiting(m) and not risk_unacknowledged(m)]
         if os.environ.get('CLOAKUP_AUTO_RESUME','1')=='0':self.restart_resume=[];self.release_resume=[]
+        # 12-12 账号交接：上次在交接中途停下的，preparing 改回目录、标 aborted；archived 按快照接着写完。
+        try:self.resume_account_handovers()
+        except Exception as exc:logging.getLogger("cloakup").warning("重启时继续账号交接失败：%s",exc,exc_info=True)
+        # 12-12 账号交接 §5.8：全部岗位已重新绑定、交接后的自动验收发布被重启打断（或还没发起）的接着做；这次交接已发布、场景失败或试满的不再发起。
+        try:
+            for adapter in registered():self.maybe_handover_release(adapter.platform)  # 终审 I-1：按平台（account_handover_current 的文档编号是交接编号，不是平台）
+        except Exception as exc:logging.getLogger("cloakup").warning("重启时继续交接后的自动验收发布失败：%s",exc,exc_info=True)
 
         self.attention_monitor_future=asyncio.run_coroutine_threadsafe(self.monitor_attention(),self.loop)
         self.restart_resume_future=(asyncio.run_coroutine_threadsafe(self.resume_after_restart(),self.loop)
@@ -1108,7 +1117,7 @@ class Workbench:
         raise StartBlocked('自动发布后的环境快速测试未通过','environment_check_failed')
 
     async def auto_release(self,task_id,trigger):
-        """代码更新后的自动验收发布（单独的 asyncio 任务，不占看护和待办循环；多个任务的流程依次进行）。
+        """代码更新后的自动验收发布（单独的 asyncio 任务，不占看护和待办循环；12-12 起各任务的隔离验收同时进行，发布、环境测试、恢复这几步依次进行）。
 
         草案按当前生效版本建（与管理员“重新验收”同一入口），草案与生效版本有任何差异就停下；完整隔离验收（mode=validate）与发布走
         start_test／publish 原有校验，门槛与人工发布相同；发布后跑环境快速测试，最后按管理员恢复的同一入口恢复因 release_changed 暂停的任务
@@ -1123,48 +1132,52 @@ class Workbench:
             log('state',type='auto_release',stage=stage,task_id=task_id,actor='system',reason=AUTO_RELEASE_REASON,trigger=trigger,
                 attempt=record.get('attempts'),max_attempts=AUTO_RELEASE_MAX_ATTEMPTS,**fields)
         try:
-            async with vars(self).setdefault('auto_release_lock',asyncio.Lock()):
-                try:record.update(self.db.get('auto_release',task_id))
-                except FileNotFoundError:pass
-                if record.get('runtime')!=sig:record.clear();record.update(id=task_id,runtime=sig,attempts=0)
-                try:label=self.definitions.get(task_id)['config'].get('name') or task_id
-                except (FileNotFoundError,KeyError):label=task_id
-                while record['attempts']<AUTO_RELEASE_MAX_ATTEMPTS:
-                    record.update(attempts=record['attempts']+1,result='running',stage='draft',trigger=trigger,error=None,failed_scenarios=[],started_at=time.time());save()
-                    note('start')
-                    self.runner_event(None,f"代码更新后系统开始自动验收：任务「{label}」的内容与生效版本一致、只换了执行代码，系统正在建草案并跑完整隔离验收"
-                                           f"（第 {record['attempts']}/{AUTO_RELEASE_MAX_ATTEMPTS} 次），通过后自动发布并恢复任务；期间任务保持暂停，不需要处理")
-                    try:
-                        if not validation_state(self.db,task_id)[2]:  # 上次已发布、卡在环境测试或恢复时，这次直接从环境测试接着做
-                            draft=lab.draft(task_id,{})
-                            if draft['changes']:
-                                reason='按当前代码重建的草案与生效版本不一致（'+'、'.join(sorted({c['path'] for c in draft['changes']}))[:200]+'）'
-                                record.update(result='content_changed',reason=reason,attempts=record['attempts']-1,draft_id=draft['id']);save()
-                                note('content_changed',detail=reason)
-                                self.runner_event(None,f'执行代码更新后任务需要重新验收，但{reason}，系统没有自动验收发布；任务保持暂停，没有操作网站，'
-                                                       '请管理员在 Agent 工作空间建立草案、完成隔离验收并发布后恢复任务')
-                                return record
-                            record.update(stage='validate',draft_id=draft['id']);save()
-                            test=lab.start_test(task_id,{'draft_id':draft['id'],'mode':'validate'})
-                            record['test_id']=test['id'];save()
-                            test=await self._await_release_test(test['id'])
-                            failed=[o for o in (test.get('result') or {}).get('outcomes') or [] if not o.get('passed')]
-                            if failed:
-                                labels={i['case_id']:(i.get('job') or {}).get('label') or i['case_id'] for i in draft['bundle']['sources']}
-                                record.update(result='validation_failed',finished_at=time.time(),failed_scenarios=[
-                                    {'fixture_id':o.get('fixture_id'),'job_label':labels.get(str(o.get('fixture_id')).split(':')[0],''),'scenario':str(o.get('fixture_id')).split(':')[-1],
-                                     'expected':o.get('expected_routes'),'actual':o.get('actual_route')} for o in failed]);save()
-                                note('validation_failed',test_id=test['id'],failed=[o.get('fixture_id') for o in failed])
-                                # 12-11 10:39 FDE交付工程师 salary_boundary：模型偶发判断不一致，手动重跑全部通过。场景失败也先再跑一次完整验收（同一份代码共 2 次），两次都没过才停下。
-                                if record['attempts']<AUTO_RELEASE_MAX_ATTEMPTS:
-                                    self.runner_event(None,'代码更新后自动验收这次有场景没通过：'+'、'.join(f"岗位「{f['job_label']}」的 {f['scenario']} 场景" for f in record['failed_scenarios'])
-                                                           +'；模型判断偶有不一致，系统马上再跑一次完整隔离验收，通过才发布；任务保持暂停，暂不需要处理')
-                                    continue
-                                self.runner_event(None,'代码更新后自动验收未通过：'+'、'.join(f"岗位「{f['job_label']}」的 {f['scenario']} 场景" for f in record['failed_scenarios'])
-                                                       +f"没有通过（这份代码已自动验收 {record['attempts']} 次）；系统没有发布、不再重试，任务保持暂停，没有发送任何消息；请管理员在 Agent 工作空间查看验收结果，按原流程处理后恢复任务")
-                                return record
-                            if test.get('status')!='passed':raise RuntimeError(test.get('error') or '隔离验收没有通过（'+str(test.get('status'))+'）')
-                            record['stage']='publish';save()
+            lock=vars(self).setdefault('auto_release_lock',asyncio.Lock())  # 12-12：只有发布、环境测试、恢复这几步一个一个来；各任务的隔离验收互不相干，同时跑
+            try:record.update(self.db.get('auto_release',task_id))
+            except FileNotFoundError:pass
+            if record.get('runtime')!=sig:record.clear();record.update(id=task_id,runtime=sig,attempts=0)
+            try:label=self.definitions.get(task_id)['config'].get('name') or task_id
+            except (FileNotFoundError,KeyError):label=task_id
+            while record['attempts']<AUTO_RELEASE_MAX_ATTEMPTS:
+                record.update(attempts=record['attempts']+1,result='running',stage='draft',trigger=trigger,error=None,failed_scenarios=[],started_at=time.time());save()
+                note('start')
+                self.runner_event(None,f"代码更新后系统开始自动验收：任务「{label}」的内容与生效版本一致、只换了执行代码，系统正在建草案并跑完整隔离验收"
+                                       f"（第 {record['attempts']}/{AUTO_RELEASE_MAX_ATTEMPTS} 次），通过后自动发布并恢复任务；期间任务保持暂停，不需要处理")
+                try:
+                    pending=None
+                    if not validation_state(self.db,task_id)[2]:  # 上次已发布、卡在环境测试或恢复时，这次直接从环境测试接着做
+                        draft=lab.draft(task_id,{})
+                        if draft['changes']:
+                            reason='按当前代码重建的草案与生效版本不一致（'+'、'.join(sorted({c['path'] for c in draft['changes']}))[:200]+'）'
+                            record.update(result='content_changed',reason=reason,attempts=record['attempts']-1,draft_id=draft['id']);save()
+                            note('content_changed',detail=reason)
+                            self.runner_event(None,f'执行代码更新后任务需要重新验收，但{reason}，系统没有自动验收发布；任务保持暂停，没有操作网站，'
+                                                   '请管理员在 Agent 工作空间建立草案、完成隔离验收并发布后恢复任务')
+                            return record
+                        record.update(stage='validate',draft_id=draft['id']);save()
+                        test=lab.start_test(task_id,{'draft_id':draft['id'],'mode':'validate'})
+                        record['test_id']=test['id'];save()
+                        test=await self._await_release_test(test['id'])
+                        failed=[o for o in (test.get('result') or {}).get('outcomes') or [] if not o.get('passed')]
+                        if failed:
+                            labels={i['case_id']:(i.get('job') or {}).get('label') or i['case_id'] for i in draft['bundle']['sources']}
+                            record.update(result='validation_failed',finished_at=time.time(),failed_scenarios=[
+                                {'fixture_id':o.get('fixture_id'),'job_label':labels.get(str(o.get('fixture_id')).split(':')[0],''),'scenario':str(o.get('fixture_id')).split(':')[-1],
+                                 'expected':o.get('expected_routes'),'actual':o.get('actual_route')} for o in failed]);save()
+                            note('validation_failed',test_id=test['id'],failed=[o.get('fixture_id') for o in failed])
+                            # 12-11 10:39 FDE交付工程师 salary_boundary：模型偶发判断不一致，手动重跑全部通过。场景失败也先再跑一次完整验收（同一份代码共 2 次），两次都没过才停下。
+                            if record['attempts']<AUTO_RELEASE_MAX_ATTEMPTS:
+                                self.runner_event(None,'代码更新后自动验收这次有场景没通过：'+'、'.join(f"岗位「{f['job_label']}」的 {f['scenario']} 场景" for f in record['failed_scenarios'])
+                                                       +'；模型判断偶有不一致，系统马上再跑一次完整隔离验收，通过才发布；任务保持暂停，暂不需要处理')
+                                continue
+                            self.runner_event(None,'代码更新后自动验收未通过：'+'、'.join(f"岗位「{f['job_label']}」的 {f['scenario']} 场景" for f in record['failed_scenarios'])
+                                                   +f"没有通过（这份代码已自动验收 {record['attempts']} 次）；系统没有发布、不再重试，任务保持暂停，没有发送任何消息；请管理员在 Agent 工作空间查看验收结果，按原流程处理后恢复任务")
+                            return record
+                        if test.get('status')!='passed':raise RuntimeError(test.get('error') or '隔离验收没有通过（'+str(test.get('status'))+'）')
+                        record['stage']='publish';save();pending=(draft,test)
+                    async with lock:
+                        if pending:
+                            draft,test=pending
                             released=lab.publish(task_id,{'draft_id':draft['id'],'expected_revision':draft['revision'],'test_id':test['id']})
                             record['version_id']=released['version_id'];note('published',test_id=test['id'],version_id=released['version_id'])
                         record['stage']='environment';save()
@@ -1183,21 +1196,159 @@ class Workbench:
                         self.runner_event(None,f'代码更新后自动验收通过并已发布：任务「{label}」的完整隔离验收全部通过，系统已发布'
                                                +('并恢复任务，本轮先只读核对原会话，回执不明的消息不重发' if resumed else '；任务保持原状态（管理员暂停、风险提示或页面问题暂停的任务不由这里恢复）')+'，不需要处理')
                         return record
-                    except asyncio.CancelledError:raise
-                    except Exception as exc:
-                        record.update(error=(str(exc) or type(exc).__name__)[:200],error_type=type(exc).__name__);save()
-                        note('error',failed_stage=record.get('stage'),error=record['error'])
-                        if record['attempts']<AUTO_RELEASE_MAX_ATTEMPTS:
-                            self.runner_event(None,f"代码更新后自动验收这次没有完成（在{AUTO_RELEASE_STAGES.get(record.get('stage'),record.get('stage'))}出错：{record['error']}），"
-                                                   f"约 {AUTO_RELEASE_RETRY_SECONDS//60} 分钟后系统再试一次；任务保持暂停，暂不需要处理")
-                            await backoff_sleep(AUTO_RELEASE_RETRY_SECONDS)
-                record.update(result='failed',finished_at=time.time());save()
-                note('failed',failed_stage=record.get('stage'),error=record.get('error'))
-                self.runner_event(None,f"代码更新后自动验收未通过：已自动尝试 {record['attempts']} 次仍没有完成（最后一次在{AUTO_RELEASE_STAGES.get(record.get('stage'),record.get('stage'))}出错：{record.get('error')}）；"
-                                       '任务保持暂停，没有发送任何消息；请管理员在 Agent 工作空间按原流程验收发布后恢复任务')
-                return record
+                except asyncio.CancelledError:raise
+                except Exception as exc:
+                    record.update(error=(str(exc) or type(exc).__name__)[:200],error_type=type(exc).__name__);save()
+                    note('error',failed_stage=record.get('stage'),error=record['error'])
+                    if record['attempts']<AUTO_RELEASE_MAX_ATTEMPTS:
+                        self.runner_event(None,f"代码更新后自动验收这次没有完成（在{AUTO_RELEASE_STAGES.get(record.get('stage'),record.get('stage'))}出错：{record['error']}），"
+                                               f"约 {AUTO_RELEASE_RETRY_SECONDS//60} 分钟后系统再试一次；任务保持暂停，暂不需要处理")
+                        await backoff_sleep(AUTO_RELEASE_RETRY_SECONDS)
+            record.update(result='failed',finished_at=time.time());save()
+            note('failed',failed_stage=record.get('stage'),error=record.get('error'))
+            self.runner_event(None,f"代码更新后自动验收未通过：已自动尝试 {record['attempts']} 次仍没有完成（最后一次在{AUTO_RELEASE_STAGES.get(record.get('stage'),record.get('stage'))}出错：{record.get('error')}）；"
+                                   '任务保持暂停，没有发送任何消息；请管理员在 Agent 工作空间按原流程验收发布后恢复任务')
+            return record
         finally:
             vars(self).get('auto_release_admin',{}).pop(task_id,None)
+
+    def rebind_boss_job(self,case_id,body):
+        """12-12 账号交接 §5.8：BOSS 岗位在新账号里重新绑定职位。从新账号最近一次读到的职位列表（boss_job_list/boss）里选一个标题与岗位名称全等的职位，
+        只换 job.url，不改岗位名称与资料，去掉 needs_rebind；执行器在跑时不改（请等安全点）。全部岗位都绑好后由系统自动验收发布（不恢复任务）。"""
+        from . import account_handover as ah
+        from .boss_jobs import job_url
+        from .browser_errands import latest
+        from .logbook import log
+        from .sourcing_platform import busy_on
+        from .boss_recommend import job_identity
+        if busy_on(self,'boss'):raise ValueError('执行器尚未到达安全点，请等待')
+        case=self.db.get('case',case_id)  # 安全点之后再读，改的是最新的一份（CaseStore.save 没有按版本号保存，见 Task 7 修正报告）
+        if (case.get('platform') or 'boss')!='boss':raise ValueError('猎聘岗位请在“岗位与职位绑定”里重新绑定职位')
+        if not case.get('needs_rebind'):raise ValueError('岗位不需要重新绑定')
+        eid=body.get('encrypt_id') if isinstance(body,dict) else None
+        job=next((j for j in (latest(self.db,'boss') or {}).get('jobs') or [] if isinstance(eid,str) and j.get('encrypt_id')==eid),None)
+        if not job:raise ValueError('请先在新账号里刷新职位列表，并从最近一次读取里选择职位')
+        if str(job.get('title') or '')!=case['job']['label']:raise ValueError('新账号的职位名称与岗位不同，请新建岗位')
+        url=validate_job_url(job_url(eid))
+        def same(other):  # 按地址里的岗位标识（encryptId）比，地址写法不同也认得出
+            try:return job_identity(other)==eid
+            except Exception:return False
+        if any(c['id']!=case_id and same(c) for c in ah._platform_cases(self.db,'boss')):raise ValueError('这个职位已绑定到另一个岗位')
+        case['job']['url']=url;case.pop('needs_rebind',None)
+        self.cases.save(case)  # 经 CaseStore.save 换新版本号：执行器按版本号缓存的 needs_rebind 门槛随之失效
+        log('state',type='account_handover',step='rebind',platform='boss',case_id=case_id,actor='admin',reason='admin_rebind',handover_id=(ah.current(self.db,'boss') or {}).get('id'))
+        self.maybe_handover_release('boss')
+        return {'case_id':case_id,'job_url':url,'summary':'岗位「'+case['job']['label']+'」已在新账号里重新绑定职位；全部岗位绑好后系统自动验收发布，任务不会自动恢复'}
+
+    def maybe_handover_release(self,platform):
+        """12-12 账号交接 §5.8：该平台交接已写完库、全部岗位都已重新绑定时，对该平台每个还没带上这次交接编号发布的寻访任务发起交接后的自动验收发布
+        （后台 asyncio 任务，一个任务同时只有一个流程；这次交接已发布、场景失败或已试满的不再发起）。可在任意线程调用，流程总在工作台事件循环上起。返回发起的任务编号。"""
+        from . import account_handover as ah
+        from .agent_workspace import task_platform,task_release_exempt
+        from .scenarios import is_sourcing
+        try:
+            try:running=asyncio.get_running_loop()
+            except RuntimeError:running=None
+            if running is not self.loop:
+                self.loop.call_soon_threadsafe(self.maybe_handover_release,platform);return []
+            hid=ah.gate_id(self.db,platform)
+            if not hid or not ah.all_rebound(self.db,platform):return []
+            flows=vars(self).setdefault('handover_release_flows',{});started=[]
+            members={m['id']:m for m in self.account_execution.members()}
+            for definition in self.definitions.list():
+                tid=definition['id']
+                if not is_sourcing(definition['config'].get('engine')) or task_platform(self.db,tid)!=platform or task_release_exempt(self.db,tid):continue
+                if (members.get(tid) or {}).get('status') in ('stopped','completed'):continue
+                if flows.get(tid) and not flows[tid].done():continue
+                try:
+                    if self.db.get('agent_release',tid).get('handover_id')==hid:continue
+                except FileNotFoundError:pass
+                try:record=self.db.get('handover_release',tid)
+                except FileNotFoundError:record={}
+                if record.get('handover_id')==hid and record.get('result')=='running' and record.get('attempts',0)>=AUTO_RELEASE_MAX_ATTEMPTS:
+                    # 最后一次尝试中途服务重启：记录停在 running、次数已满，没有流程在跑。如实记为失败，attention 生成待办，不让任务一直挡着没人知道。
+                    record.update(result='failed',error='服务重启中断了自动验收',finished_at=time.time(),updated_at=time.time());self.db.put('handover_release',tid,record)
+                    from .logbook import log
+                    log('state',type='account_handover',step='release_failed',platform=platform,task_id=tid,handover_id=hid,actor='system',reason='account_handover',
+                        attempt=record.get('attempts'),max_attempts=AUTO_RELEASE_MAX_ATTEMPTS,failed_stage=record.get('stage'),error=record['error'])
+                    continue
+                if record.get('handover_id')==hid and (record.get('result') in ('published','validation_failed','failed') or record.get('attempts',0)>=AUTO_RELEASE_MAX_ATTEMPTS):continue
+                flows[tid]=asyncio.create_task(self.handover_release(tid));started.append(tid)
+            return started
+        except Exception as exc:
+            logging.getLogger('cloakup').warning('发起账号交接后的自动验收发布失败：%s',exc,exc_info=True)
+            return []
+
+    async def handover_release(self,task_id):
+        """12-12 账号交接 §5.8：全部岗位重新绑定后，系统按生效版本建草案（岗位快照里的 job 换成岗位当前的 job，即新账号的职位地址），
+        跑完整隔离验收（mode=validate）并发布，门槛与人工发布相同；发布时记下交接编号（agent_release.handover_id），发布门槛随之放行。
+        **不恢复任务**：任务保持暂停，管理员确认新账号正常后自己点继续（“管理员暂停永不自动恢复”不破例）。场景失败马上再跑一次完整验收，
+        其他中途出错约 5 分钟后再试，合计最多 AUTO_RELEASE_MAX_ATTEMPTS 次；仍不成功记在 handover_release 上，由 attention 生成 auto_release_failed 待办。
+        每步写 logbook（type=account_handover，step=release_…，actor=system）和任务事件。"""
+        from . import account_handover as ah
+        from .agent_workspace import source,task_platform
+        from .logbook import log
+        lab=self.agent_workspace;platform=task_platform(self.db,task_id);hid=ah.gate_id(self.db,platform);record={}
+        def save():
+            record['updated_at']=time.time();self.db.put('handover_release',task_id,record)
+        def note(step,**fields):
+            log('state',type='account_handover',step='release_'+step,platform=platform,task_id=task_id,handover_id=hid,actor='system',reason='account_handover',
+                attempt=record.get('attempts'),max_attempts=AUTO_RELEASE_MAX_ATTEMPTS,**fields)
+        try:record.update(self.db.get('handover_release',task_id))
+        except FileNotFoundError:pass
+        if record.get('handover_id')!=hid:record.clear();record.update(id=task_id,handover_id=hid,attempts=0)
+        try:label=self.definitions.get(task_id)['config'].get('name') or task_id
+        except (FileNotFoundError,KeyError):label=task_id
+        while record['attempts']<AUTO_RELEASE_MAX_ATTEMPTS:
+            record.update(attempts=record['attempts']+1,result='running',stage='draft',error=None,failed_scenarios=[],started_at=time.time());save()
+            note('start')
+            self.runner_event(None,f"账号交接后系统开始自动验收：任务「{label}」的岗位都已在新账号里重新绑定，系统正在建草案并跑完整隔离验收"
+                                   f"（第 {record['attempts']}/{AUTO_RELEASE_MAX_ATTEMPTS} 次），通过后自动发布；任务保持暂停、不会自动恢复，暂不需要处理")
+            try:
+                if ah.gate_id(self.db,platform)!=hid:raise RuntimeError('交接状态已变化（回滚或又交接了一次）')
+                release=lab.bootstrap(task_id);bundle=copy.deepcopy(self.db.get('agent_bundle',release['version_id'])['bundle'])
+                for item in bundle['sources']:item['job']=source(self.cases.load(item['case_id']))['job']  # 只换成新账号的职位地址，其余内容与生效版本相同
+                draft=lab.draft(task_id,{'bundle':bundle})
+                record.update(stage='validate',draft_id=draft['id']);save()
+                test=lab.start_test(task_id,{'draft_id':draft['id'],'mode':'validate'})
+                record['test_id']=test['id'];save();note('validate',draft_id=draft['id'],test_id=test['id'])
+                test=await self._await_release_test(test['id'])
+                failed=[o for o in (test.get('result') or {}).get('outcomes') or [] if not o.get('passed')]
+                if failed:
+                    labels={i['case_id']:(i.get('job') or {}).get('label') or i['case_id'] for i in draft['bundle']['sources']}
+                    record.update(result='validation_failed',finished_at=time.time(),failed_scenarios=[
+                        {'fixture_id':o.get('fixture_id'),'job_label':labels.get(str(o.get('fixture_id')).split(':')[0],''),'scenario':str(o.get('fixture_id')).split(':')[-1],
+                         'expected':o.get('expected_routes'),'actual':o.get('actual_route')} for o in failed]);save()
+                    note('validation_failed',test_id=test['id'],failed=[o.get('fixture_id') for o in failed])
+                    what='、'.join(f"岗位「{f['job_label']}」的 {f['scenario']} 场景" for f in record['failed_scenarios'])
+                    if record['attempts']<AUTO_RELEASE_MAX_ATTEMPTS:
+                        self.runner_event(None,f'账号交接后自动验收这次有场景没通过：{what}；模型判断偶有不一致，系统马上再跑一次完整隔离验收，通过才发布；任务保持暂停，暂不需要处理')
+                        continue
+                    self.runner_event(None,f"账号交接后自动验收未通过：{what}没有通过（已自动验收 {record['attempts']} 次）；系统没有发布、不再重试，任务保持暂停，没有发送任何消息；"
+                                           '请管理员在 Agent 工作空间查看验收结果，验收发布后确认新账号正常再恢复任务')
+                    return record
+                if test.get('status')!='passed':raise RuntimeError(test.get('error') or '隔离验收没有通过（'+str(test.get('status'))+'）')
+                record['stage']='publish';save()
+                async with vars(self).setdefault('auto_release_lock',asyncio.Lock()):
+                    released=lab.publish(task_id,{'draft_id':draft['id'],'expected_revision':draft['revision'],'test_id':test['id']})
+                record.update(result='published',stage='done',version_id=released['version_id'],finished_at=time.time());save()
+                note('published',test_id=test['id'],version_id=released['version_id'])
+                self.runner_event(None,f'账号交接后自动验收通过并已发布：任务「{label}」的完整隔离验收全部通过，系统已发布；任务保持暂停、没有自动恢复，'
+                                       '请管理员确认新账号正常后在任务页点继续')
+                return record
+            except asyncio.CancelledError:raise
+            except Exception as exc:
+                record.update(error=(str(exc) or type(exc).__name__)[:200],error_type=type(exc).__name__);save()
+                note('error',failed_stage=record.get('stage'),error=record['error'])
+                if record['attempts']<AUTO_RELEASE_MAX_ATTEMPTS:
+                    self.runner_event(None,f"账号交接后自动验收这次没有完成（在{AUTO_RELEASE_STAGES.get(record.get('stage'),record.get('stage'))}出错：{record['error']}），"
+                                           f"约 {AUTO_RELEASE_RETRY_SECONDS//60} 分钟后系统再试一次；任务保持暂停，暂不需要处理")
+                    await backoff_sleep(AUTO_RELEASE_RETRY_SECONDS)
+        record.update(result='failed',finished_at=time.time());save()
+        note('failed',failed_stage=record.get('stage'),error=record.get('error'))
+        self.runner_event(None,f"账号交接后自动验收未通过：已自动尝试 {record['attempts']} 次仍没有完成（最后一次在{AUTO_RELEASE_STAGES.get(record.get('stage'),record.get('stage'))}出错：{record.get('error')}）；"
+                               '任务保持暂停，没有发送任何消息；请管理员在 Agent 工作空间验收发布后确认新账号正常再恢复任务')
+        return record
 
     async def watch_page_problems(self):
         """11-28 第二批 B（11-26 10:37 登录失效）：执行器因登录失效、平台验证、输入框有未发送文字出错停下后，没有执行器在运行，
@@ -1502,20 +1653,60 @@ class Workbench:
         if self.account_execution.case_ids(BOSS_ENV):raise ValueError('请先暂停该账号的所有任务，再释放浏览器席位')
         if any(m['status']=='sending' for c in self.cases.list() for p in c['candidates'].values() for m in p.get('outbox',[])):
             raise ValueError('仍有消息发送中，请等待回执核验后释放')
-        owner=self.runner_of('boss')
+        return await self.close_platform_browser('boss')
+
+    async def close_platform_browser(self,platform):
+        """12-12 账号交接：按平台关浏览器（BOSS 释放席位也走这里）。本平台执行器还在：请它让出（取消运行，收尾时关浏览器）并返回 releasing；否则关掉保留的会话。"""
+        owner=self.runner_of(platform)
         if owner:
             if owner.get('manual_takeover'):raise ValueError('管理员接管中，请先交还自动化')
             owner.update(release_requested=True,status='cancelling')
             self.event(owner,'operator','请求释放浏览器席位，保留资料及任务暂停状态')
             self.tasks[owner['id']].cancel()
             return {'status':'releasing'}
-        session=self.boss_session
+        session=self.session_for(platform)
         if self.browser_alive(session):
             if any(s is session for s in self.active_sessions.values()):raise ValueError('浏览器正在执行其他操作，请先暂停或停止')
-            await session.close();self.boss_session=None
+            await session.close()
+            if self.sessions.get(platform) is session:self.sessions.pop(platform,None)
         for job in self.jobs.values():
-            if job.get('browser_kept_open'):job['browser_kept_open']=False;self.persist(job)  # 浏览器已释放：待办不再承诺自动检查
+            if job.get('browser_kept_open') and job_platform(job) in (platform,None):job['browser_kept_open']=False;self.persist(job)  # 浏览器已释放：待办不再承诺自动检查
         return {'status':'released'}
+
+    def handover_blocker(self,platform):
+        """12-12 账号交接进行中（preparing/archived）或回滚中：该平台不开始任何运行或任务，返回说明；waiting_login 时登录、打开浏览器照常。"""
+        from . import account_handover as ah
+        return ah.blocker(vars(self).get('db'),platform,vars(self).get('account_handover_rollbacks') or ())
+
+    def case_write_blocker(self,case_id):
+        """12-12 账号交接写库或回滚期间，管理员对该平台岗位的整份写入（岗位配置、必须项、自动沟通、简历归档请求、决策重试等）先不做，返回说明。"""
+        from . import account_handover as ah
+        try:platform=self.db.get('case',case_id).get('platform') or 'boss'
+        except (FileNotFoundError,KeyError,ValueError):return None
+        return ah.blocker(self.db,platform,self.account_handover_rollbacks,head='岗位没有改动',tail='不修改该平台的岗位记录')
+
+    def account_handover_preview(self,env_id):
+        from . import account_handover as ah
+        return ah.preview(self,env_id)
+
+    async def start_account_handover(self,env_id,body):
+        """12-12 账号交接：建记录（preparing）后立即返回，暂停、等安全点、关浏览器、存档、清理在后台做（account_handover.run）。"""
+        from . import account_handover as ah
+        rec=ah.begin(self,env_id,body)
+        self.account_handover_flows[rec['platform']]=asyncio.create_task(ah.run(self,rec['id']))
+        return rec
+
+    async def rollback_account_handover(self,env_id,body=None):
+        from . import account_handover as ah
+        return await ah.rollback(self,env_id,accept_lost_changes=isinstance(body,dict) and body.get('accept_lost_changes') is True)
+
+    def resume_account_handovers(self):
+        from . import account_handover as ah
+        return ah.resume_open(self)
+
+    def note_platform_login_ok(self,platform):
+        from . import account_handover as ah
+        return ah.note_login_ok(self.db,platform)
 
     async def snapshot(self,fresh=False):
         """状态快照放到工作线程里算；同一时间只算一份，并发的请求共用这一份结果（只读）。
@@ -1584,7 +1775,7 @@ class Workbench:
         executor_signature=environment_signature();browser_instance=getattr(self.boss_session,'instance_id',None) if self.browser_alive(self.boss_session) else None
         executor_checks=[{**r,'current':bool(browser_instance and r.get('browser_instance_id')==browser_instance and r.get('signature')==executor_signature)} for r in self.db.list('executor_check')[:20]]
         ready = bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
-        state=T('final_copy',copy.deepcopy,{"greeting_readiness":self.db.list("greeting_readiness"),"scenario_workspace":T('scenario_workspace',self.scenario_workspace.catalog),"agent_workspace":T('agent_workspace',self.agent_workspace.catalog),"notifications":__import__("cloakup.task_notifications",fromlist=["status"]).status(self),"prompt_defaults":prompt_defaults(),"planning_runtime":{"name":"DeepSeek Harness","version":harness_version,"enabled":bool(harness_version),"profile":"sdk-minimal","scope":"全场景任务规划与持续决策","tools":"disabled"},"planning_dialogues":self.db.list("planning_dialogue"),"planning_requests":self.db.list("planning_request"),"execution_metrics":T('execution_metrics',self.execution_metrics,cases),"followup_policy":self.followup_policy(),"actions":T('actions',ActionLedger(self.db).list),"task_plans":T('task_plans',self.task_plan_records,raw),"answer_policy":{"version":ANSWER_POLICY_VERSION,"order":ANSWER_ORDER},"browser_capacity":self.capacity_status(),"account_execution":self.account_execution.view(self.runner_of('boss'),self.browser_alive(self.boss_session)),"platforms":platform_state(self.db),"account_environments":[{**self.account_execution.view(self.runner_of(a.platform),self.browser_alive(self.session_for(a.platform)),env=a.environment_id),"budget":self.account_execution.action_budget(env=a.environment_id)} for a in registered()],"runtime_status":self.runtime_status(),"attention":todos,"sourcing_overview":T('sourcing_overview',sourcing_overview,cases,list(self.jobs.values()),self.db),"job_overview":T('job_overview',self.job_overview,cases),"today":T('today',self.today_view,cases),"token": self.token, "model": default_model(), "model_ready": ready,
+        state=T('final_copy',copy.deepcopy,{"greeting_readiness":self.db.list("greeting_readiness"),"scenario_workspace":T('scenario_workspace',self.scenario_workspace.catalog),"agent_workspace":T('agent_workspace',self.agent_workspace.catalog),"notifications":__import__("cloakup.task_notifications",fromlist=["status"]).status(self),"prompt_defaults":prompt_defaults(),"planning_runtime":{"name":"DeepSeek Harness","version":harness_version,"enabled":bool(harness_version),"profile":"sdk-minimal","scope":"全场景任务规划与持续决策","tools":"disabled"},"planning_dialogues":self.db.list("planning_dialogue"),"planning_requests":self.db.list("planning_request"),"execution_metrics":T('execution_metrics',self.execution_metrics,cases),"followup_policy":self.followup_policy(),"actions":T('actions',ActionLedger(self.db).list),"task_plans":T('task_plans',self.task_plan_records,raw),"answer_policy":{"version":ANSWER_POLICY_VERSION,"order":ANSWER_ORDER},"browser_capacity":self.capacity_status(),"account_execution":self.account_execution.view(self.runner_of('boss'),self.browser_alive(self.boss_session)),"platforms":platform_state(self.db),"account_handovers":__import__("cloakup.account_handover",fromlist=["states"]).states(self.db),"account_environments":[{**self.account_execution.view(self.runner_of(a.platform),self.browser_alive(self.session_for(a.platform)),env=a.environment_id),"budget":self.account_execution.action_budget(env=a.environment_id)} for a in registered()],"runtime_status":self.runtime_status(),"attention":todos,"sourcing_overview":T('sourcing_overview',sourcing_overview,cases,list(self.jobs.values()),self.db),"job_overview":T('job_overview',self.job_overview,cases),"today":T('today',self.today_view,cases),"token": self.token, "model": default_model(), "model_ready": ready,
             "ui_version": str((ASSETS / "app.js").stat().st_mtime_ns),
             "definitions": self.definitions.list(), "readiness": self.latest_readiness(), "executor_checks": executor_checks, "database": self.db.backend, "runtime": "docker" if Path("/.dockerenv").exists() else "local",
             "capabilities": {"boss_first_contact": True, "boss_recommend": True, "boss_autopilot": True},
@@ -1715,6 +1906,8 @@ class Workbench:
         latest=self.planning.definition(key)
         if record['signature']!=planning_signature(latest,[self.cases.load(cid) for cid in latest['config'].get('case_ids',[])]):
             raise ValueError('生成期间配置变化，本次计划未采用，请重新生成')
+        held=Workbench.handover_blocker(self,task_platform(self.db,key))  # 12-12：生成期间开始了账号交接，下面会整份写岗位
+        if held:raise ValueError('本次计划未采用：'+held.split('：',1)[1]+'；请交接写完后重新生成')
         self.db.put('plan',record['id'],record,history=True)
         for cid in latest['config'].get('case_ids',[]):
             case=self.cases.load(cid);changed=False
@@ -1799,6 +1992,8 @@ class Workbench:
 
     async def start_account_task(self, task_id, *, actor='admin', reason='start_or_resume'):
         if self.preflight_task and not self.preflight_task.done():raise ValueError('环境与执行器核验进行中，请等待完成后启动任务')
+        handover=Workbench.handover_blocker(self,task_platform(self.db,task_id))
+        if handover:raise StartBlocked('任务没有启动：'+handover.split('：',1)[1],'account_handover_in_progress')
         # 11-28 二批终审：平台风险提示之后管理员还没恢复过的任务，系统的任何恢复入口都不启动（自动发布、页面恢复、启动交接、看护、重启恢复）。
         if actor!='admin' and risk_unacknowledged(next((m for m in self.account_execution.members() if m['id']==task_id),None),vars(self).get('auto_release_admin',{}).get(task_id)):
             raise StartBlocked(RISK_UNACKNOWLEDGED,'platform_risk_notice')
@@ -1906,6 +2101,9 @@ class Workbench:
             owner=self.jobs[result['id']];owner.update(account_runner=True,task=runner_task(platform,'招聘账号执行器 · 会话待机',' · 会话待机'))
             self.inherit_selection_recovery(owner,ids)
             self.persist(owner);return {**result,'environment_id':env}
+        if action in ('allow_outreach_with_isolation','defer_failed_chat'):
+            held=Workbench.handover_blocker(self,task_platform(self.db,task_id))  # 12-12：这两项会整份写岗位
+            if held:raise StartBlocked(held,'account_handover_in_progress')
         if action == 'allow_outreach_with_isolation':
             cid, chat_id = body.get('case_id'), body.get('chat_id')
             if not member or member['status']!='paused' or cid not in member['case_ids']:
@@ -2003,6 +2201,15 @@ class Workbench:
         if pending['mode']=='automation_task':
             try:pending['task_snapshot']={'config':self.definitions.get(body.get('task_id'))['config']}
             except (FileNotFoundError,KeyError,TypeError,ValueError):pass
+        handover=Workbench.handover_blocker(self,job_platform(pending))
+        if handover:raise StartBlocked(handover,'account_handover_in_progress')
+        if not internal and pending['mode'] in ('boss_recommend','boss_contact',*ACCOUNT_RUNNER_MODES.values()):
+            # 终审 M-5：岗位还没在新账号里重新绑定职位时，管理员对它的单次运行（读推荐、首聊、只读同步等）不开始：页面上是新账号，旧职位地址打不开或对不上。
+            ids=pending['params'].get('case_ids') or [pending['params'].get('case_id')]
+            for cid in ids if isinstance(ids,list) else []:
+                try:stale=isinstance(cid,str) and bool(self.db.get('case',cid).get('needs_rebind'))
+                except (FileNotFoundError,KeyError,ValueError):stale=False
+                if stale:raise ValueError('账号已交接，请先在新账号里重新绑定职位')
         if busy_on(self,job_platform(pending)) and not body.get("allow_queue",False):
             raise ValueError("已有任务在运行，请先完成或停止该任务")
         runner_modes=tuple(v for k,v in ACCOUNT_RUNNER_MODES.items() if has_adapter(k) and v not in BOSS_MODES)+tuple(v for k,v in ERRAND_MODES.items() if has_adapter(k))
@@ -2272,6 +2479,7 @@ class Workbench:
                 if ready and not future.done(): future.set_result(True)
             await future
             self.event(job,'access_restored','已在本机核验招聘者页面，继续当前任务')
+            self.note_platform_login_ok(adapter_of(session).platform)  # 12-12 账号交接：新账号登录检查通过 → done
         finally:
             self.answers.pop(job['id'],None)
             self.access_sessions.pop(job['id'],None)
@@ -2306,6 +2514,9 @@ class Workbench:
         # 被拦就到此结束：不启动浏览器、不操作页面，写明原因；不是页面或执行器出错，不排自动重启，也不生成“任务异常”待办（冷静期另有风险待办）。
         blocked = (Workbench.boss_run_blocker(self,job['mode'],internal=bool(job.get('account_runner'))) if is_boss else
                    Workbench.run_blocker(self,job['mode'],internal=bool(job.get('account_runner')),platform=platform) if platform else None)
+        if not blocked and platform:
+            handover=Workbench.handover_blocker(self,platform)  # 12-12：排队期间开始了账号交接
+            if handover:blocked=('account_handover',handover)
         if blocked:
             from .logbook import log
             if blocked[0]=='platform_risk_cooldown':log('state',type='platform_risk_cooldown',step='run_refused',stage='execute',run_id=job['id'],mode=job['mode'],actor='system',reason='platform_risk_cooldown')
@@ -2376,6 +2587,8 @@ class Workbench:
                 reply = await self.question(job, "reply", "请在独立的 BOSS 浏览器窗口手动完成登录，并进入招聘者端、打开拟试跑的已创建岗位。完成后在这里回复；也可以直接在聊天中告诉我已登录。等待期间不会调用 AI 或采集登录画面。"
                                             if is_boss or not platform else f"请在独立的 {platform_label(platform)} 浏览器窗口手动完成登录，并进入招聘者端。完成后在这里回复；也可以直接在聊天中告诉我已登录。等待期间不会调用 AI 或采集登录画面。")
                 obs = await session.observe(False)
+                from . import account_handover as ah
+                if platform and ah.waiting_login(self.db,platform) and ah.logged_in(platform,obs):self.note_platform_login_ok(platform)  # 12-12 账号交接：新账号登录后 → done
                 job["result"] = {"success": True, "summary": "已结束手动登录；本机浏览器窗口将保持打开并供后续岗位任务复用。登录权限与岗位可见性将在读取岗位时核验。", "result": {"reply": reply, "page_url": obs.url}}
                 job["status"] = "succeeded"
             elif job['mode'] in ACCOUNT_RUNNER_MODES.values():
@@ -2914,6 +3127,11 @@ def make_server(manager: Workbench, port: int = 8765):
                         body=entry.get('body')
                         if body is None:body=entry['body']=json.dumps(entry['state'],ensure_ascii=False).encode()
                         self.send(body,headers={'ETag':entry['etag']})
+                elif re.fullmatch(r'/api/account-envs/[A-Za-z0-9_%:.-]+/handover',path):
+                    # 12-12 账号交接：确认框的拒绝原因与数字（只读）。
+                    async def handover_preview():return manager.account_handover_preview(path.split('/')[3])
+                    try:self.send(manager.call(handover_preview()))
+                    except ValueError as exc:self.send({"error": str(exc)}, 400)
                 elif re.fullmatch(r"/api/cases/[a-f0-9]{32}/rehearsals", path):
                     # 11-30 猎聘外联演练 Task 7：岗位页“首聊演练”区按需取最近 10 批（状态快照不另带）。
                     from .browser_errands import rehearsal_view
@@ -2989,6 +3207,8 @@ def make_server(manager: Workbench, port: int = 8765):
                     day=date.fromisoformat(self.path.rsplit('/',1)[1])
                     self.send(generate(manager,day))
                     return
+                held=re.fullmatch(r'/api/cases/([a-f0-9]{32})/(resume-archive|decision-retry|config|must-haves|autonomy|rebind)',self.path)
+                if held and manager.case_write_blocker(held.group(1)):raise ValueError(manager.case_write_blocker(held.group(1)))  # 12-12 账号交接写库期间
                 if re.fullmatch(r'/api/tasks/[a-f0-9]{32}/greetings/[a-f0-9]{32}/recheck',self.path):
                     tid,cid=self.path.split('/')[3],self.path.split('/')[5]
                     if cid not in manager.definitions.get(tid)['config']['case_ids']:raise ValueError('岗位不属于当前任务')
@@ -3097,6 +3317,11 @@ def make_server(manager: Workbench, port: int = 8765):
                 elif re.fullmatch(r'/api/attention/[a-f0-9]{32}/answer',self.path):
                     todo=manager.db.get('attention',self.path.split('/')[3])
                     result=manager.call(manager.planning.submit(body.get('task_id'),body,todo))
+                elif re.fullmatch(r'/api/account-envs/[A-Za-z0-9_%:.-]+/handover',self.path):
+                    # 12-12 账号交接：body {'confirm': true, 'abandon_resumes': bool}；建记录后立即返回，后面的步骤在后台做。
+                    result=manager.call(manager.start_account_handover(self.path.split('/')[3],body))
+                elif re.fullmatch(r'/api/account-envs/[A-Za-z0-9_%:.-]+/handover/rollback',self.path):
+                    result=manager.call(manager.rollback_account_handover(self.path.split('/')[3],body))
                 elif re.fullmatch(r'/api/outreach-level/[a-z_]+',self.path):
                     # 12-02 猎聘第 3b 批 Task 7：管理员调低或锁定首聊级别（不能调高）。
                     result=manager.call(manager.set_outreach_level(self.path.split('/')[3],body))
@@ -3137,6 +3362,8 @@ def make_server(manager: Workbench, port: int = 8765):
                     # 12-07：还没纳入验证后发布任务的岗位，在岗位页直接保存必须项（加入任务时随快照一起验收）。
                     from .job_config import save_must_haves
                     result=save_must_haves(manager.cases,manager.cases.load(self.path.split('/')[3]),body)
+                elif re.fullmatch(r"/api/cases/[a-f0-9]{32}/rebind", self.path):
+                    result = manager.rebind_boss_job(self.path.split('/')[3], body)  # 12-12 账号交接后 BOSS 岗位重新绑定职位（交接写库期间由上面的 case_write_blocker 拦）
                 elif re.fullmatch(r"/api/cases/[a-f0-9]{32}/autonomy", self.path):
                     result = manager.call(manager.autonomy(self.path.split('/')[3],body))
                 elif re.fullmatch(r"/api/runs/[a-f0-9]{32}/action", self.path):

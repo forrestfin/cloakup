@@ -16,6 +16,7 @@ import time
 
 from .autonomy import day_key, intent_labels, local_brief, next_step, compose_reply, trace_hash
 from .access import risk_record_level, state_risk
+from .account_handover import handed_over, unsettled
 from .llm import LLM
 from .pacing import jitter, lognormal, stable_fraction
 from .logbook import log
@@ -188,8 +189,9 @@ def reconcile_delivery(store, case, candidate, snapshot, binding, platform: str 
     """Read-only receipt matching; a supplied binding must already be verified."""
     # Reconcile a previously ambiguous send from the real bound chat. This
     # only reads delivered messages; it never authorizes or repeats a click.
+    # 12-12 账号交接：旧账号的发件（handed_over）不在新账号的会话里核对、也不改写，原样保留。
     for draft in candidate['outbox']:
-        if draft['status']!='delivery_unknown':continue
+        if draft['status']!='delivery_unknown' or handed_over(draft):continue
         before_ids=draft.get('pre_send_history_ids')
         if before_ids is None:
             if draft['intent']!='first_contact':continue
@@ -202,7 +204,7 @@ def reconcile_delivery(store, case, candidate, snapshot, binding, platform: str 
                 'conversation':binding,'message_id':matches[0]['external_id'],'delivery_status':matches[0]['status'],'status_evidence':matches[0].get('status_evidence'),
                 'url':adapter_for(platform).chat_url,'at':time.time(),'reconciled':True})
     for draft in candidate['outbox']:
-        if draft['status']=='delivery_unknown':
+        if draft['status']=='delivery_unknown' and not handed_over(draft):
             from .receipt_policy import recovery_status,continuation
             draft['verification']={**recovery_status(draft),'continuation_actions':continuation(candidate,snapshot),'at':time.time(),'state':'not_confirmed',
                 'reason':'当前加载的真实会话中尚无唯一新增送达消息；不等于发送失败',
@@ -347,12 +349,12 @@ async def dispatch_reply(manager,job,session,case,candidate,snapshot,step):
     incoming=reply_target(candidate,case.get('platform') or 'boss')
     if not incoming and not step.get('nudge') and not step.get('resume_receipt_ack'):return
     store=manager.cases;cid=candidate['id'];reply_id=incoming['external_id'] if incoming else 'initial'
-    if any(m['status'] in ('sending','delivery_unknown') for m in candidate['outbox']):
+    if unsettled(candidate):  # 12-12 终审 I-3：旧账号上回执不明的发件（handed_over）不挡新账号的回复
         from .receipt_policy import continuation
         if not step.get('resume_receipt_ack') or 'acknowledge_resume' not in continuation(candidate,snapshot):return
     if candidate.get('status') in TERMINAL:return
     today=day_key()
-    count=sum(1 for m in candidate['outbox'] if m.get('claimed_at') and day_key(m['claimed_at'])==today)
+    count=sum(1 for m in candidate['outbox'] if m.get('claimed_at') and not handed_over(m) and day_key(m['claimed_at'])==today)
     if count>=case['autonomy']['max_messages_per_candidate_day']:return
     if step['action']=='wait':return
     if step['action']=='stop':
@@ -540,10 +542,10 @@ def resume_collection_due(case,person):
     if set(intent_labels(person['inbox'][-1]['text']))&{'decline','later'}:return False
     from .followup import evaluate
     if evaluate(case,person,platform=case.get('platform') or 'boss')['state']=='exhausted':return False
-    if any(m['status'] in ('sending','delivery_unknown') for m in person.get('outbox',[])):return False
+    if unsettled(person):return False
     pending_request=next((a for a in reversed(person.get('platform_actions',[])) if a.get('kind')=='ask_resume' and a['status'] in ('claimed','awaiting_verification','pending')),None)
     reply=person['inbox'][-1]
-    if pending_request and reply['external_id']!=person.get('handled_reply_id') and 'interest' in intent_labels(reply['text']) and reply.get('observed_at',0)>=pending_request.get('at',0) and not any(m['status'] in ('sending','delivery_unknown') for m in person.get('outbox',[])):return True
+    if pending_request and reply['external_id']!=person.get('handled_reply_id') and 'interest' in intent_labels(reply['text']) and reply.get('observed_at',0)>=pending_request.get('at',0) and not unsettled(person):return True
     if any(a.get('kind') in ('ask_resume','exchange_phone','exchange_wechat') and a['status']!='obtained' for a in person.get('platform_actions',[])):return False
     return True
 
@@ -661,7 +663,7 @@ RECEIPT_RECHECK_STEPS=(1800,7200,86400);RECEIPT_RECHECK_WINDOW=86400
 
 
 def _oldest_unknown(person):
-    unknown=[m for m in (person or {}).get('outbox',[]) if m['status']=='delivery_unknown']
+    unknown=[m for m in (person or {}).get('outbox',[]) if m['status']=='delivery_unknown' and not handed_over(m)]  # 旧账号的不再为回执复查
     return min(unknown,key=lambda m:m.get('claimed_at') or m.get('created_at') or 0) if unknown else None
 
 
@@ -934,10 +936,9 @@ def reveal_targets(manager,job,case):
     deferred_due=[chat_id for chat_id in case.get('deferred_chat_ids',[]) if deferred_recheck_due(case,chat_id) and not stale_chat(chat_id)] if case.get('deferred_chat_ids') and not withdrawn_case(manager,case['id']) else []
     # 12-03 现场：BOSS 21 位的来信没回，会话被后来的消息挤出可视区，系统每轮都看不到它们。有来信没回、不在暂缓、下一步要写回复的会话也滚出来，
     # 每轮最多 REPLY_REVEAL_PER_ROUND 条（来信最早的先），控制滚动次数。
-    from .decision_runtime import hold_pending
     now=time.time()
-    waiting=[p for p in by_chat.values() if _reply_due(p,case.get('platform') or 'boss') and not contact_stale(p) and not hold_pending(p,case)
-             and not p.get('decision_wait_until',0)>now and next_step(p)['action'] not in ('wait','handoff')]
+    # 12-12 猎聘现场：一条已转人工、对方明确不考虑的旧来信每轮滚 18 屏去找，当天约 160 次页面操作。与 _reply_backlog 用同一个口径（_reply_expected）。
+    waiting=[p for p in by_chat.values() if _reply_expected(p,case,case.get('platform') or 'boss',now)]
     waiting.sort(key=lambda p:(p.get('inbox') or [{}])[-1].get('observed_at') or 0)
     reply_due=[p['conversation']['chat_id'] for p in waiting][:REPLY_REVEAL_PER_ROUND]
     # 12-04：本岗位这一轮是只读轮（重启第一轮、会话选择恢复）时不回复，也就不为回复滚动。
@@ -957,7 +958,8 @@ ADMIN_MANUAL_SKIPPED='管理员手动发起的会话不接手：最早一条是�
 
 def _automated_first_contact(m,statuses=('sent','sending','delivery_unknown')):
     # 12-02 第 3b 批 Task 6：管理员按系统记录代点的首聊（admin_on_behalf，已在会话里对上）同样算系统发起。
-    return m.get('approval_actor') in ('automation','admin_on_behalf') and m.get('intent')=='first_contact' and m.get('status') in statuses
+    # 12-12 账号交接：旧账号的首聊（handed_over）不算本账号系统发起，也不再与新账号的会话核对回执。
+    return m.get('approval_actor') in ('automation','admin_on_behalf') and m.get('intent')=='first_contact' and m.get('status') in statuses and not handed_over(m)
 
 
 def _first_contact_matcher(P):
@@ -1308,14 +1310,14 @@ async def sync_and_follow(manager,job,session,case):
         from .resume_closure import pending as closure_pending
         receipt_due=bool(c and c.get('resumes') and closure_pending(c))
         contact_pending=P.consent.needs_sync(case,c)
-        pending_ack=bool(c and c.get('pending_question_id') and c.get('inbox') and c['inbox'][-1]['external_id']==c['pending_question_id'] and not any(m['status'] in ('sending','delivery_unknown') or (m.get('decision',{}).get('pending_ack') and m['decision'].get('reply_id')==c['pending_question_id'] and m['status']=='sent') for m in c['outbox']))
+        pending_ack=bool(c and c.get('pending_question_id') and c.get('inbox') and c['inbox'][-1]['external_id']==c['pending_question_id'] and not unsettled(c) and not any((m.get('decision',{}).get('pending_ack') and m['decision'].get('reply_id')==c['pending_question_id'] and m['status']=='sent') for m in c['outbox']))
         from .resume_archive import archive_pending as needs_archive
         archive_pending=needs_archive(c)
         from .decision_runtime import reply_target
         from .answering import answer_question
         hidden=reply_target(c,case.get('platform') or 'boss') if c else None
         hidden_question=bool(hidden and hidden.get('external_id')!=c.get('handled_reply_id') and answer_question(case,hidden.get('text',''),person=c)['action'] in ('answer','defer') and hidden.get('external_id')!=(c.get('inbox') or [{}])[-1].get('external_id'))
-        pending_reply=bool(c and c['status'] not in TERMINAL and c.get('inbox') and (next_step(c)['action']!='wait' or can_revisit_question(case,c) or c.get('harness_feedback_pending') or hidden_question) and (not any(m['status'] in ('sending','delivery_unknown') for m in c['outbox']) or any(m.get('verification',{}).get('continuation_actions') for m in c['outbox'])))
+        pending_reply=bool(c and c['status'] not in TERMINAL and c.get('inbox') and (next_step(c)['action']!='wait' or can_revisit_question(case,c) or c.get('harness_feedback_pending') or hidden_question) and (not unsettled(c) or any(m.get('verification',{}).get('continuation_actions') for m in c['outbox'] if not handed_over(m))))
         consent_pending=bool(c and any(is_permission_text(m.get('text','')) for m in c.get('inbox',[])) and not any(a.get('kind')=='accept_resume' for a in c.get('platform_actions',[])) and not c.get('resumes'))
         from .decision_runtime import hold_pending
         # 等管理员答复的暂缓没有重试时间，也算冷却中；候选人来新消息时由“新未读”“列表摘要变化”打开。
@@ -1438,7 +1440,7 @@ async def sync_and_follow(manager,job,session,case):
         case=store.load(case['id']);c=store.candidate(case,c['id'])
         identity={**c['conversation'],'header':snap.get('header','')}
         pending=[p for p in case['candidates'].values() if p['id']!=c['id'] and not p.get('conversation') and
-                 any(m['status']=='delivery_unknown' for m in p.get('outbox',[])) and professional_identity_matches(p['profile'],identity)]
+                 any(m['status']=='delivery_unknown' and not handed_over(m) for m in p.get('outbox',[])) and professional_identity_matches(p['profile'],identity)]
         if len(pending)==1:
             reconcile_delivery(store,case,pending[0],snap,c['conversation'],platform=P.platform)
         if not P.writes_enabled:pass  # 只读接入的平台：不回复、不同意接收，运行参数怎么写都一样
@@ -1553,6 +1555,12 @@ async def _set_aside_changed_profile(manager,job,session,case_id,cid,exc,*,rehea
     # 终审 Minor 8：演练不写这句（日报会把它算成首聊时的“资料核对时变化”）；演练记录里这一位写“资料核对时变化，已放下”。
     if not rehearsal:manager.event(job,'step',f'{name} 的资料在核对时发生变化，未打招呼；先放下这一位，返回收件检查')
     return False
+
+
+def _handed_over_list(store,db,platform):
+    """设计 §5.7 旧账号联系过的人：该平台交接过（库里有交接记录）才读名单，名单要读全部岗位；没交接过返回空，首聊不多读。"""
+    from . import account_handover as AH
+    return AH.handed_over_people(store,platform) if db is not None and AH.current(db,platform) else []
 
 
 async def first_contact(manager,job,session,case,*,rehearsal=None):
@@ -1732,8 +1740,19 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
         job['screening_failures']={day:{**counts,case['id']:entry}}
         if hasattr(manager,'persist'):manager.persist(job)
 
+    old_hits=0  # 打开详情后比对出是旧账号联系过的人：与初筛不符合一样算“这一批看过的都不能联系”
     def screened_out():
-        return reviewed>0 and rejected+failed==reviewed
+        return reviewed>0 and rejected+failed+old_hits==reviewed
+    # 12-12 账号交接（设计 §5.7）：旧账号联系过的人不再首聊。名单覆盖本平台所有岗位，一批读一次：放在本批的计数器里（只在内存，不写进记录），
+    # 同一批的多次调用共用；没有计数器的调用（演练、单次调用）每次调用读一次。日志只记岗位、候选人编号与命中方式。
+    from . import account_handover as AH
+    if funnel is not None and 'old_people' in funnel:old_people=funnel['old_people']
+    else:
+        old_people=_handed_over_list(store,db,P.platform)
+        if funnel is not None:funnel['old_people']=old_people
+    def old_account(cid,by):
+        log('action',type='handed_over_contact',platform=P.platform,case_id=case['id'],candidate_id=cid,by=by,actor='executor')
+        if by=='card':skip(cid,'旧账号联系过')  # 打开过详情的已算进 opened，不再记成卡片跳过
     while index<len(pool):
         card=pool[index];index+=1
         if funnel is not None:funnel['left']=len(pool)-index  # 这张之后还没看的卡片数
@@ -1745,6 +1764,9 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
         if FM and FM.surname_pending(case,card.get('platform_label')):skip(cid,'同姓的招呼还没对上，先等一轮');continue
         if card.get('contact_label')!='打招呼':skip(cid,'已沟通或不可联系');continue
         if '暂不考虑' in card.get('availability',''):skip(cid,'求职状态暂不考虑');continue
+        # 开详情前：卡片编号在名单里（省下看资料额度）；之前打开详情比对出是旧账号联系过的人（handed_over_match）也不再打开。
+        if AH.card_seen(old_people,card['geek_id']):old_account(cid,'card');continue
+        if c and c.get('handed_over_match'):skip(cid,'旧账号联系过');continue
         if c and (c['status'] in TERMINAL or c.get('conversation') or any(m['status'] in ('sending','sent','delivery_unknown')+FIRST_CONTACT_SETTLED for m in c['outbox'])):skip(cid,'已有沟通记录');continue
         if rehearsal is not None and c and c.get('rehearsal_seen_at'):skip(cid,'之前的演练已看过');continue
         terms=case.get('execution',{}).get('outreach_terms',[])
@@ -1844,6 +1866,11 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
             # 12-02 15:43：决定被挡下（计划、授权等全局条件）就结束本批，猎聘把这位的详情标签页关掉，不留在执行浏览器里。
             elif LC is not None:await _close_detail_quietly(P,session,None)
             return 'blocked'
+        # 打开详情、Harness 决定联系之后，起草与占位之前：与名单做本机身份比对（只从会话导入、没有卡片编号的旧候选人靠这一道），对上就不联系、看下一位。
+        if old_people and AH.same_person(old_people,P.platform,c['profile']):
+            case=store.load(case['id']);c=store.candidate(case,cid);c['handed_over_match']={'at':time.time(),'by':'profile'};store.save(case)
+            old_hits+=1;old_account(cid,'profile');note(cid,decision='skip',reason='旧账号联系过')
+            pool,index=await move_on(case,card);continue
         if rehearsal is not None:
             # 演练停在发送前：记下 Harness 的决定，关详情，看下一位；不写草稿、不授权、不创建开聊适配、不占位。
             note(cid,decision='contact',reason=_harness_reason(store,case['id'],cid,opened_at))
@@ -2202,7 +2229,7 @@ def outreach_day_facts(manager,platform,day):
         if job_quota.case_platform(case)!=platform:continue
         for person in case['candidates'].values():
             for m in person.get('outbox') or []:
-                if m.get('intent')!='first_contact' or m.get('approval_actor')!='automation' or m.get('status') not in ('sent','delivery_unknown'):continue
+                if m.get('intent')!='first_contact' or m.get('approval_actor')!='automation' or m.get('status') not in ('sent','delivery_unknown') or handed_over(m):continue  # 12-12 终审 I-5：旧账号的首聊不算
                 at=m.get('claimed_at') or m.get('sent_at')
                 if m['status']=='sent':sent+=on(at)
                 else:unknown+=on(at);prev_unknown+=bool(prev) and on(at,prev)
@@ -2350,23 +2377,27 @@ def outreach_waits_for_inbox(job,case_ids,now=None):
     return any(pending.get(cid,0)>now for cid in case_ids)
 
 
-def _reply_backlog(manager,case_ids,platform='boss',now=None):
-    """12-03 回复优先：这些岗位里有没有“有来信没回”且没在暂缓、冷却中的候选人（_reply_due 同一口径）。只读。"""
+def _reply_expected(person,case,platform='boss',now=None):
+    """12-12：这位候选人有来信没回、而且系统接下来会回（“来信积压”和“从列表里滚出来”共用的口径）。只读。
+    不算的：在暂缓或冷却中；超过 7 天没沟通、已交接、已转人工（12-08 现场，卡片类来信系统不自动回复）、
+    有回执不明的消息（不重发、等回执）；下一步是等待、交接或停止沟通。"""
     from .decision_runtime import hold_pending
+    from .followup import contact_stale
+    now=time.time() if now is None else now
+    if not _reply_due(person,platform):return False
+    if person.get('decision_wait_until',0)>now or hold_pending(person,case):return False
+    if contact_stale(person) or person.get('handoff') or person.get('manual_review') or unsettled(person):return False
+    return next_step(person)['action'] not in ('wait','handoff','stop')
+
+
+def _reply_backlog(manager,case_ids,platform='boss',now=None):
+    """12-03 回复优先：这些岗位里有没有“有来信没回”且系统接下来会回的候选人（_reply_expected）。只读。
+    12-07 现场：BOSS 自 12-03 起没开过首聊；12-08 现场：猎聘一上午没开首聊，挡住的是已转人工的卡片类来信和下一步是停止沟通的会话。"""
     now=time.time() if now is None else now
     for cid in case_ids:
         try:case=manager.cases.load(cid)
         except Exception:continue
-        for person in (case.get('candidates') or {}).values():
-            if not _reply_due(person,platform):continue
-            if person.get('decision_wait_until',0)>now or hold_pending(person,case):continue
-            # 12-07 现场：BOSS 自 12-03 起没开过首聊。系统本来就不会再回的不算积压（与 reveal_targets 滚出要回复的会话同一口径）：
-            # 超过 7 天没沟通、已交接、有回执不明的消息（不重发、等回执）、下一步是等待或交接。
-            from .followup import contact_stale
-            # 12-08 现场：猎聘一上午没开首聊，挡住的是已转人工的卡片类来信（manual_review，系统不自动回复）和下一步是停止沟通的会话。
-            if contact_stale(person) or person.get('handoff') or person.get('manual_review') or any(m.get('status') in ('sending','delivery_unknown') for m in person.get('outbox') or []):continue
-            if next_step(person)['action'] in ('wait','handoff','stop'):continue
-            return True
+        if any(_reply_expected(person,case,platform,now) for person in (case.get('candidates') or {}).values()):return True
     return False
 
 
@@ -2761,7 +2792,7 @@ def _outreach_ready(manager,job,cid,held,due,env='boss:default'):
     return bool(case.get('autonomy',{}).get('enabled')) and bool(case.get('execution',{}).get('new_contacts',True))
 
 
-def _pick_outreach_case(manager,member,ready,drained,day,platform='boss'):
+def _pick_outreach_case(manager,member,ready,drained,day,platform='boss',prefer=None):
     """选该任务本轮开首聊批次的岗位：只在参与首聊（未撤下）的岗位中按当天额度与权重选；账号满 8（有级别的平台按当前级别，只数本平台）或任务达到当天目标时不选。
     没有每日总额设置的旧任务按成员顺序取第一个可开聊的岗位，额度由 first_contact 入口按岗位自己的上限复核。"""
     cfg=copy.deepcopy(manager.definitions.get(member['id'])['config'])
@@ -2779,6 +2810,8 @@ def _pick_outreach_case(manager,member,ready,drained,day,platform='boss'):
     # 只有推荐页当天没人可联系的岗位让出额度；暂时不能开聊（放下、隔离、话术核验未到期等）的岗位还有份额时，不把它的额度给已用完份额的岗位。
     shares=job_quota.allocate(job_quota.task_target(member['id'],limit,day,**cap),weights)
     if usage.get(cid,0)>=shares[cid] and any(usage.get(k,0)<shares[k] for k in waiting):return None
+    # 12-12：上一批的找人列表还开着、还有没看的卡片（prefer，猎聘）时先接着做那个岗位，省一次搜索；它能开聊、没让出额度、当天份额还没用完才行，各岗位份额不变。
+    if prefer and prefer!=cid and prefer in weights and prefer not in skip and usage.get(prefer,0)<shares.get(prefer,0):return prefer
     return cid
 
 
@@ -2960,6 +2993,7 @@ async def run_account_executor(manager,job,session):
             next_at=min((s['next_at'] for s in states if s and s.get('next_at')),default=None)
             stage=('release_changed' if any(s and s.get('state')=='release_changed' for s in states) else
                    'job_not_validated' if any(s and s.get('state')=='job_not_validated' for s in states) else
+                   'needs_rebind' if any(s and s.get('state')=='needs_rebind' for s in states) else
                    'action_budget_day' if any(s and s.get('state')=='action_budget_day' for s in states) else 'action_budget_hour' if any(s and s.get('state')=='action_budget_hour' for s in states) else
                    'action_budget_navigate' if any(s and s.get('state')=='action_budget_navigate' for s in states) else
                    'resting' if any(s and s.get('state')=='resting' for s in states) else 'outside_window' if any(s and s.get('state')=='outside_window' for s in states) else 'waiting_policy')
@@ -2969,6 +3003,8 @@ async def run_account_executor(manager,job,session):
                 budget=manager.account_execution.action_budget(**ekw) if stage.startswith('action_budget') else {}
                 manager.event(job,'step','发布版本已变化，任务暂停发送；请暂停并恢复任务以绑定新版本' if stage=='release_changed'
                               else '部分岗位验收已失效，这些岗位暂停发送，其他岗位继续' if stage=='job_not_validated'
+                              # 12-12 账号交接：岗位还没在新账号里重新绑定职位；待办 account_rebind 由 attention 生成，绑定后自动关闭。
+                              else '账号已交接，部分岗位要在新账号里重新绑定职位，这些岗位暂停收件和首聊，其他岗位继续' if stage=='needs_rebind'
                               # 11-28 第二批 D：页面操作预算用完只等不碰页面；当天用完由 attention 生成待办，次日自动关闭。
                               else f'本小时页面操作已达上限（{budget["hour_used"]}/{budget["hour_limit"]}），等到下一个整点再操作页面；期间不点击、不输入、不刷新、不打开会话，整点后收件和回复照常继续，系统自行恢复，不需要处理' if stage=='action_budget_hour'
                               else f'本小时整页跳转已达上限（{budget["navigate_used"]}/{budget["navigate_limit"]}），等到下一个整点再操作页面；期间不点击、不输入、不刷新、不打开会话，整点后收件和回复照常继续，系统自行恢复，不需要处理' if stage=='action_budget_navigate'
@@ -3198,7 +3234,9 @@ async def run_account_executor(manager,job,session):
                 # 11-28 二批终审：一批首聊要连着做完；本小时或今天剩下的页面操作不到 ACTION_HEADROOM 次就不开批，收件和回复照常。
                 # 12-03 回复优先：另给下一轮收件留 OUTREACH_INBOX_RESERVE 次（一批首聊约用掉 25–30 次，留余量免得来信又排到下一个整点）。
                 if not _page_room(manager,env) or not _inbox_reserve_room(manager,env):continue
-                cid=_pick_outreach_case(manager,member,lambda c,open_ids=open_ids:c in open_ids and _outreach_ready(manager,job,c,held,due,env),drained,day,P.platform)
+                open_list_of=getattr(P.recommend,'continuable',None)
+                cid=_pick_outreach_case(manager,member,lambda c,open_ids=open_ids:c in open_ids and _outreach_ready(manager,job,c,held,due,env),drained,day,P.platform,
+                                        prefer=open_list_of(session) if open_list_of else None)
                 if cid is None:continue
                 case=manager.cases.load(cid)
                 job['active_case_id']=cid;job['autopilot_stage']='first_contact'
@@ -3211,7 +3249,8 @@ async def run_account_executor(manager,job,session):
                 job['outreach_review_budget']=_review_budget(getattr(manager,'db',None),P.platform)
                 manager.event(job,'step',f'开始主动开聊批次，最多提交 {contact_attempts} 次')
                 # 12-02 猎聘第 3b 批 Task 5：猎聘每批重新定条件搜索，开批前清掉上一批的找人记录（否则再次进入会被当成同一批、拿到空列表）；BOSS 没有这一步。
-                if getattr(P.recommend,'reset',None):P.recommend.reset(session)
+                # 12-12：这一批还是上一批的岗位、它的找人列表还能接着看时不清（reset 自己判断），open_list 接着看、不再搜索。
+                if getattr(P.recommend,'reset',None):P.recommend.reset(session,cid)
                 funnel=new_funnel()  # 12-12：这一批在列表上的计数，批次结束写一条审计
                 try:session._outreach_funnel=funnel
                 except AttributeError:funnel=None
@@ -3251,6 +3290,9 @@ async def run_account_executor(manager,job,session):
                 finally:
                     job.pop('outreach_review_budget',None)
                     note_outreach_batch(manager,funnel,cid,confirmed,outcome,P.platform)
+                    # 12-12：这一批是不是接着上一批的列表看的；记下列表上还剩几张没看，下一批同岗位可以接着看（只有猎聘有）。
+                    list_continued=bool(getattr(P.recommend,'continued',lambda _s:False)(session))
+                    if getattr(P.recommend,'finish',None):P.recommend.finish(session,funnel.get('left') if isinstance(funnel,dict) and outcome in ('contacted','blocked') else None)
                     if funnel is not None:session._outreach_funnel=None
                     # 11-28 警告后降强度：开聊批次结束后不再立即重读沟通列表（原来每批成功后把各岗位收件时间清零），收件仍按约 20 分钟的轮询间隔。
                     manager.event(job,'step',f'主动开聊批次结束，已提交 {confirmed} 次，收件按轮询间隔继续')
@@ -3258,7 +3300,8 @@ async def run_account_executor(manager,job,session):
                 for parked in (job.get('outreach_exhausted') or {}).get(day) or []:
                     if parked not in drained:drained.append(parked)
                 if drained:job['outreach_exhausted']={day:drained}
-                if outcome=='no_candidates' and not confirmed:
+                # 12-12：接着上一批的列表看、这次没有可联系的人，只说明这份列表看完了，不算岗位今天没人：不让出额度，下一批重新搜索。
+                if outcome=='no_candidates' and not confirmed and not list_continued:
                     drained.append(cid);job['outreach_exhausted']={day:drained};manager.persist(job)
                     from .logbook import log
                     log('state',type='outreach_exhausted',case_id=cid,task_id=member['id'],actor='executor',reason='no_candidates')

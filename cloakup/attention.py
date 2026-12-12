@@ -6,6 +6,7 @@ from .access import risk_record_level
 from .faq import question_topic
 from .answering import answer_question
 from .sourcing_platform import adapter_for
+from . import account_handover as AH
 
 # 自动恢复失败原因（任务状态历史里的 auto_resume_failed:<code>）→ 给管理员的处理说明。
 AUTO_RESUME_FAILURES={
@@ -13,6 +14,8 @@ AUTO_RESUME_FAILURES={
     'release_not_validated':'该任务的发布版本尚未通过完整隔离验收。请在 Agent 工作空间验证并发布，然后恢复任务。',
     'release_diverged':'生效版本除常见问题外与已验收版本不一致。请重新建立草案、验证并发布，然后恢复任务。',
     'environment_check_failed':'服务重启后的环境检查未通过。请在执行环境 → 环境检查查看失败项，处理后恢复任务。',
+    'account_handover_in_progress':'账号交接正在进行（暂停任务、存档旧登录资料、写库或回滚）：期间不启动该平台的任何任务。交接进入“等待新账号登录”后这一限制自动解除，再按交接待办登录、重新绑定岗位。',
+    'account_handover':'账号已交接，交接前发布的版本作废：请在新账号里读职位列表、在岗位页重新绑定全部岗位，系统随后自动验收发布；发布后任务不会自动恢复，确认新账号正常后在任务页点继续。',
     'job_not_validated':'任务里有岗位的隔离验收已失效（岗位或必须项改动后需要重新验收），按发布规则不能直接启动。请在 Agent 工作空间重新验收这些岗位，然后恢复任务。',
 }
 
@@ -123,7 +126,11 @@ def label_platform_todos(desired,members,cases,runs,errands):
 AUTO_CLOSE_ONLY=('schedule_never_runs','launcher_halted','audit_migration_failed','platform_report_failed','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift','browser_isolation',
                  # 12-02 猎聘第 3b 批 Task 5：招呼语含联系方式的待办只随岗位话术改好关闭。fix round 1：代点待办、开聊弹窗对不上的待办可以写说明手动关闭
                  # （分别是决定不联系这一位、让下一批在页面上重新核对；执行器在安全点照此处理记录）。
-                 'liepin_greeting_contact')
+                 'liepin_greeting_contact',
+                 # 12-12 账号交接：重新绑定待办随岗位绑定关闭，登录待办随新账号登录检查通过关闭（放弃的简历、交接没完成两种可写说明关闭）。
+                 'account_rebind','account_handover_login',
+                 # 终审 M-6：交接写库没完成、回滚恢复记录没完成（平台一直被挡着）只随状态解除关闭；中止（aborted）的仍可写说明关闭。
+                 'account_handover_stuck')
 # 出错信息带这些字样的失败运行要管理员处理（登录、验证码、未配置、授权、凭据、输入框里有未发送文字）；workbench 的执行器看护也据此不自动重启。
 FAILURE_MARKS=('登录','验证码','未配置','授权','凭据','输入框已有')
 
@@ -298,6 +305,25 @@ class AttentionStore:
                     what+'，任务保持暂停，没有发送任何消息。需要：在 Agent 工作空间查看这次验收结果，按原流程建立草案、完成隔离验收并发布；'
                     '当前执行代码有了通过验收的发布后此待办自动关闭，但任务不会自动恢复，发布后请在任务页点继续。',
                     task_id=tid,failure_code=record['result'],job_label='、'.join(filter(None,(case_labels.get(cid,'') for cid in (member or {}).get('case_ids',[])))))
+        # 12-12 账号交接 §5.8：全部岗位重新绑定后系统自动验收发布没成功（场景失败，或试满 2 次）：任务保持暂停，交给管理员按原流程处理。
+        # 这次交接的版本发布了（生效版本带上交接编号）、交接被回滚或又交接了一次、任务停止或完成后自动关闭。
+        for record in self.db.list('handover_release'):
+            if record.get('result') not in ('failed','validation_failed'):continue
+            tid=record['id'];member=next((m for m in members if m['id']==tid),None)
+            if not member or member.get('status') in ('stopped','completed'):continue
+            from .agent_workspace import task_platform
+            if AH.gate_id(self.db,task_platform(self.db,tid))!=record.get('handover_id'):continue
+            try:
+                if self.db.get('agent_release',tid).get('handover_id')==record.get('handover_id'):continue
+            except FileNotFoundError:pass
+            stage={'draft':'建草案','validate':'完整隔离验收','publish':'发布'}.get(record.get('stage'),str(record.get('stage') or ''))
+            what=('账号交接、全部岗位重新绑定后，系统自动跑了完整隔离验收，以下场景没有通过：'+'、'.join('岗位「'+str(f.get('job_label') or '')+'」的 '+str(f.get('scenario'))+' 场景' for f in record.get('failed_scenarios') or [])+'。已做：没有发布新版本、不再自动重试'
+                  if record['result']=='validation_failed' else
+                  '账号交接、全部岗位重新绑定后，系统自动验收发布已尝试 '+str(record.get('attempts',0))+' 次仍没有完成（最后一次在'+stage+'出错：'+str(record.get('error') or '未知错误')+'）。已做：停止自动尝试')
+            add('handover_release:'+tid+':'+str(record.get('handover_id')),'auto_release_failed','账号交接后自动验收未通过',
+                what+'，任务保持暂停，没有发送任何消息。需要：在 Agent 工作空间查看这次验收结果，建立草案、完成隔离验收并发布；'
+                '发布后此待办自动关闭，但任务不会自动恢复，确认新账号正常后请在任务页点继续。',
+                task_id=tid,failure_code=record['result'],job_label='、'.join(filter(None,(case_labels.get(cid,'') for cid in member.get('case_ids',[])))))
         # 平台风险提示（操作过于频繁／环境存在异常／账号存在异常）：系统已立即暂停任务，看护、自愈、重启后恢复都不会拉起，只能管理员处理。
         # 任务恢复运行（或管理员改成其他状态）后自动解除。
         for member in members:
@@ -579,7 +605,7 @@ class AttentionStore:
         for case in cases:
             # 11-27 旧 QE：撤下岗位的旧会话认不出，候选人来了新消息系统也不会回，交给人工。每次新消息一条，管理员回复后可记录处理完成。
             for chat_id,info in (case.get('withdrawn_unreadable') or {}).items():
-                if chat_id not in case.get('deferred_chat_ids',[]):continue  # 已恢复正常处理或不在列表里了
+                if chat_id not in case.get('deferred_chat_ids',[]) or AH.old_chat(case,chat_id,info.get('at')):continue  # 已恢复正常处理或不在列表里了；12-12 旧账号的会话不再提醒
                 label=case.get('job',{}).get('label','')
                 add('withdrawn_chat:'+case['id']+':'+chat_id+':'+str(int(info.get('at') or 0)),'withdrawn_chat','旧岗位会话需人工回复',
                     (info.get('receiver') or '一位候选人')+'在已撤下的岗位「'+label+'」的会话里有新消息，但系统认不出这条旧会话（会话头部的沟通职位和岗位名对不上），不会自动回复。'
@@ -672,6 +698,7 @@ class AttentionStore:
                 return next((p for p in case.get('candidates',{}).values() if not p.get('alias_of') and (p.get('conversation') or {}).get('chat_id')==chat_id),None)
             def name_of(person):return (person or {}).get('profile',{}).get('display_name') or '一位候选人'
             for chat_id in case.get('missing_chat_ids') or []:
+                if AH.old_chat(case,chat_id):continue  # 12-12 账号交接：旧账号的会话新账号本来就看不到
                 person=person_of(chat_id)
                 add('missing_chat:'+case['id']+':'+chat_id,'missing_chat',name_of(person)+' 的会话在 BOSS 上找不到了',
                     '系统多次把 BOSS 沟通列表翻到最底部，都找不到和这位候选人的会话。常见原因：会话超过 30 天被平台收起、被删除，或对方换了沟通岗位。'
@@ -689,6 +716,7 @@ class AttentionStore:
             since=case.get('deferred_chat_since') or {}
             from .autopilot import DEFERRED_RECHECK_LIMIT
             for chat_id in case.get('deferred_chat_ids') or []:
+                if AH.old_chat(case,chat_id,since.get(chat_id)):continue  # 12-12 账号交接：旧账号的会话不再提醒
                 stopped=(case.get('deferred_chat_failures') or {}).get(chat_id,0)>=DEFERRED_RECHECK_LIMIT
                 if time.time()-since.get(chat_id,0)<ISOLATED_TODO_SECONDS and not stopped:continue
                 person=person_of(chat_id)
@@ -716,7 +744,7 @@ class AttentionStore:
             blocked={}
             for number,c in enumerate(case.get('candidates',{}).values(),1):
                 hit=c.get('contact_blocked') or {}
-                if c.get('alias_of') or not hit.get('source_id') or any(m.get('status')=='sent' and (m.get('created_at') or 0)>hit.get('at',0) for m in c.get('outbox',[])):continue
+                if c.get('alias_of') or AH.retired(c) or not hit.get('source_id') or any(m.get('status')=='sent' and (m.get('created_at') or 0)>hit.get('at',0) for m in c.get('outbox',[])):continue
                 group=blocked.setdefault(hit['source_id'],{'numbers':[],'categories':[],'candidate_ids':[]})
                 group['numbers'].append(number);group['candidate_ids'].append(c['id'])
                 group['categories']+=[k for k in hit.get('categories') or [] if k not in group['categories']]
@@ -773,7 +801,8 @@ class AttentionStore:
                     '已做：系统没有点“立即开聊”、没有发出消息，已关掉弹窗并释放发送占位；这个岗位当天不再首聊，其他岗位的首聊、回复和追聊照常，之后的批次会再核对一次。'
                     '需要：'+need+'。岗位的首聊话术或绑定职位改动后此待办自动关闭；平台那边改好的，下一次开聊核对通过时自动关闭，也可以写一句说明后关闭（下一批会在页面上重新核对）。',case_id=case['id'],job_label=label,mismatch=held.get('mismatch'))
             for c in case.get('candidates',{}).values():
-                if c.get('alias_of'):continue
+                # 12-12 账号交接：还没在新账号出现的旧候选人不再生成任何候选人层面的待办；在新账号来信的，下面只跳过带 handed_over 的旧发件。
+                if c.get('alias_of') or AH.retired(c):continue
                 refs={'case_id':case['id'],'candidate_id':c['id'],'job_label':case['job']['label']}
                 # 决策暂缓和平台回执核验由执行器自己重试，不发给管理员。
                 # 知识库没有答案的问题在下面单独生成待办。
@@ -781,14 +810,14 @@ class AttentionStore:
                 # 11-26 周全起：简历归档失败只留在候选人记录里，管理员不知道这份简历没推到飞书群。
                 for source,state in (c.get('resume_archives') or {}).items():
                     from .resume_archive import retryable
-                    if state.get('status')=='failed' and not retryable(state):
+                    if state.get('status')=='failed' and not retryable(state) and not AH.predates(c,state.get('at')):  # 12-12 交接前的归档失败不再提醒
                         add('resume_archive:'+case['id']+':'+c['id']+':'+source,'resume_archive','简历未能归档','已收到候选人的附件简历，但系统没能下载存档（'+str(state.get('error') or '原因未知')[:120]+'），因此也没有推送到飞书简历群。请在候选人详情的“简历归档”里点重新归档，系统会在下次拜访该会话时重新下载并推送；存档成功后此待办自动解除。',**refs)
                 # 11-28 终审：回执不明满 24 小时后系统不再重开会话核对（autopilot.RECEIPT_RECHECK_WINDOW），也不重发；这位候选人的自动回复一直卡着，必须告诉管理员。
                 # 管理员在 BOSS 看过后可写说明关闭；消息离开“回执不明”（核实送达或未送达）后自动关闭。
                 from .autopilot import RECEIPT_RECHECK_WINDOW
                 for m in c.get('outbox',[]):
                     since=m.get('claimed_at') or m.get('created_at')
-                    if m.get('status')!='delivery_unknown' or not since or time.time()-since<RECEIPT_RECHECK_WINDOW:continue
+                    if m.get('status')!='delivery_unknown' or AH.handed_over(m) or not since or time.time()-since<RECEIPT_RECHECK_WINDOW:continue
                     # 11-30 管理员：回执不明超过 7 天不再核对、直接放下（仍记回执不明、不重发），待办随之自动关闭。
                     from .followup import STALE_CONTACT_DAYS
                     if time.time()-since>STALE_CONTACT_DAYS*86400:continue
@@ -880,7 +909,7 @@ class AttentionStore:
                 target=reply_target(c,case.get('platform') or 'boss')  # 12-01 3a 终审 M1：按岗位所属平台
                 cards={m.get('external_id') for m in c.get('history',[]) if m.get('direction')=='in' and m.get('card')}  # 12-01 3a 设计 5.7：卡片转人工另有待办
                 for last in incoming:
-                    if last.get('external_id') in cards:continue
+                    if last.get('external_id') in cards or AH.predates(c,last.get('observed_at')):continue  # 12-12 交接前的来信属于旧账号，不再出待办
                     # 已对这条问题发出实质回答并确认送达：管理员补充的答案已经给到候选人，待办完成。
                     if answered(c,last['external_id']):continue
                     if _resume_card(last):continue
@@ -901,6 +930,7 @@ class AttentionStore:
                         add('question:'+case['id']+':'+c['id']+':'+last['external_id'],'question','候选人问题需顾问确认','请在沟通记录中查看原问题，补充已确认的岗位事实或由顾问接续；系统不会猜测具体条件。',planning_request_id=feedback['id'] if feedback else None,question=last.get('text',''),reply_id=last['external_id'],topic=question_topic(last.get('text','')),**refs)
                 # 已取得简历后转顾问接续属于正常流程：简历已由飞书简历群交付，不再生成“待顾问接续”待办，也不推送给管理员。
                 # 候选人上的 handoff 标记保留，用于阻止后续追聊；异常（发送失败、问题待答等）仍照常生成待办。
+        self._handover_todos(add,cases)
         # 12-09 Windows 去掉 VNC Task 2：平台浏览器资料和另一个平台共用目录或种子相同，启动前被拒绝（browser_isolation.prepare 记库）；下一次启动校验通过（记 ok）自动关闭。
         from .browser_isolation import KIND as BI_KIND, todos as bi_todos
         for item in bi_todos(self.db.list(BI_KIND)):
@@ -995,6 +1025,59 @@ class AttentionStore:
                 old['history'].append({'at':now,'action':'source_cleared',**({'note':note} if note else {})})
                 self.db.put('attention',ident,old)
         return sorted(({**t,'manual_close':t.get('kind') not in AUTO_CLOSE_ONLY} for t in self.db.list('attention')),key=order)
+
+    def _handover_todos(self,add,cases):
+        """12-12 账号交接（设计 §5.5、§5.8）：每个待重新绑定的岗位一条；当前交接记录在等新账号登录、放弃了简历、或没完成时各一条。"""
+        used={}
+        for case in cases:
+            if not case.get('needs_rebind'):continue
+            platform=case.get('platform') or 'boss'
+            if platform not in used:used[platform]=AH.in_use(self.db,platform)
+            if case['id'] not in used[platform]:continue  # 终审 I-2：停止、完成的任务里的岗位不再出待办（以后再进任务时仍要先重新绑定）
+            A=adapter_for(platform);label=case.get('job',{}).get('label','')
+            how='在岗位页点重新绑定，选新账号职位列表里与岗位名称相同的职位（名称不同时请新建岗位）' if platform=='boss' else '在岗位页重新选择猎聘职位'
+            add('account_rebind:'+case['id'],'account_rebind','岗位「'+label+'」要在新账号里重新绑定职位',
+                '发生了什么：'+A.label+'招聘账号已交接，岗位「'+label+'」原来绑定的是旧账号的职位，已解除。'
+                '已做：系统不为这个岗位收件、回复和首聊，其他已绑定的岗位不受影响，没有向候选人发消息。'
+                '需要：新账号登录后读一次职位列表，'+how+'；绑定后此待办自动关闭。',case_id=case['id'],job_label=label,platform=platform)
+        from .sourcing_platform import registered
+        for A in registered():
+            rec=AH.current(self.db,A.platform)
+            if not rec:continue
+            refs={'platform':A.platform,'handover_id':rec['id']};state=rec.get('state')
+            if AH.rolling_back(self.db,A.platform):
+                error=str(rec.get('error') or '回滚在换回登录资料后中断')
+                add('account_handover_stuck:'+rec['id']+':rollback','account_handover_stuck',A.label+'账号交接回滚没有完成',
+                    '发生了什么：'+A.label+'账号交接回滚已把登录资料目录换回旧账号，但按快照恢复记录没有完成：'+error+'。'
+                    '已做：该平台在回滚完成前不启动任何运行或任务，任务保持暂停，没有向候选人发消息。'
+                    '需要：在执行环境卡片再点一次“回滚”接着完成，或重启一次工作台（重启时会接着完成）；仍不行请把 data/logs/state-<日期>.jsonl 里 type=account_handover 的记录交给维护人员。完成后此待办自动关闭。',error=error[:300],**refs)
+            elif state=='waiting_login':
+                add('account_handover_login:'+rec['id'],'account_handover_login',A.label+'账号已交接，请登录新账号',
+                    '发生了什么：'+A.label+'账号交接已完成，旧账号的登录资料已存档，旧候选人已标为已交接（不再首聊，来信照常回复），按账号的计数已清零。'
+                    '已做：该平台的任务保持暂停，系统不会自动恢复。'
+                    '需要（按顺序）：① 在执行环境卡片点“打开浏览器登录”，用新账号登录；② 在岗位页读一次职位列表；③ 逐个岗位重新绑定职位；'
+                    '④ 全部岗位绑定后系统自动对任务跑隔离验收并发布，不需要手动；⑤ 确认新账号正常后，在任务页点恢复任务。'
+                    '登录检查通过后此待办自动关闭，重新绑定的待办留到各岗位绑定为止。交接错了且新账号还没发过消息时，可以在执行环境卡片点“回滚”。',**refs)
+            if rec.get('abandoned_resumes'):
+                by_case={c['id']:c for c in cases};groups={}
+                for cid,pid in rec['abandoned_resumes']:
+                    people=list((by_case.get(cid) or {}).get('candidates') or {})
+                    groups.setdefault(cid,[]).append(str(people.index(pid)+1) if pid in people else '（已不在岗位里）')
+                where='；'.join('岗位「'+str((by_case.get(cid) or {}).get('job',{}).get('label') or cid)+'」候选人编号 '+'、'.join(nums) for cid,nums in groups.items())
+                add('account_handover_resumes:'+rec['id'],'account_handover_resumes',A.label+'账号交接时放弃了 '+str(len(rec['abandoned_resumes']))+' 位候选人的简历',
+                    '发生了什么：交接'+A.label+'账号时，管理员选择放弃还没收完的简历（候选人已申请发简历未同意、待归档或归档失败）。涉及：'+where+'。'
+                    '已做：这些人已随旧账号交接，系统不会在新账号里接收或归档这些简历，没有向候选人发消息。'
+                    '需要：仍需要这些简历的话请另行联系获取；看过后写一句说明关闭即可。',count=len(rec['abandoned_resumes']),**refs)
+            if state=='aborted':
+                error=str(rec.get('error') or '原因未记录')
+                add('account_handover_failed:'+rec['id']+':'+state,'account_handover_failed',A.label+'账号交接没有完成',
+                    '发生了什么：'+A.label+'账号交接中止了：'+error+'需要：按上面的说明处理后，在执行环境卡片重新发起交接；不再交接的话写一句说明关闭即可（任务仍保持暂停，需要时在任务页恢复）。下一次交接开始后此待办自动关闭。',error=error[:300],**refs)
+            elif state=='archived' and rec.get('error'):
+                error=str(rec.get('error'))
+                add('account_handover_stuck:'+rec['id']+':'+state,'account_handover_stuck',A.label+'账号交接没有完成',
+                    '发生了什么：'+A.label+'账号交接已存档旧账号的登录资料，但清理与标记没有完成：'+error+
+                    '已做：该平台的运行和任务启动都被挡住，任务保持暂停，没有向候选人发消息。'
+                    '需要：先重启一次工作台（重启时会按快照接着完成）；重启后仍是这样，请把 data/logs/state-<日期>.jsonl 里 type=account_handover 的记录交给维护人员。完成后此待办自动关闭。',error=error[:300],**refs)
 
     def update(self,ident,body):
         with self._lock:return self._update(ident,body)

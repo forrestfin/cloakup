@@ -1055,3 +1055,18 @@ async def test_rehearsal_errand_still_available_when_outreach_enabled(env,liepin
     assert await be.at_safe_point(env.m,executor(),LiepinSession())==[] and calls==[]
     [done]=await be.rehearsal_at_safe_point(env.m,executor(),LiepinSession())
     assert done['id']==record['id'] and done['status']=='done' and calls==[case['id']]
+
+
+async def test_liepin_rebind_after_handover_clears_needs_rebind_and_asks_for_the_release_12_12(env,liepin):
+    # 12-12 账号交接 §5.8：交接后绑定新账号的职位即为重新绑定：去掉 needs_rebind（换版本号），代办做完（读过 JD）后看要不要发起自动验收发布。
+    case=env.db.get('case',liepin.case['id']);case['needs_rebind']=True;env.m.cases.save(case);rev=env.db.revision('case',case['id'])
+    asked=[];env.m.maybe_handover_release=lambda platform:asked.append((platform,list(liepin.calls['details'])))
+    done=await _bind_liepin(env,liepin)
+    case=env.db.get('case',liepin.case['id'])
+    assert done['status']=='done' and 'needs_rebind' not in case and env.db.revision('case',case['id'])>rev
+    assert asked==[('liepin',[LP_A])]   # 读过 JD 之后才发起
+
+
+async def test_liepin_ordinary_bind_does_not_ask_for_a_handover_release_12_12(env,liepin):
+    asked=[];env.m.maybe_handover_release=lambda platform:asked.append(platform)
+    assert (await _bind_liepin(env,liepin))['status']=='done' and asked==[]

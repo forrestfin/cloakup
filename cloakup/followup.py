@@ -2,6 +2,7 @@
 import hashlib,time,json
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from .account_handover import handed_over
 
 DEFAULTS={'nudge_enabled':True,'nudge_unread_hours':168,'nudge_read_hours':72,'nudge_max_attempts':2,'nudge_start_hour':9,'nudge_end_hour':20}
 
@@ -52,7 +53,7 @@ def chase_times(cases,platform):
  """该平台各岗位里主动追聊占位的时刻（只看本机发件记录，近两天）。"""
  since=time.time()-2*86400
  return sorted(m['claimed_at'] for case in cases if (case.get('platform') or 'boss')==platform for c in (case.get('candidates') or {}).values()
-               for m in c.get('outbox') or [] if (m.get('decision') or {}).get('nudge') and isinstance(m.get('claimed_at'),(int,float)) and m['claimed_at']>=since
+               for m in c.get('outbox') or [] if not handed_over(m) and (m.get('decision') or {}).get('nudge') and isinstance(m.get('claimed_at'),(int,float)) and m['claimed_at']>=since
                and m.get('status') in ('sending','sent','delivery_unknown'))
 
 
@@ -109,6 +110,7 @@ def _evaluate(case,person,now=None,platform:str='boss'):
  from .sourcing_platform import adapter_for
  is_permission_text=adapter_for(platform).resume.is_permission_text
  now=time.time() if now is None else now;cfg=limits({**DEFAULTS,**case.get('execution',{})})
+ person={**person,'outbox':[m for m in person.get('outbox',[]) if not handed_over(m)]}  # 12-12 账号交接：旧账号的发件不作追聊起点、不占追聊次数、不算回执待核
  incoming=next((m for m in reversed(person.get('inbox',[])) if not m.get('platform_control') and not is_permission_text(m.get('text',''))),None)
  anchor=incoming['external_id'] if incoming else 'initial'
  attempts=[m for m in person.get('outbox',[]) if m.get('decision',{}).get('nudge_anchor')==anchor and not m.get('abort_reason') and (m.get('claimed_at') or m['status'] in ('sending','sent','delivery_unknown'))]
@@ -152,7 +154,7 @@ def _evaluate(case,person,now=None,platform:str='boss'):
   if not window_status_for(platform,schedule,now)['allowed']:return {**state,'state':'outside_hours'}
  hour=datetime.fromtimestamp(now,ZoneInfo('Asia/Shanghai')).hour
  if not cfg['nudge_start_hour']<=hour<cfg['nudge_end_hour']:return {**state,'state':'outside_hours'}
- today=sum(m.get('claimed_at') is not None and day_key(m['claimed_at'])==day_key(now) for m in person.get('outbox',[]))
+ today=sum(m.get('claimed_at') is not None and not handed_over(m) and day_key(m['claimed_at'])==day_key(now) for m in person.get('outbox',[]))
  if today>=case.get('autonomy',{}).get('max_messages_per_candidate_day',6):return {**state,'state':'daily_limit'}
  variants=['resume_after_interest'] if positive_at is not None else ['remind_resume']
  # Review a finite local result, never forward the candidate's raw messages.

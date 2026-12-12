@@ -16,7 +16,7 @@ import uuid
 
 from . import job_members
 from .sourcing import TERMINAL
-from .sourcing_platform import busy_on
+from .account_handover import writes_held
 
 KIND='job_change'
 ACTIONS={'add':'加入岗位','withdraw':'撤下岗位','resume':'恢复首聊','remove':'移除岗位','weights':'调整岗位权重','limit':'调整每日首聊总额','must_haves':'更新必须项','search_preset':'更新搜索条件','greeting_alternates':'更新备用招呼语'}
@@ -141,7 +141,7 @@ def request(manager,task_id,body):
     # 没有活动运行时没有其他写入方，可以立即生效；否则由执行器在下一轮开始时应用。
     # 11-29 猎聘第 2 批终审 Critical 1：只看该任务所在平台的运行，也只应用该平台的变更。
     platform=_platform(manager,task_id)
-    if not busy_on(manager,platform):apply_pending(manager,platform=platform)
+    if not writes_held(manager,platform):apply_pending(manager,platform=platform)  # 12-12：账号交接写库期间同样要等
     return db.get(KIND,record['id'])
 
 
@@ -161,7 +161,7 @@ def _request_exempt_must_haves(manager,task_id,body):
     record={'id':uuid.uuid4().hex,'task_id':task_id,'action':'must_haves','case_id':cid,'payload':{'must_haves':checked_must_haves(body.get('must_haves'))},'release_exempt':True,'status':'pending','at':time.time()}
     db.put(KIND,record['id'],record)
     platform=_platform(manager,task_id)
-    if not busy_on(manager,platform):apply_pending(manager,platform=platform)
+    if not writes_held(manager,platform):apply_pending(manager,platform=platform)  # 12-12：账号交接写库期间同样要等
     return db.get(KIND,record['id'])
 
 
@@ -204,7 +204,7 @@ def _after_test(manager,ident):
     try:
         settle(manager)
         platform=_platform(manager,manager.db.get(KIND,ident)['task_id'])
-        if not busy_on(manager,platform):apply_pending(manager,platform=platform)
+        if not writes_held(manager,platform):apply_pending(manager,platform=platform)  # 12-12：账号交接写库期间同样要等
     except Exception:
         from .logbook import log
         log('error',type='job_change',step='settle_failed',job_change_id=ident)
@@ -340,6 +340,8 @@ def apply(manager,record):
             case.update(anonymous_job=copy.deepcopy(item['anonymous_job']),confirmed_facts=copy.deepcopy(item['facts']),faq=copy.deepcopy(item['faq']),
                         conversation_prompt=bundle['conversation_prompt'],job_sourcing=copy.deepcopy(item['sourcing']))
             case.setdefault('autonomy',{})['revision']=case.get('autonomy',{}).get('revision',0)+1
+            from .account_handover import flag_stale_binding
+            flag_stale_binding(case)  # 12-12 终审 I-2：交接时不在用、职位仍是旧账号的岗位，加入任务时要先在新账号里重新绑定
             for p in case['candidates'].values():
                 p.pop('decision_wait_until',None);p.pop('harness_decision',None);p.pop('conversation_semantics',None)
                 for msg in p.get('outbox',[]):

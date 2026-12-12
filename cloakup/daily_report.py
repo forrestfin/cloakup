@@ -44,6 +44,8 @@ CATEGORIES = {
     'profile_changed': ('推荐资料两次打开不一致', 'auto', '放下该候选人、作废未发送草稿，下一批继续'),
     'release_changed': ('发布版本与任务绑定不一致', 'partial', '岗位问答生效时自动换绑；其他发布需暂停并恢复任务'),
     'release': ('部分岗位验收失效', 'manual', '只停失效岗位的发送，其他岗位照常；需在 Agent 工作空间重新验收该岗位'),
+    'account_handover_release': ('账号交接后自动验收发布', 'partial', '全部岗位在新账号里重新绑定后，系统自动建草案、跑完整隔离验收并发布，不恢复任务（管理员确认新账号正常后自己点继续）；场景失败先再跑一次，出错约 5 分钟后再试，合计 2 次仍不成功生成待办'),
+    'account_rebind': ('账号交接后岗位待重新绑定', 'manual', '只停这些岗位，其他岗位照常；需在新账号里读职位列表并在岗位页重新绑定职位'),
     'license': ('浏览器授权校验失败', 'auto', '有限次随机退避重试；持续失败需检查许可证与网络'),
     'capacity': ('浏览器名额占用', 'auto', '自动等待名额释放；长时间占用需关闭其他环境的浏览器'),
     'greeting': ('首聊话术核验未通过', 'manual', '核对该岗位话术设置；只影响该岗位新开聊'),
@@ -122,6 +124,10 @@ EVENT_RULES = [
     ('page_read', 'stopped', ('msg', '连续 3 次读取超时')),
     ('page_read', 'retry', ('msg', '沟通页面读取暂未完成')),
     ('profile_changed', 'skipped', ('msg', '资料在核对时发生变化')),
+    ('account_handover_release', 'waiting', ('msg', '账号交接后系统开始自动验收')),
+    ('account_handover_release', 'manual', ('msg', '账号交接后自动验收通过并已发布')),   # 发布了，但任务等管理员确认新账号后恢复
+    ('account_handover_release', 'retry', ('msg', '账号交接后自动验收这次')),
+    ('account_handover_release', 'manual', ('msg', '账号交接后自动验收未通过')),
     ('auto_release', 'waiting', ('msg', '代码更新后系统开始自动验收')),
     ('auto_release', 'auto_recovered', ('msg', '代码更新后自动验收通过并已发布')),
     ('auto_release', 'retry', ('msg', '代码更新后自动验收这次没有完成')),
@@ -130,6 +136,7 @@ EVENT_RULES = [
     ('auto_release', 'manual', ('msg', '系统没有自动验收发布')),
     ('release_changed', 'waiting', ('msg', '发布版本已变化')),
     ('release', 'job_not_validated', ('msg', '部分岗位验收已失效')),
+    ('account_rebind', 'needs_rebind', ('msg', '账号已交接，部分岗位要在新账号里重新绑定职位')),
     ('license', 'retry', ('msg', '浏览器授权校验暂未通过')),
     ('capacity', 'waiting', ('kind', 'browser_capacity')),
     ('capacity', 'auto_recovered', ('kind', 'browser_ready')),
@@ -682,7 +689,7 @@ def render_markdown(report):
     if report['anomalies']:
         lines += ['| 异常 | 次数 | 结果 | 能否自动修复 | 造成暂停 | 处理方式 |', '| --- | --- | --- | --- | --- | --- |']
         names = {'auto_recovered': '自动恢复', 'isolated': '只放下单条', 'paused': '暂停任务', 'retry': '重试中', 'stopped': '停止',
-                 'outreach_held': '暂缓开聊', 'skipped': '放下该候选人', 'waiting': '等待', 'manual': '待人工', 'kept_unknown': '保留未知', 'failed': '失败', 'job_not_validated': '岗位停发',
+                 'outreach_held': '暂缓开聊', 'skipped': '放下该候选人', 'waiting': '等待', 'manual': '待人工', 'kept_unknown': '保留未知', 'failed': '失败', 'job_not_validated': '岗位停发', 'needs_rebind': '岗位待重新绑定',
                  'job_exhausted': '当天让出', 'job_screened_out': '暂时让位', 'job_held': '放下该岗位', 'started': '开始', 'done': '完成', 'admin_manual': '不接手', 'matched': '已对上', 'raised': '调高', 'lowered': '调低', 'kept_lowest': '已是最低档', 'hold_waived': '管理员破例'}
         for row in report['anomalies']:
             outcomes = '、'.join(f"{names.get(k, k)} {v}" for k, v in row['outcomes'].items())

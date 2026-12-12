@@ -213,3 +213,11 @@ def test_probe_script_reads_the_tail_of_the_message_list_without_plain_text():
  seen=evaluate(html,br.PROBE_JS,'https://www.zhipin.com/web/chat/index')
  assert [(t['message'],t['out'],t['plain'],t['text']) for t in seen['tail']]==[(True,False,True,''),(True,True,True,''),(False,False,False,'简历请求已发送')]
  assert seen['tail'][0]['length']==6 and seen['dialogs']==[]
+
+
+def test_daily_message_cap_ignores_handed_over_messages_12_12():
+ import time
+ c={'execution':{'request_contacts':True},'autonomy':{'max_messages_per_candidate_day':1}}
+ for flagged in (True,False):
+  p=person();p['outbox']=[{'claimed_at':time.time(),'status':'sent',**({'handed_over':True} if flagged else {})}]
+  assert bool(available(c,p,controls()))==flagged

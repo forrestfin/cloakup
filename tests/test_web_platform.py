@@ -507,3 +507,106 @@ state.agent_workspace.releases[0].revision=2;
 const fresh=taskExecutionSettings(state.definitions[1]);
 assert(fresh.includes('data-task-schedule-publish')&&!fresh.includes('data-task-draft-rebase'),'current draft keeps the apply button');
 ''', with_agents=True)
+
+
+def test_handover_button_disabled_with_reason_12_12():
+    run_js(r'''
+ui.handoverPreviews={'liepin:default':{data:{refusals:[{code:'sending',text:'猎聘还有 2 条消息处于发送中。',count:2},{code:'resumes_pending',text:'简历没收完',count:1}],counts:{}},at:Date.now()}};
+let h=environmentsView();
+let btn=h.match(/<button[^>]*data-account-handover="liepin:default"[^>]*>/)[0];
+assert(btn.includes('disabled'),'button should be disabled');assert(h.includes('现在不能交接：猎聘还有 2 条消息处于发送中。'),'first reason missing');
+// 只有“简历没收完”时按钮可点（确认框里再勾选放弃）。
+ui.handoverPreviews['liepin:default'].data.refusals=[{code:'resumes_pending',text:'简历没收完',count:1}];
+btn=environmentsView().match(/<button[^>]*data-account-handover="liepin:default"[^>]*>/)[0];assert(!btn.includes('disabled'),'resumes_pending alone must not disable');
+// 进行中：按钮禁用并显示步骤。
+state.account_handovers={'liepin:default':{state:'preparing',step:'pausing'}};
+h=environmentsView();assert(h.includes('交接进行中')&&h.match(/<button[^>]*data-account-handover="liepin:default"[^>]*>/)[0].includes('disabled'),'in-progress state');
+''')
+
+
+def test_handover_confirm_posts_confirm_and_abandon_flag_12_12():
+    run_js(r'''
+const env='liepin:default',pv={refusals:[{code:'resumes_pending',text:'简历没收完',count:3}],counts:{tasks:1,jobs:2,candidates:7,open_items:3,pending_resumes:3,counters:['a','b']}};
+api=async(path,body)=>{calls.push([path,body]);return path==='/api/account-envs/'+env+'/handover'&&!body?pv:{};};ui.view='environments';
+ui.handoverPreviews={[env]:{data:pv,at:Date.now()}};
+await click(el(environmentsView(),'data-account-handover="liepin:default"'));
+assert(ui.handoverConfirm===env,'confirm panel not opened');
+let h=environmentsView();
+for(const t of ['旧账号已交给他人，本机不再使用','放弃这些简历，仍然交接','将标记为已交接的候选人：7','受影响的岗位：2'])assert(h.includes(t),'misses '+t);
+assert(el(h,'data-account-handover-confirm').disabled,'confirm enabled before ticking');
+const change=fn=>handlers.filter(x=>x[0]==='change').forEach(([,f])=>f(fn));
+change({target:{dataset:{handoverAck:env},checked:true,closest(){return null;}}});
+assert(el(environmentsView(),'data-account-handover-confirm').disabled,'still needs abandon tick');
+change({target:{dataset:{handoverAbandon:env},checked:true,closest(){return null;}}});
+const c=el(environmentsView(),'data-account-handover-confirm');assert(!c.disabled,'confirm should be enabled');
+calls.length=0;await click(c);
+const post=calls.find(x=>x[0]==='/api/account-envs/'+env+'/handover'&&x[1]);
+assert(post&&post[1].confirm===true&&post[1].abandon_resumes===true,'bad post '+JSON.stringify(calls));
+// 没有未收完简历时没有放弃选项，abandon_resumes 为 false。
+pv.refusals=[];ui.handoverConfirm=env;ui.handoverForm={[env]:{ack:true}};
+h=environmentsView();assert(!h.includes('放弃这些简历'),'abandon shown without pending resumes');
+calls.length=0;await click(el(h,'data-account-handover-confirm'));
+assert(calls.find(x=>x[1]&&x[1].abandon_resumes===false),'abandon flag should be false');
+''')
+
+
+def test_waiting_login_card_offers_login_and_rollback_12_12():
+    run_js(r'''
+state.account_handovers={'liepin:default':{state:'waiting_login'},'boss:default':{state:'waiting_login'}};
+const h=environmentsView();
+assert(h.includes('登录态已存档 · 等待新账号登录'),'waiting text');
+const login=el(h,'data-platform-login');assert(login,'no login button');
+const lp=h.match(/<button[^>]*data-platform-run="login"[^>]*data-platform-login[^>]*>/)[0];assert(lp.includes('data-platform="liepin"'),'liepin login must reuse data-platform-run');
+calls.length=0;await click(el(lp+'x','data-platform-login'));
+assert(calls.some(x=>x[0]==='/api/runs'&&x[1].mode==='login'&&x[1].params.platform==='liepin'),'login should use the existing run');
+calls.length=0;await click(el(h,'data-account-handover-rollback="liepin:default"'));
+assert(calls.some(x=>x[0]==='/api/account-envs/liepin:default/handover/rollback'&&x[1]),'rollback post');
+assert(h.includes('data-action="boss-login"'),'boss uses its existing login control');
+''')
+
+
+def test_boss_job_needing_rebind_offers_rebind_12_12():
+    run_js(r'''
+state.cases[0].needs_rebind=true;state.cases[0].platform='boss';state.cases[1].needs_rebind=true;
+ui.bossJobs={jobs:[{encrypt_id:'E1',title:'BOSS 岗位',city:'上海'},{encrypt_id:'E2',title:'别的岗位'}]};ui.bossJobsAt=Date.now();
+const h=environmentsView();
+assert(h.includes('data-rebind-case="cb"'),'boss rebind button');
+assert(h.includes('value="E1"')&&!h.includes('value="E2"'),'only same-title jobs offered');
+assert(h.includes('去岗位页重新绑定')&&!h.includes('data-rebind-case="cl"'),'liepin job uses the existing bind flow');
+calls.length=0;await click(el(h,'data-rebind-case="cb"'));
+assert(calls.some(x=>x[0]==='/api/cases/cb/rebind'&&x[1].encrypt_id==='E1'),'rebind post '+JSON.stringify(calls));
+// 同名职位不止一个：没选就不能点。
+ui.bossJobs.jobs.push({encrypt_id:'E3',title:'BOSS 岗位'});
+assert(el(environmentsView(),'data-rebind-case="cb"').disabled,'ambiguous needs a pick');
+handlers.filter(x=>x[0]==='change').forEach(([,f])=>f({target:{dataset:{rebindSelect:'cb'},value:'E3',closest(){return null;}}}));
+assert(!el(environmentsView(),'data-rebind-case="cb"').disabled,'picked');
+''')
+
+
+def test_handover_in_progress_greys_out_platform_actions_12_12():
+    run_js(r'''
+state.cases[0].needs_rebind=true;state.cases[0].platform='boss';
+ui.bossJobs={jobs:[{encrypt_id:'E1',title:'BOSS 岗位'}]};ui.bossJobsAt=Date.now();
+liepin.members=[{id:'tl',status:'paused',case_ids:['cl']}];
+const dis=(h,attr)=>{const m=h.match(new RegExp('<(?:button|select)[^>]*'+attr+'[^>]*>'));assert(m,'missing '+attr);return m[0].includes('disabled');};
+for(const st of ['preparing','archived']){
+ state.account_handovers={'liepin:default':{state:st}};
+ let h=environmentsView();
+ assert(dis(h,'data-platform-run="login"')&&dis(h,'data-platform-run="browser_open"'),st+': liepin card buttons');
+ assert(h.includes('账号交接进行中'),'hint');
+ assert(dis(taskControls(null,'tl'),'data-account-task'),st+': liepin task control');
+ assert(!dis(taskControls(null,'tb'),'data-account-task'),st+': boss task must stay enabled');
+ state.account_handovers={'boss:default':{state:st}};
+ h=environmentsView();assert(dis(h,'data-action="boss-login"')&&dis(h,'data-rebind-case="cb"')&&dis(h,'data-rebind-select="cb"'),st+': boss controls');
+ assert(dis(taskControls(null,'tb'),'data-account-task'),st+': boss task control');
+ assert(!dis(environmentsView(),'data-platform-run="login"'),'liepin login must stay enabled while boss hands over');
+}
+state.account_handovers={'liepin:default':{state:'waiting_login'},'boss:default':{state:'waiting_login'}};
+const h=environmentsView();
+assert(!dis(h,'data-platform-run="login"')&&!dis(h,'data-action="boss-login"')&&!dis(taskControls(null,'tl'),'data-account-task'),'enabled again in waiting_login');
+assert(h.includes('查看待办'),'todo link');
+// 确认时已不需要的“放弃简历”勾选不会发出去
+state.account_handovers={};ui.handoverPreviews={'liepin:default':{data:{refusals:[],counts:{}},at:Date.now()}};ui.handoverConfirm='liepin:default';ui.handoverForm={'liepin:default':{ack:true,abandon:true}};
+calls.length=0;await click(el(environmentsView(),'data-account-handover-confirm'));
+assert(calls.find(x=>x[1]&&x[1].confirm)[1].abandon_resumes===false,'stale abandon sent');
+''')

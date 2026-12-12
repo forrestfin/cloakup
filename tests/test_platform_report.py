@@ -165,3 +165,21 @@ def test_chase_burst_and_repeated_chase_text_are_reported_12_11(env):
     names = {f['name']: f['level'] for f in r['behaviour']['flags']}
     assert names['主动追聊集中发送'] == 'medium' and names['同一句追聊重复'] == 'low'
     assert '主动追聊 16 条，1 小时内最多 16 条，同一句最多重复 16 次' in pr.render_markdown(r)
+
+
+def test_report_mentions_account_handover_12_12(env):
+    """12-12 账号交接：当天本平台每次交接一行；回滚、未完成按同一交接编号标注；另一个平台不出现。"""
+    manager, boss, lp = env
+    base = {'type': 'account_handover', 'platform': 'liepin', 'actor': 'system'}
+    write_logs(manager.root, 'state', [
+        {**base, 'at': at(14, 5), 'step': 'marked', 'handover_id': 'h1', 'candidates': 7, 'counters': ['action_budget', 'outreach_level'], 'docs': 2},
+        {**base, 'at': at(15, 0), 'step': 'rolled_back', 'handover_id': 'h1'},
+        {**base, 'at': at(16, 0), 'step': 'aborted', 'handover_id': 'h2', 'failed_step': 'rename'},
+        {**base, 'at': at(18, 0), 'step': 'rolled_back', 'handover_id': 'h4'},
+        {**base, 'at': at(17, 0), 'step': 'marked', 'handover_id': 'h3', 'candidates': 3, 'counters': ['platform_quota']}])
+    manager.db.put('account_handover', 'h2', {'id': 'h2', 'error': '目录被占用' * 10})  # 错误原文只在交接记录里，日志不放
+    md = pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'liepin', now=at(21, 0))['markdown']
+    assert '账号交接：14:05，标记候选人 7 位，清零 action_budget、outreach_level（已回滚）' in md
+    assert '账号交接（16:00）未完成：' + ('目录被占用' * 10)[:30] in md and '账号交接（18:00）已回滚' in md and '0 位' not in md
+    assert '账号交接：17:00，标记候选人 3 位，清零 platform_quota' in md
+    assert '账号交接' not in pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'boss', now=at(21, 0))['markdown']

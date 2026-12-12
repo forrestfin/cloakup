@@ -1002,3 +1002,21 @@ def test_rebase_merges_job_snapshots_by_case_id_12_12():
     assert rebase(old,mine,current)=={'sources':[{'case_id':'a','faq':[1,2]},{'case_id':'b','faq':[1,3]},{'case_id':'c','faq':[]}]}
     gone={'sources':[{'case_id':'a','faq':[1]}]}
     assert rebase(old,mine,gone)=={'sources':[{'case_id':'a','faq':[1,2]}]}
+
+
+async def test_validation_does_not_wait_for_another_tasks_release_12_12(setup,monkeypatch):
+    # 12-12 现场：两个任务的自动验收一个跑完才轮到下一个（猎聘约 2 分钟、BOSS 约 4.5 分钟，BOSS 每次多等 2 分多钟），今天 7 次重启光验收停了约 45 分钟。
+    # 各任务的隔离验收互不相干，可以同时跑；只有发布、环境测试、恢复这几步仍然一个一个来。
+    import asyncio
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch)
+    before=lab.db.get('agent_release',t['id'])['revision']
+    lock=m.auto_release_lock=asyncio.Lock();await lock.acquire()          # 另一个任务正处在发布、环境测试或恢复这几步
+    assert m.request_auto_release(t['id'],'service_restart') is True
+    for _ in range(200):
+        await asyncio.sleep(0.005)
+        if calls['validate'] and lab.db.get('auto_release',t['id']).get('stage')=='publish':break
+    assert calls['validate']==1                                            # 验收没有等：已经跑完
+    assert calls['starts']==[] and lab.db.get('agent_release',t['id'])['revision']==before   # 发布和恢复在等前一个任务
+    lock.release();await m.auto_release_flows[t['id']]
+    assert calls['starts']==[(t['id'],'system','auto_release_after_code_change')] and lab.db.get('auto_release',t['id'])['result']=='published'
+    assert lab.db.get('agent_release',t['id'])['revision']==before+1

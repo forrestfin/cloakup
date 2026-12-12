@@ -80,8 +80,9 @@ def _status(member,jobs,availability,todos,tz):
     states=[availability(cid) or {} for cid in jobs]
     hard=next((s for s in states if s.get('state') in ('release_changed','planning')),None)
     if hard:return 'blocked',hard.get('reason',''),None
-    if states and all(s.get('state')=='job_not_validated' for s in states):return 'blocked',states[0].get('reason',''),None
-    first=next((s for s in states if s.get('state')!='job_not_validated'),{})
+    per_job=('job_not_validated','needs_rebind')  # 只停单个岗位的原因（12-12 账号交接后待重新绑定同样）
+    if states and all(s.get('state') in per_job for s in states):return 'blocked',states[0].get('reason',''),None
+    first=next((s for s in states if s.get('state') not in per_job),{})
     state,next_at=first.get('state'),first.get('next_at')
     if state=='outside_window':return 'outside_window',('下一段 '+_clock(next_at,tz)+' 开始' if next_at else ''),next_at
     if state=='resting':return 'resting',(_clock(next_at,tz)+' 继续' if next_at else ''),next_at
