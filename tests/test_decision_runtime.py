@@ -1461,3 +1461,32 @@ def test_plan_context_accepts_the_plan_refreshed_by_a_job_change_12_02():
     assert plan_context(manager(refreshed),'c1')=={'id':'p2','plan':{'steps':['s']}}
     assert plan_context(manager({**refreshed,'stale':True}),'c1') is None
     assert plan_context(manager({**refreshed,'origin':'draft'}),'c1') is None  # 其他来源仍不认
+
+
+async def test_first_contact_counts_what_happened_on_the_list_12_12(env,monkeypatch):
+ # 12-12 现场：猎聘 8 批首聊里 4 批一个没发出，正式批次没有记“列表上有几张卡片、跳过几张、打开几份、不符合几份、还剩几张没看”，只能靠推断。
+ # 每批由执行器给一个计数器（session._outreach_funnel），first_contact 只往里记数字和代码里写死的跳过原因，不记任何候选人信息。
+ import cloakup.autopilot as ap
+ m,c,seen=_screening_env(env,monkeypatch,3,lambda geek:'reject' if geek=='g0' else 'pass',closes=True)
+ session=NS(_outreach_funnel=ap.new_funnel())
+ with pytest.raises(_Contacted):await ap.first_contact(m,{'account_runner':True},session,c)
+ assert ap.funnel_counts(session._outreach_funnel)=={'cards':3,'skipped':{},'opened':2,'rejected':1,'left':1}
+ with pytest.raises(_Contacted):await ap.first_contact(m,{'account_runner':True},session,m.cases.load(c['id']))   # 同一批再进一次：被拒的那位按原因跳过，只算一次
+ counts=ap.funnel_counts(session._outreach_funnel)
+ assert counts['skipped']=={'按当前必须项已判不符合':1} and counts['cards']==3 and counts['rejected']==1
+ assert 'g0' not in json.dumps(counts,ensure_ascii=False) and 'geek' not in json.dumps(counts,ensure_ascii=False)
+
+
+def test_batch_funnel_is_written_as_counts_only_12_12(tmp_path):
+ # 批次结束时写一条岗位审计 outreach_batch 和一条 action 日志：只有计数、提交次数和结果；没有计数器（旧入口）或写不进去都不影响批次。
+ import cloakup.autopilot as ap
+ from cloakup.sourcing import CaseStore
+ store=CaseStore(tmp_path);case=store.create('https://www.zhipin.com/job_detail/x.html')
+ funnel=ap.new_funnel();funnel.update(cards=20,opened=3,rejected=2,left=11);funnel['skipped']={'已沟通或不可联系':5};funnel['seen']={'boss-geek:secret'}
+ ap.note_outreach_batch(NS(cases=store),funnel,case['id'],1,'contacted','liepin')
+ [entry]=store.audit_entries(case['id'],kinds='outreach_batch')
+ assert entry['details']=={'cards':20,'skipped':{'已沟通或不可联系':5},'opened':3,'rejected':2,'left':11,'submitted':1,'outcome':'contacted','platform':'liepin'}
+ assert 'secret' not in json.dumps(entry,ensure_ascii=False)
+ ap.note_outreach_batch(NS(cases=store),None,case['id'],0,None,'liepin')                                         # 没有计数器：不写
+ ap.note_outreach_batch(NS(cases=NS(load=lambda cid:(_ for _ in ()).throw(RuntimeError('x')))),funnel,case['id'],0,None,'liepin')   # 写不进去：不抛
+ assert len(store.audit_entries(case['id'],kinds='outreach_batch'))==1

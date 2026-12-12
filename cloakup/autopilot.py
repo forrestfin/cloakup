@@ -1501,6 +1501,29 @@ def _review_budget(db,platform):
 def _level_reviews(level):return random.randint(1,level.batch_reviews)
 
 
+def new_funnel():
+    """一批首聊在列表上的计数器（12-12；现场：猎聘 8 批里 4 批一个没发出，正式批次没有这些数字）。执行器开批时放在 session._outreach_funnel，
+    first_contact 往里记；seen 只在内存里用来让同一张卡片只算一次，不写进任何记录。"""
+    return {'cards':0,'skipped':{},'opened':0,'rejected':0,'left':None,'seen':set()}
+
+
+def funnel_counts(funnel):
+    """计数器里可以写进记录的部分：只有数字和代码里写死的跳过原因。"""
+    return {'cards':funnel['cards'],'skipped':dict(funnel['skipped']),'opened':funnel['opened'],'rejected':funnel['rejected'],'left':funnel['left']}
+
+
+def note_outreach_batch(manager,funnel,case_id,submitted,outcome,platform):
+    """批次结束：把这一批在列表上的计数写一条岗位审计 outreach_batch 和一条 action 日志。没有计数器不写；写不进去只记日志，不影响批次。"""
+    if not isinstance(funnel,dict):return
+    from .logbook import log
+    record={**funnel_counts(funnel),'submitted':submitted,'outcome':outcome,'platform':platform}
+    try:
+        store=manager.cases;store.audit(store.load(case_id),'outreach_batch',**record)
+        log('action',type='outreach_batch',case_id=case_id,**record)
+    except Exception as exc:
+        log('error',type='outreach_batch',step='note_failed',case_id=case_id,error_type=type(exc).__name__)
+
+
 # 每批评估人数上限的随机区间；每批单独抽取，避免固定次数的规律。
 # 11-28 警告后降强度：每批最多打开 3 份推荐资料（原 3–8 份；警告前 45 秒开关了 11 份）；只能调小。
 FIRST_CONTACT_REVIEWS_PER_BATCH = (1, 3)
@@ -1564,7 +1587,9 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
         if entry is None:people.append({'candidate_id':cid,'card_outcome':'','screening':None,'decision':None,'reason':'',**fields})
         else:entry.update(fields)
 
+    funnel=getattr(session,'_outreach_funnel',None);funnel=funnel if isinstance(funnel,dict) else None
     def skip(cid,why):
+        if funnel is not None and cid not in funnel['seen']:funnel['seen'].add(cid);funnel['skipped'][why]=funnel['skipped'].get(why,0)+1
         if people is not None and not any(p['candidate_id']==cid for p in people):note(cid,card_outcome=why)
 
     def say(message):
@@ -1668,6 +1693,7 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
         if not await ensure_greeting(manager,job,session,case):return 'blocked'
     case=store.load(case['id'])
     pool=await P.recommend.open_list(session,case)
+    if funnel is not None:funnel['cards']=max(funnel['cards'],len(pool or []))
     # Fix round 1：执行器给整批首聊定一个审阅额度（job['outreach_review_budget']，不超过每批上限），本批各次调用共用；没有额度的调用方（旧入口、单次调用）照旧每次抽一个。
     shared=isinstance(job.get('outreach_review_budget'),int)
     reviewed=rejected=failed=0;index=0;review_limit=max(0,job['outreach_review_budget']) if shared else _review_budget(db,P.platform)
@@ -1710,6 +1736,7 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
         return reviewed>0 and rejected+failed==reviewed
     while index<len(pool):
         card=pool[index];index+=1
+        if funnel is not None:funnel['left']=len(pool)-index  # 这张之后还没看的卡片数
         await manager.checkpoint(job)
         case=store.load(case['id']);cid=P.candidate_prefix+card['geek_id']
         c=case['candidates'].get(cid)
@@ -1730,11 +1757,14 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
         must=(case.get('job_sourcing') or {}).get('must_haves') or []
         if must and c and (c.get('screening') or {}).get('revision')==must_haves_revision(must) and c['screening'].get('outcome')=='reject':skip(cid,'按当前必须项已判不符合');continue
         # 每批最多评估若干位，避免连续跳过时长时间浏览详情、反复调用模型。
-        if reviewed>=review_limit:return 'screened_out' if screened_out() else 'blocked'
+        if reviewed>=review_limit:
+            if funnel is not None:funnel['left']+=1  # 这张还没看
+            return 'screened_out' if screened_out() else 'blocked'
         if views_left is not None:
             if views_left<=0:return views_exhausted()
             views_left-=1
         reviewed+=1
+        if funnel is not None:funnel['opened']+=1
         if shared:job['outreach_review_budget']-=1
         try:
             await P.recommend.open_profile(session,card['geek_id'],P.recommend.job_identity(case),case['job']['label'])
@@ -1785,6 +1815,7 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
             note(cid,screening={'outcome':result['outcome'],'items':result['items']})
             if result['outcome']=='reject':
                 rejected+=1
+                if funnel is not None:funnel['rejected']+=1
                 store.audit(case,'precontact_screening',candidate_id=cid,outcome='reject',items=result['items'])
                 texts={str(v['id']):v['text'] for v in must}
                 miss=next((i for i in result['items'] if i['verdict']=='unmet'),{})
@@ -1908,6 +1939,7 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
                               'delivery_status':'submitted'},submission_only=True)
         if LC is not None:await P.recommend.close_detail(session)  # 设计 4.1 第 11 步：关详情标签
         return 'contacted'
+    if funnel is not None:funnel['left']=0  # 列表上的卡片都过了一遍
     return 'screened_out' if screened_out() else 'no_candidates'
 
 
@@ -3180,6 +3212,9 @@ async def run_account_executor(manager,job,session):
                 manager.event(job,'step',f'开始主动开聊批次，最多提交 {contact_attempts} 次')
                 # 12-02 猎聘第 3b 批 Task 5：猎聘每批重新定条件搜索，开批前清掉上一批的找人记录（否则再次进入会被当成同一批、拿到空列表）；BOSS 没有这一步。
                 if getattr(P.recommend,'reset',None):P.recommend.reset(session)
+                funnel=new_funnel()  # 12-12：这一批在列表上的计数，批次结束写一条审计
+                try:session._outreach_funnel=funnel
+                except AttributeError:funnel=None
                 try:
                     for _ in range(contact_attempts):
                         if not job['params'].get('new_contacts') or not manager.account_execution.can_send(cid,**ekw):
@@ -3215,6 +3250,8 @@ async def run_account_executor(manager,job,session):
                         manager.event(job,'step','主动开聊入口暂不可用（'+str(exc)[:60]+'），先继续处理收件，约 15 分钟后重试开聊')
                 finally:
                     job.pop('outreach_review_budget',None)
+                    note_outreach_batch(manager,funnel,cid,confirmed,outcome,P.platform)
+                    if funnel is not None:session._outreach_funnel=None
                     # 11-28 警告后降强度：开聊批次结束后不再立即重读沟通列表（原来每批成功后把各岗位收件时间清零），收件仍按约 20 分钟的轮询间隔。
                     manager.event(job,'step',f'主动开聊批次结束，已提交 {confirmed} 次，收件按轮询间隔继续')
                 # 12-02 猎聘第 3b 批 Task 5：first_contact 自己把岗位记入当天 outreach_exhausted（招呼语含联系方式、开聊弹窗对不上）时并进本轮名单。
