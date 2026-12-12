@@ -691,7 +691,14 @@ class Workbench:
         self.scenario_workspace=ScenarioWorkspace(self)
         self.preflight_task = None
         self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self._closing = False;self._close_lock = threading.Lock()
+        stop = self.loop.stop
+        def traced_stop():
+            # 12-11 issue #3：循环线程无声无息地没了。不是 close() 发起的停止，记下是谁调的。
+            if not self._closing:logging.getLogger("cloakup.web").warning("工作台事件循环被意外停止，调用位置：\n%s", "".join(traceback.format_stack(limit=12)))
+            stop()
+        self.loop.stop = traced_stop
+        self.thread = threading.Thread(target=self._run_loop, name="workbench-loop", daemon=True)
         self.thread.start()
         for p in sorted(self.data.glob("*/state.json")):
             try:
@@ -1267,7 +1274,26 @@ class Workbench:
         if made:logging.getLogger('cloakup').info('已生成执行日报：%s',', '.join(made))
         return made
 
+    def _run_loop(self):
+        try:self.loop.run_forever()
+        except BaseException:
+            logging.getLogger("cloakup.web").exception("工作台事件循环线程异常退出")
+        finally:
+            if not self._closing:
+                # 12-11 issue #3：HTTP 还在接请求、循环已经没了，之后每个请求都等满 20 秒。记下来，由 watch_loop 停掉服务、交给启动器重启。
+                logging.getLogger("cloakup.web").critical("工作台事件循环线程已停止（不是正常关闭），服务将退出并由启动器重启")
+                try:
+                    from .logbook import log
+                    log('error', type='event_loop_stopped', actor='system', reason='loop_thread_exited', message='工作台事件循环线程已停止，服务将退出并由启动器自动重启；不需要人处理，反复出现请看 workbench-console 日志')
+                except Exception:pass
+
+    def loop_alive(self):
+        return self.thread.is_alive() and not self.loop.is_closed()
+
     def call(self, coro, timeout=20):
+        if not self.loop_alive():
+            # 循环已停：立即失败（503），不让请求线程挂满 20 秒、越积越多。
+            coro.close();raise LoopStopped("工作台事件循环已停止，服务正在重启")
         future=asyncio.run_coroutine_threadsafe(coro, self.loop)
         try:return future.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
@@ -1537,7 +1563,7 @@ class Workbench:
         executor_signature=environment_signature();browser_instance=getattr(self.boss_session,'instance_id',None) if self.browser_alive(self.boss_session) else None
         executor_checks=[{**r,'current':bool(browser_instance and r.get('browser_instance_id')==browser_instance and r.get('signature')==executor_signature)} for r in self.db.list('executor_check')[:20]]
         ready = bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
-        state=T('final_copy',copy.deepcopy,{"greeting_readiness":self.db.list("greeting_readiness"),"scenario_workspace":T('scenario_workspace',self.scenario_workspace.catalog),"agent_workspace":T('agent_workspace',self.agent_workspace.catalog),"notifications":__import__("cloakup.task_notifications",fromlist=["status"]).status(self),"prompt_defaults":prompt_defaults(),"planning_runtime":{"name":"DeepSeek Harness","version":harness_version,"enabled":bool(harness_version),"profile":"sdk-minimal","scope":"全场景任务规划与持续决策","tools":"disabled"},"planning_dialogues":self.db.list("planning_dialogue"),"planning_requests":self.db.list("planning_request"),"execution_metrics":T('execution_metrics',self.execution_metrics,cases),"followup_policy":self.followup_policy(),"actions":T('actions',ActionLedger(self.db).list),"task_plans":T('task_plans',self.task_plan_records),"answer_policy":{"version":ANSWER_POLICY_VERSION,"order":ANSWER_ORDER},"browser_capacity":self.capacity_status(),"account_execution":self.account_execution.view(self.runner_of('boss'),self.browser_alive(self.boss_session)),"platforms":platform_state(self.db),"account_environments":[{**self.account_execution.view(self.runner_of(a.platform),self.browser_alive(self.session_for(a.platform)),env=a.environment_id),"budget":self.account_execution.action_budget(env=a.environment_id)} for a in registered()],"runtime_status":self.runtime_status(),"attention":todos,"sourcing_overview":T('sourcing_overview',sourcing_overview,cases,list(self.jobs.values()),self.db),"job_overview":T('job_overview',self.job_overview,cases),"today":T('today',self.today_view,cases),"token": self.token, "model": default_model(), "model_ready": ready,
+        state=T('final_copy',copy.deepcopy,{"greeting_readiness":self.db.list("greeting_readiness"),"scenario_workspace":T('scenario_workspace',self.scenario_workspace.catalog),"agent_workspace":T('agent_workspace',self.agent_workspace.catalog),"notifications":__import__("cloakup.task_notifications",fromlist=["status"]).status(self),"prompt_defaults":prompt_defaults(),"planning_runtime":{"name":"DeepSeek Harness","version":harness_version,"enabled":bool(harness_version),"profile":"sdk-minimal","scope":"全场景任务规划与持续决策","tools":"disabled"},"planning_dialogues":self.db.list("planning_dialogue"),"planning_requests":self.db.list("planning_request"),"execution_metrics":T('execution_metrics',self.execution_metrics,cases),"followup_policy":self.followup_policy(),"actions":T('actions',ActionLedger(self.db).list),"task_plans":T('task_plans',self.task_plan_records,raw),"answer_policy":{"version":ANSWER_POLICY_VERSION,"order":ANSWER_ORDER},"browser_capacity":self.capacity_status(),"account_execution":self.account_execution.view(self.runner_of('boss'),self.browser_alive(self.boss_session)),"platforms":platform_state(self.db),"account_environments":[{**self.account_execution.view(self.runner_of(a.platform),self.browser_alive(self.session_for(a.platform)),env=a.environment_id),"budget":self.account_execution.action_budget(env=a.environment_id)} for a in registered()],"runtime_status":self.runtime_status(),"attention":todos,"sourcing_overview":T('sourcing_overview',sourcing_overview,cases,list(self.jobs.values()),self.db),"job_overview":T('job_overview',self.job_overview,cases),"today":T('today',self.today_view,cases),"token": self.token, "model": default_model(), "model_ready": ready,
             "ui_version": str((ASSETS / "app.js").stat().st_mtime_ns),
             "definitions": self.definitions.list(), "readiness": self.latest_readiness(), "executor_checks": executor_checks, "database": self.db.backend, "runtime": "docker" if Path("/.dockerenv").exists() else "local",
             "capabilities": {"boss_first_contact": True, "boss_recommend": True, "boss_autopilot": True},
@@ -1631,9 +1657,10 @@ class Workbench:
         if is_sourcing(result['config']['engine']) and not release_exempt(result['config']):self.agent_workspace.bootstrap(result['id'])
         return result
 
-    def task_plan_records(self):
+    def task_plan_records(self,loaded=None):
+        """loaded：调用方已经读好的岗位列表（12-12：状态快照传进来，不再从库里重读一遍，线上约 1 秒）；只读使用。"""
         from .task_planning import planning_signature
-        records=[]
+        records=[];known={c['id']:c for c in loaded or ()}
         # 同一次调用内按任务复用当前签名：一个任务可有数十条历史计划，
         # 逐条重新加载大体积岗位文档会长时间占用事件循环，阻塞浏览器操作。
         signatures={}
@@ -1643,7 +1670,7 @@ class Workbench:
                 key=p['task_id']
                 if key not in signatures:
                     definition=self.planning.definition(key)
-                    cases=[self.cases.load(cid) for cid in definition['config'].get('case_ids',[])]
+                    cases=[known[cid] if cid in known else self.cases.load(cid) for cid in definition['config'].get('case_ids',[])]
                     signatures[key]=planning_signature(definition,cases)
                 item['stale']=p.get('signature')!=signatures[key]
             except (KeyError,FileNotFoundError):item['stale']=True
@@ -2698,11 +2725,36 @@ class Workbench:
         return {'ok':True, 'enabled':enabled}
 
     def close(self):
+        # 只关一次：重复调用（例如停止信号来了两次）直接返回。
+        with self._close_lock:
+            if self._closing:return
+            self._closing = True
         try:
-            self.call(self.shutdown())
+            if self.loop_alive():self.call(self.shutdown())
         finally:
-            self.loop.call_soon_threadsafe(self.loop.stop)
+            if not self.loop.is_closed():self.loop.call_soon_threadsafe(self.loop.stop)
             self.thread.join(timeout=3)
+
+
+class LoopStopped(RuntimeError):
+    """工作台事件循环线程已经不在了（12-11 issue #3）。"""
+
+
+LOOP_WATCH_SECONDS = 5
+LOOP_DIED_EXIT = 75
+
+
+def watch_loop(manager, stop, interval=LOOP_WATCH_SECONDS):
+    """事件循环线程意外退出时调用一次 stop()（停掉 HTTP 服务，进程退出后由启动器重启）；正常关闭时安静退出。"""
+    def run():
+        while True:
+            if manager._closing:return
+            if not manager.loop_alive():
+                if not manager._closing:stop()
+                return
+            time.sleep(interval)
+    thread = threading.Thread(target=run, name="workbench-loop-watch", daemon=True);thread.start()
+    return thread
 
 
 def make_server(manager: Workbench, port: int = 8765):
@@ -2772,7 +2824,8 @@ def make_server(manager: Workbench, port: int = 8765):
                 return
             try:
                 if path == '/api/health':
-                    self.send({'status':'ok','database':manager.db.probe()})
+                    alive = manager.loop_alive()
+                    self.send({'status':'ok' if alive else 'degraded','loop_thread_alive':alive,'database':manager.db.probe()}, 200 if alive else 503)
                 elif re.fullmatch(r'/api/agent-tests/[a-f0-9]{32}(?:/export)?',path):
                     self.send(manager.agent_workspace.get_test(path.split('/')[3]))
                 elif re.fullmatch(r'/api/tasks/[a-f0-9]{32}/agent-workspace',path):
@@ -2892,6 +2945,8 @@ def make_server(manager: Workbench, port: int = 8765):
                     self.send({"error": "未找到资源"}, 404)
             except FileNotFoundError:
                 self.send({"error": "未找到资源"}, 404)
+            except LoopStopped as exc:
+                self.send({"error": str(exc)}, 503)
             except Exception:
                 logging.getLogger("cloakup.web").exception("读取工作台失败")
                 self.send({"error": "读取失败，请查看启动终端"}, 500)
@@ -3069,6 +3124,8 @@ def make_server(manager: Workbench, port: int = 8765):
                     self.send({"error": "未找到接口"}, 404)
                     return
                 self.send(result)
+            except LoopStopped as exc:
+                self.send({"error": str(exc)}, 503)
             except (ValueError, RecipeError, FileNotFoundError, FileExistsError, KeyError) as exc:
                 self.send({"error": str(exc)}, 400)
             except Exception:
@@ -3118,12 +3175,24 @@ def serve(root: Path, port: int = 8765):
         # Windows 启动器用 CTRL_BREAK_EVENT 停服务（Python 收到 SIGBREAK），与 SIGTERM 走同一条 manager.close() 路径
         if hasattr(signal, "SIGBREAK"): previous_break = signal.signal(signal.SIGBREAK, stop_signal)
     print(f"\nCloakup 工作台：http://127.0.0.1:{server.server_port}\n按 Ctrl+C 停止服务。", flush=True)
+    previous_hook = threading.excepthook
+    def thread_hook(args):
+        # 后台线程的异常也进日志，不只打到控制台（12-11 issue #3：循环线程没了却找不到痕迹）。
+        logging.getLogger("cloakup.web").error("后台线程 %s 异常退出", getattr(args.thread, "name", "?"), exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+        previous_hook(args)
+    threading.excepthook = thread_hook
+    loop_died = []
+    watch_loop(manager, lambda: (loop_died.append(True), threading.Thread(target=server.shutdown, daemon=True).start()))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        threading.excepthook = previous_hook
         server.server_close()
         manager.close()
         if previous_term is not None: signal.signal(signal.SIGTERM, previous_term)
         if previous_break is not None: signal.signal(signal.SIGBREAK, previous_break)
+    if loop_died:
+        # 非零退出：Windows 启动器和容器的 supervisord 都会重新拉起工作台。
+        raise SystemExit(LOOP_DIED_EXIT)

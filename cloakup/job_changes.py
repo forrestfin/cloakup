@@ -405,7 +405,7 @@ def overview_context(db,cases,day=None):
     from .job_quota import case_platform,usage_by_case
     day=day or day_key();store=SimpleNamespace(list=lambda:cases);usage=usage_by_case(store,[c['id'] for c in cases],day);platform_used={}
     for c in cases:platform_used[case_platform(c)]=platform_used.get(case_platform(c),0)+usage[c['id']]
-    return {'day':day,'changes':db.list(KIND),'tests':{t['id']:t.get('status') for t in db.list('agent_test')},'members':{m['id']:m.get('status') for m in db.list('account_task')},
+    return {'day':day,'changes':db.list(KIND),'tests':{t['id']:t.get('status') for t in __import__('cloakup.agent_workspace',fromlist=['x']).test_summaries(db)},'members':{m['id']:m.get('status') for m in db.list('account_task')},
             'usage':usage,'account_used':daily_attempts(store,'first_contact',day,platform='boss'),'platform_used':platform_used}
 
 

@@ -40,6 +40,32 @@ def changes(before,after,path=''):
     return [{'path':path,'before':before,'after':after}]
 
 
+def rebase(old,mine,current):
+    """三方合并：old 是草案当初的基线，mine 是草案，current 是现在生效的版本。草案没改的地方取 current，改过的取草案。"""
+    if mine==old:return copy.deepcopy(current)
+    if current==old:return copy.deepcopy(mine)
+    if isinstance(old,dict) and isinstance(mine,dict) and isinstance(current,dict):
+        merged={}
+        for key in list(current)+[k for k in mine if k not in current]:
+            value=rebase(old.get(key,_ABSENT),mine.get(key,_ABSENT),current.get(key,_ABSENT))
+            if value is not _ABSENT:merged[key]=value
+        return merged
+    if all(_keyed(x) for x in (old,mine,current)):
+        # 岗位快照按 case_id 逐个合并，草案改了甲岗位、别处发布改了乙岗位时两边都保留；顺序跟草案，别处新加的排在后面。
+        index=[{x['case_id']:x for x in seq} for seq in (old,mine,current)]
+        keys=[x['case_id'] for x in mine]+[x['case_id'] for x in current if x['case_id'] not in index[1]]
+        merged=[rebase(*(i.get(k,_ABSENT) for i in index)) for k in keys]
+        return [x for x in merged if x is not _ABSENT]
+    return copy.deepcopy(mine)  # 两边都改了同一处：以管理员这次在草案里的改动为准
+
+
+def _keyed(seq):
+    return isinstance(seq,list) and all(isinstance(x,dict) and 'case_id' in x for x in seq) and len({x['case_id'] for x in seq})==len(seq)
+
+
+_ABSENT=type('Absent',(),{'__repr__':lambda self:'<absent>','__deepcopy__':lambda self,memo:self})()
+
+
 def administrator_text(text):
     """Finite control vocabulary is not an unknown person's English name."""
     from .job_config import DEFAULT_EXECUTION
@@ -406,6 +432,14 @@ async def simulate_bundle(bundle,fixtures,client,root,disclosure):
             'suite_version':SUITE_VERSION,'semantic_version':SEMANTIC_VERSION,'harness_version':SDK_VERSION}
 
 
+def test_summary(r):
+    return {k:v for k,v in r.items() if k not in ('fixtures','result','bundle')}|{'summary':{'passed':sum(x.get('passed',False) for x in r.get('result',{}).get('outcomes',[])),'total':len(r.get('result',{}).get('outcomes',[]))}}
+
+def test_summaries(db):
+    """12-12：隔离验收记录的摘要（不含场景、结果和配置包正文），给状态快照和岗位区用；按记录缓存，见 storage.Database.summaries。"""
+    return db.summaries('agent_test','catalog',test_summary)
+
+
 class AgentWorkspace:
     def __init__(self,manager):
         self.m=manager;self.db=manager.db;self.workers={};self.chat_locks={}
@@ -440,7 +474,7 @@ class AgentWorkspace:
         # 11-30：已发布草案不发给页面（库里保留，发布可追溯；已发布内容在版本记录里）。
         return {'agents':AGENTS,'releases':releases,'drafts':[d for d in self.db.list('agent_draft') if d.get('status')!='published'],
                 'versions':[{k:v for k,v in b.items() if k!='bundle'} for b in self.db.list('agent_bundle')],
-                'sessions':self.db.list('agent_session'),'tests':[{k:v for k,v in r.items() if k not in ('fixtures','result','bundle')}|{'summary':{'passed':sum(x.get('passed',False) for x in r.get('result',{}).get('outcomes',[])),'total':len(r.get('result',{}).get('outcomes',[]))}} for r in self.db.list('agent_test')]}
+                'sessions':self.db.list('agent_session'),'tests':test_summaries(self.db)}
 
     def normalize(self,task_id,bundle):
         from .conversation_semantics import SYSTEM
@@ -483,8 +517,18 @@ class AgentWorkspace:
         if old and (old['task_id']!=task_id or old['status']=='published'):raise ValueError('草案不属于任务或已经发布，请新建草案')
         if old and body.get('expected_revision')!=old['revision']:raise ValueError('草案已变化，请刷新后保存')
         base=self.db.get('agent_bundle',old.get('base_version_id',release['version_id']) if old else release['version_id'])
-        bundle=self.normalize(task_id,body.get('bundle',old['bundle'] if old else base['bundle']))
         task=self.m.definitions.get(task_id)
+        wanted=body.get('bundle',old['bundle'] if old else base['bundle'])
+        if old and (old['base_release_revision']!=release['revision'] or old['base_task_revision']!=task['revision']):
+            # 12-12 issue #4：草案建立后本任务又发布过别的改动（生效版本前进了），原样保存只会在发布时一直被拒。
+            # 按当前生效版本重建：本草案相对旧基线的改动合到当前版本上，基线、事实摘要一并换成当前的，需重新验证后才能发布。
+            current=self.db.get('agent_bundle',release['version_id'])
+            wanted=rebase(base['bundle'],wanted,current['bundle']);base=current
+            from .logbook import log
+            log('state',type='agent_draft_rebased',task_id=task_id,draft_id=old['id'],actor='workspace',reason='base_release_changed',
+                from_release=old['base_release_revision'],to_release=release['revision'],from_task=old['base_task_revision'],to_task=task['revision'])
+            old={**old,'base_release_revision':release['revision'],'base_task_revision':task['revision'],'base_source_digests':{}}
+        bundle=self.normalize(task_id,wanted)
         now=time.time();record={'id':ident or uuid.uuid4().hex,'task_id':task_id,'revision':old['revision']+1 if old else 1,'status':'draft',
             'base_release_revision':old['base_release_revision'] if old else release['revision'],
             'base_version_id':base['id'],

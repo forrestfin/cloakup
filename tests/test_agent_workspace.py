@@ -963,3 +963,42 @@ def test_draft_allows_job_without_anonymous_job_issue2_12_11(setup):
     assert default_fixtures(draft['bundle'])
     bad=copy.deepcopy(draft['bundle']);bad['sources'][0]['anonymous_job']={'role':'招聘顾问'}
     with pytest.raises(Exception):lab.draft(t['id'],{'draft_id':draft['id'],'expected_revision':1,'bundle':bad})
+
+
+def test_saving_a_draft_whose_base_was_published_over_rebases_it_12_12(setup):
+    # 12-12 issue #4：草案建立后本任务又发布过别的改动，再保存这份草案时按当前生效版本重建：保留本草案的改动、带上别人已发布的改动，之后能正常发布。
+    lab,m,t,c=setup;stale=lab.draft(t['id'],{})
+    other=lab.draft(t['id'],{});bundle=copy.deepcopy(other['bundle']);bundle['config']['goal']='另一处已发布的目标'
+    other=lab.draft(t['id'],{'draft_id':other['id'],'expected_revision':1,'bundle':bundle})
+    lab.publish(t['id'],{'draft_id':other['id'],'expected_revision':other['revision'],'test_id':passing_test(lab,other)['id']})
+    release=lab.bootstrap(t['id']);task=m.definitions.get(t['id'])
+    assert stale['base_release_revision']!=release['revision']
+    mine=copy.deepcopy(stale['bundle']);mine['config']['name']='改过名字的任务'
+    saved=lab.draft(t['id'],{'draft_id':stale['id'],'expected_revision':stale['revision'],'bundle':mine})
+    assert saved['base_release_revision']==release['revision'] and saved['base_task_revision']==task['revision'] and saved['base_version_id']==release['version_id']
+    assert saved['bundle']['config']['name']=='改过名字的任务' and saved['bundle']['config']['goal']=='另一处已发布的目标'
+    assert [x['path'] for x in saved['changes']]==['config.name']
+    released=lab.publish(t['id'],{'draft_id':saved['id'],'expected_revision':saved['revision'],'test_id':passing_test(lab,saved)['id']})
+    config=m.definitions.get(t['id'])['config']
+    assert released['revision']==release['revision']+1 and config['name']=='改过名字的任务' and config['goal']=='另一处已发布的目标'
+
+
+def test_rebase_keeps_the_draft_value_when_both_sides_changed_the_same_field_12_12(setup):
+    lab,m,t,c=setup;stale=lab.draft(t['id'],{})
+    mine=copy.deepcopy(stale['bundle']);mine['config']['goal']='草案里的目标'
+    stale=lab.draft(t['id'],{'draft_id':stale['id'],'expected_revision':1,'bundle':mine})
+    other=lab.draft(t['id'],{});bundle=copy.deepcopy(other['bundle']);bundle['config']['goal']='已发布的目标'
+    other=lab.draft(t['id'],{'draft_id':other['id'],'expected_revision':1,'bundle':bundle})
+    lab.publish(t['id'],{'draft_id':other['id'],'expected_revision':other['revision'],'test_id':passing_test(lab,other)['id']})
+    saved=lab.draft(t['id'],{'draft_id':stale['id'],'expected_revision':stale['revision'],'bundle':stale['bundle']})
+    assert saved['bundle']['config']['goal']=='草案里的目标' and saved['base_release_revision']==lab.bootstrap(t['id'])['revision']
+
+
+def test_rebase_merges_job_snapshots_by_case_id_12_12():
+    from cloakup.agent_workspace import rebase
+    old={'sources':[{'case_id':'a','faq':[1]},{'case_id':'b','faq':[1]}]}
+    mine={'sources':[{'case_id':'a','faq':[1,2]},{'case_id':'b','faq':[1]}]}
+    current={'sources':[{'case_id':'a','faq':[1]},{'case_id':'b','faq':[1,3]},{'case_id':'c','faq':[]}]}
+    assert rebase(old,mine,current)=={'sources':[{'case_id':'a','faq':[1,2]},{'case_id':'b','faq':[1,3]},{'case_id':'c','faq':[]}]}
+    gone={'sources':[{'case_id':'a','faq':[1]}]}
+    assert rebase(old,mine,gone)=={'sources':[{'case_id':'a','faq':[1,2]}]}

@@ -491,3 +491,19 @@ const live={...c,anonymous_job:{role:'已生效',requirements:['生效要求']},
 const h2=taskFactsEditor(task,live);
 assert(h2.includes('生效要求')&&!h2.includes('有乙方猎头')&&!h2.includes('系统根据 JD')&&h2.includes('requirements|生效事实'),'draft overrode live values');
 ''', with_sourcing=True, with_agents=True)
+
+
+def test_stale_schedule_draft_offers_rebuild_instead_of_apply_12_12():
+    # 12-12 issue #4：草案基于 v2、现在生效 v4，“应用到本任务”必被拒；页面给“按当前生效版本重建并验证”，点了先保存（服务端重建）再验证。
+    run_js(r'''
+const d={id:'d1',task_id:'tl',revision:8,status:'draft',base_release_revision:2,base_task_revision:2,signature:'s',bundle:{config:{...state.definitions[1].config}}};
+state.agent_workspace={releases:[{id:'tl',revision:4}],drafts:[d],sessions:[],tests:[]};ui.taskScheduleDrafts={tl:'d1'};
+const html=taskExecutionSettings(state.definitions[1]);
+assert(html.includes('data-task-draft-rebase')&&!html.includes('data-task-schedule-publish'),'stale draft must offer rebuild, not apply: '+html);
+await click(el(html,'data-task-draft-rebase'));
+assert(calls[0][0]==='/api/tasks/tl/agent-workspace/draft'&&calls[0][1].draft_id==='d1'&&calls[0][1].expected_revision===8,'rebuild saves the draft first');
+assert(calls[1][0]==='/api/tasks/tl/agent-workspace/test'&&calls[1][1].mode==='validate','then validates');
+state.agent_workspace.releases[0].revision=2;
+const fresh=taskExecutionSettings(state.definitions[1]);
+assert(fresh.includes('data-task-schedule-publish')&&!fresh.includes('data-task-draft-rebase'),'current draft keeps the apply button');
+''', with_agents=True)

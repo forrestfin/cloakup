@@ -1,6 +1,7 @@
 """Workbench orchestration tests: no model calls or real browser required."""
 import asyncio
 import json
+import logging
 import threading
 import time
 import urllib.error
@@ -3116,3 +3117,97 @@ def test_snapshots_are_computed_on_one_dedicated_thread_12_12(manager, monkeypat
     for _ in range(4):
         manager.call(manager.snapshot_entry(fresh=True))
     assert len(seen) == 4 and len(set(seen)) == 1 and seen[0].startswith('cloakup-snapshot')
+
+
+def _kill_loop(manager):
+    # 12-11 issue #3 现场：事件循环线程不在了，HTTP 线程还在接请求。这里直接让循环停下来模拟。
+    manager.loop.call_soon_threadsafe(manager.loop.stop);manager.thread.join(timeout=3)
+    assert not manager.thread.is_alive()
+
+
+def test_call_fails_fast_and_logs_when_the_event_loop_has_stopped_12_11(manager, caplog):
+    caplog.set_level(logging.WARNING, logger='cloakup.web')
+    _kill_loop(manager)
+    assert any('事件循环' in r.getMessage() for r in caplog.records)
+    started = time.monotonic()
+    with pytest.raises(web.LoopStopped):manager.call(asyncio.sleep(0))
+    assert time.monotonic() - started < 1
+    manager.close();manager.close()  # 循环已停也能关，重复关不报错
+
+
+def test_health_and_state_answer_503_right_away_when_the_event_loop_is_dead_12_11(manager):
+    server = web.make_server(manager, 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True);thread.start()
+    base = f'http://127.0.0.1:{server.server_port}'
+    try:
+        health = json.load(urllib.request.urlopen(base + '/api/health'))
+        assert health['status'] == 'ok' and health['loop_thread_alive'] is True
+        _kill_loop(manager)
+        for path in ('/api/health', '/api/state'):
+            started = time.monotonic()
+            with pytest.raises(urllib.error.HTTPError) as exc:urllib.request.urlopen(base + path)
+            assert exc.value.code == 503 and time.monotonic() - started < 5
+    finally:
+        server.shutdown();server.server_close()
+
+
+def test_loop_watch_stops_the_server_once_when_the_event_loop_dies_12_11(manager):
+    stops = []
+    watcher = web.watch_loop(manager, lambda: stops.append(1), interval=0.05)
+    time.sleep(0.2);assert stops == []
+    _kill_loop(manager)
+    watcher.join(timeout=2)
+    assert stops == [1] and not watcher.is_alive()
+
+
+def test_loop_watch_ignores_an_orderly_close_12_11(tmp_path, monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test-only')
+    m = web.Workbench(tmp_path);stops = []
+    watcher = web.watch_loop(m, lambda: stops.append(1), interval=0.05)
+    m.close();watcher.join(timeout=2)
+    assert stops == [] and not watcher.is_alive()
+
+
+def test_summaries_read_only_new_or_changed_records_12_12(manager):
+    # 12-12 现场：隔离验收记录 254 条、50MB，每次状态快照整份读两遍，只为取状态和通过数。
+    # 摘要按记录缓存：只读有变化的记录正文，顺序与 list 相同，删掉的记录不再出现。
+    calls = []
+    view = lambda r: calls.append(r['id']) or {'id': r['id'], 'status': r['status']}
+    manager.db.put('probe_12_12', 'a', {'id': 'a', 'status': 'passed', 'big': 'x' * 1000})
+    manager.db.put('probe_12_12', 'b', {'id': 'b', 'status': 'running'})
+    assert manager.db.summaries('probe_12_12', 'v', view) == [{'id': 'b', 'status': 'running'}, {'id': 'a', 'status': 'passed'}] and sorted(calls) == ['a', 'b']
+    first = manager.db.summaries('probe_12_12', 'v', view)
+    first[0]['status'] = 'tampered'                                   # 调用方改返回值不影响缓存
+    assert manager.db.summaries('probe_12_12', 'v', view)[0]['status'] == 'running' and len(calls) == 2
+    manager.db.put('probe_12_12', 'b', {'id': 'b', 'status': 'failed'})
+    assert [r['id'] for r in manager.db.summaries('probe_12_12', 'v', view)] == [r['id'] for r in manager.db.list('probe_12_12')]
+    assert manager.db.summaries('probe_12_12', 'v', view)[0] == {'id': 'b', 'status': 'failed'} and sorted(calls) == ['a', 'b', 'b']
+    manager.db.delete('probe_12_12', 'a')
+    assert manager.db.summaries('probe_12_12', 'v', view) == [{'id': 'b', 'status': 'failed'}]
+
+
+def test_snapshot_does_not_load_full_validation_records_12_12(manager, monkeypatch):
+    # 状态快照里的验收列表和岗位区的验收状态都从摘要取，内容与原来一致，不再整份读 agent_test。
+    record = {'id': 'a' * 32, 'task_id': 'b' * 32, 'status': 'passed', 'mode': 'validate', 'bundle': {'config': {}}, 'fixtures': [{'id': 'f'}],
+              'result': {'outcomes': [{'passed': True}, {'passed': False}, {'passed': True}]}}
+    manager.db.put('agent_test', record['id'], record)
+    original = manager.db.list
+    def guarded(kind):
+        assert kind != 'agent_test', '快照不应整份读取隔离验收记录'
+        return original(kind)
+    monkeypatch.setattr(manager.db, 'list', guarded)
+    state = manager.call(manager.snapshot(fresh=True))
+    assert state['agent_workspace']['tests'] == [{'id': 'a' * 32, 'task_id': 'b' * 32, 'status': 'passed', 'mode': 'validate', 'summary': {'passed': 2, 'total': 3}}]
+    from cloakup import job_changes
+    assert job_changes.overview_context(manager.db, [])['tests'] == {'a' * 32: 'passed'}
+
+
+def test_task_plan_records_use_the_jobs_already_loaded_12_12(manager, monkeypatch):
+    # 快照已经把全部岗位读了一遍（线上约 1.2 秒、29MB），任务计划判断是否过期时不再从库里重读。
+    case = manager.cases.create('https://www.zhipin.com/job_detail/x.html')
+    monkeypatch.setattr(manager.planning, 'definition', lambda key: {'id': key, 'revision': 1, 'config': {'case_ids': [case['id']], 'engine': 'boss_autopilot'}})
+    manager.db.put('plan', 'p1', {'id': 'p1', 'task_id': 't1', 'signature': 'old'})
+    expected = manager.task_plan_records()
+    loaded = manager.cases.list()
+    monkeypatch.setattr(manager.cases, 'load', lambda *a, **k: (_ for _ in ()).throw(AssertionError('不应重读岗位')))
+    assert manager.task_plan_records(loaded) == expected and expected[0]['stale'] is True

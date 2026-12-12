@@ -5,6 +5,7 @@ Artifacts and Chromium profiles are files, never stored in JSON columns.
 """
 from __future__ import annotations
 import copy
+import threading
 import os
 import time
 import uuid
@@ -49,6 +50,7 @@ class Database:
                 connection.execute('PRAGMA journal_mode=WAL')
                 connection.execute('PRAGMA foreign_keys=ON')
         metadata.create_all(self.engine)
+        self._summary_cache = {};self._summary_lock = threading.Lock()
 
     def get(self, kind, key):
         with self.engine.connect() as c:
@@ -68,6 +70,21 @@ class Database:
     def list(self, kind):
         with self.engine.connect() as c:
             return [copy.deepcopy(r[0]) for r in c.execute(select(documents.c.payload).where(documents.c.kind == kind).order_by(documents.c.updated_at.desc()))]
+
+    def summaries(self, kind, name, view):
+        """12-12：一类记录的轻量摘要（view(正文) 的结果），顺序与 list 相同。按记录缓存在进程里：只读新增或改过的记录正文，没变的不读。
+        现场：隔离验收记录 254 条、50MB，状态快照每次整份读两遍，只为取状态和通过数。name 区分同一类记录的不同摘要；返回的是副本。"""
+        with self._summary_lock:
+            cache = self._summary_cache.setdefault((kind, name), {})
+            with self.engine.connect() as c:
+                rows = c.execute(select(documents.c.id, documents.c.updated_at).where(documents.c.kind == kind).order_by(documents.c.updated_at.desc())).all()
+                stale = [key for key, at in rows if cache.get(key, (None,))[0] != at]
+                for i in range(0, len(stale), 50):
+                    for key, at, payload in c.execute(select(documents.c.id, documents.c.updated_at, documents.c.payload).where(documents.c.kind == kind, documents.c.id.in_(stale[i:i + 50]))):
+                        cache[key] = (at, view(payload))
+            for gone in set(cache) - {key for key, _ in rows}:
+                del cache[gone]
+            return [copy.deepcopy(cache[key][1]) for key, _ in rows if key in cache]
 
     def delete(self, kind, key):
         """删除一条文档（第四批 Task 3：撤销自动换用的页面定位）；返回是否删到了。"""
