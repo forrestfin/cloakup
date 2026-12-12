@@ -632,6 +632,8 @@ SNAPSHOT_TIMING_GAP=600   # 两条分步耗时日志之间至少隔这么久，�
 SNAPSHOT_REUSE=True
 SNAPSHOT_MIN_GAP=10
 SNAPSHOT_MAX_AGE=60
+# 12-12：快照固定在一个专用线程里算。默认线程池最多二十多个线程，每次搬动几十 MB，分配器给每个线程各留一块内存区不还（运行 12 小时占到 2.9GB）。
+SNAPSHOT_POOL=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix='cloakup-snapshot')
 
 class Workbench:
     def __init__(self, root: Path):
@@ -1507,7 +1509,7 @@ class Workbench:
             try:
                 # 标记在算之前取：算的过程中又有变化，下一次请求会看出不同、再算一份。
                 mark=await loop.run_in_executor(None,self._state_mark)
-                state=await loop.run_in_executor(None,self._snapshot_now)
+                state=await loop.run_in_executor(SNAPSHOT_POOL,self._snapshot_now)
                 entry=self._snapshot_entry={'state':state,'etag':uuid.uuid4().hex,'at':time.time(),'mark':mark}
                 return entry
             except RuntimeError:

@@ -26,6 +26,8 @@ services:
         condition: service_healthy
     environment:
       CLOAKUP_BIND_HOST: 0.0.0.0
+      # 12-12：glibc 默认每个线程可各占一块 64MB 内存区，工作台占到 1.7GB 不还；限制到 2 块。
+      MALLOC_ARENA_MAX: '2'
       CLOAKUP_PUBLIC_PORT: '${CLOAKUP_PUBLIC_PORT:-8766}'
       ANTHROPIC_BASE_URL: '${ANTHROPIC_BASE_URL:-}'
       ANTHROPIC_AUTH_TOKEN: '${ANTHROPIC_AUTH_TOKEN:-}'

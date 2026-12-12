@@ -152,3 +152,10 @@ def test_windows_has_no_display_and_side_by_side_windows():
     assert window_args(boss, 'win32') == ['--window-position=0,0', '--window-size=1440,1000']
     assert window_args(liepin, 'win32') == ['--window-position=1440,0', '--window-size=1440,1000']
     assert window_args(liepin, 'linux') == []
+
+
+def test_container_limits_allocator_arenas_12_12():
+    # 12-12 现场：glibc 默认每个线程可各占一块 64MB 内存区（上限 8×核数），工作台线程多、数据大，占到 1.7GB 不还，
+    # Docker 虚拟机内存和交换区用满。容器里把内存区数量限制到 2。
+    compose = (ROOT / 'compose.yaml').read_text()
+    assert "MALLOC_ARENA_MAX: '2'" in compose

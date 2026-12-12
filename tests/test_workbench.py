@@ -3105,3 +3105,14 @@ def test_state_endpoint_answers_not_modified_when_the_page_has_the_latest_12_11(
         assert fresh.status == 200 and fresh.headers['ETag'] != etag and len(runs) == 2
     finally:
         server.shutdown();server.server_close()
+
+
+def test_snapshots_are_computed_on_one_dedicated_thread_12_12(manager, monkeypatch):
+    # 12-12 现场：工作台进程运行 12 小时后占 2.9GB，其中 1.7GB 落在 32 块 64MB 的分配器内存区里；
+    # 快照在默认线程池（最多 22 个线程）里算，每次搬动几十 MB，哪个线程算过就留下一块。固定在一个专用线程里算。
+    seen = []
+    original = manager._snapshot_now
+    monkeypatch.setattr(manager, '_snapshot_now', lambda: seen.append(threading.current_thread().name) or original())
+    for _ in range(4):
+        manager.call(manager.snapshot_entry(fresh=True))
+    assert len(seen) == 4 and len(set(seen)) == 1 and seen[0].startswith('cloakup-snapshot')
