@@ -66,7 +66,7 @@ async def test_blocked_reply_is_not_sent_and_raises_a_todo(env, monkeypatch):
     todos = [x for x in AttentionStore(m.db).reconcile([], [case]) if x['kind'] == 'contact_blocked']
     assert len(todos) == 1 and todos[0]['status'] == 'pending'
     import json
-    dump = json.dumps([todos, logged, case['audit'], events], ensure_ascii=False)
+    dump = json.dumps([todos, logged, m.cases.audit_entries(case), events], ensure_ascii=False)
     assert not any(part in dump for part in ('139-7531', '7531-2468', '13975312468', '7531 2468')) and '电话号码' in todos[0]['detail']
 
 

@@ -134,10 +134,13 @@ def test_repeated_opens_of_one_conversation_are_reported_12_09(env):
     manager.cases.audit(case, 'conversation_visit', candidate_id='other', chat_id='c2', triggers=['新未读', '列表摘要变化'], result='verified', at=at(10, 9))
     # 夹具里这位当天有发出的消息，不算没有结果；另一位当天什么都没发，只因待核验被打开 3 次。
     for i in range(3):manager.cases.audit(case, 'conversation_visit', candidate_id='quiet', chat_id='c3', triggers=['资料或回执待核验'], result='verified', at=at(10, i))
-    case = manager.cases.load(lp['id'])
-    for a in case['audit']:
+    # 12-12：审计记录在自己的表里、只追加；测试要把时间挪到报告那天，直接重写这几行。
+    from cloakup.storage import case_audit as audit_table
+    rows = manager.cases.audit_entries(lp['id'])
+    with manager.db.engine.begin() as c:c.execute(audit_table.delete().where(audit_table.c.case_id == lp['id']))
+    for a in rows:
         if a.get('kind') == 'conversation_visit':a['at'] = at(10, 5)
-    manager.cases.save(case)
+    manager.db.audit_import(lp['id'], rows)
     r = pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'liepin', now=at(22, 0))
     m = r['behaviour']['metrics']
     assert m['conversation_opens'] == 11 and m['max_opens_one_conversation'] == 7 and m['open_reasons'] == {'追聊到期': 7, '资料或回执待核验': 3, '新未读': 1, '列表摘要变化': 1}

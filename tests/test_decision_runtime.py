@@ -123,7 +123,7 @@ async def test_harness_selects_order_and_sees_actual_results(env,monkeypatch,ord
  assert seen[0]==[] and seen[-1][-1]['result']=='verified'
  person=m.cases.load(c['id'])['candidates'][p['id']]
  assert person['harness_decision']['action']=='wait'
- assert all(a['details'].get('harness_trace') for a in m.cases.load(c['id'])['audit'] if a['kind']=='harness_decision')
+ assert all(a['details'].get('harness_trace') for a in m.cases.audit_entries(c['id']) if a['kind']=='harness_decision')
 
 
 @pytest.mark.parametrize('change',['pause','config','takeover','page'])
@@ -139,7 +139,7 @@ async def test_stale_proposal_cannot_execute(env,monkeypatch,change):
  monkeypatch.setattr(dr,'propose',propose)
  await dr.run_conversation(m,job,NS(),c['id'],p['id'],copy.deepcopy(snap))
  saved=m.cases.load(c['id']);assert not saved['candidates'][p['id']]['outbox']
- assert any(x['kind']=='harness_decision_rejected' for x in saved['audit'])
+ assert any(x['kind']=='harness_decision_rejected' for x in m.cases.audit_entries(saved))
 
 
 async def test_model_failure_holds_without_rule_fallback_and_backs_off(env,monkeypatch):
@@ -236,7 +236,7 @@ async def test_confirmed_answer_is_program_transaction_without_model(env,monkeyp
  monkeypatch.setattr(dr,'propose',no_model);monkeypatch.setattr(ap,'dispatch_reply',dispatch)
  await dr.run_conversation(m,{'account_runner':True},NS(),c['id'],p['id'],copy.deepcopy(snap))
  assert len(calls)==1 and calls[0]['text']=='已确认的岗位安排是：远程协作。'
- events=m.cases.load(c['id'])['audit'];assert any(e['kind']=='program_decision' for e in events) and not any(e['kind']=='harness_decision' for e in events)
+ events=m.cases.audit_entries(c['id']);assert any(e['kind']=='program_decision' for e in events) and not any(e['kind']=='harness_decision' for e in events)
 
 
 async def test_opt_out_does_not_depend_on_model_or_plan(env,monkeypatch):
@@ -266,7 +266,7 @@ async def test_harness_native_request_runs_and_feeds_receipt_back(env,monkeypatc
  monkeypatch.setattr(dr,'propose',propose);monkeypatch.setattr(br,'execute',execute)
  await dr.run_conversation(m,{'id':'run','account_runner':True},NS(),c['id'],p['id'],snap)
  assert calls==['exchange_phone']
- assert any(a['kind']=='harness_tool_result' and a['details']['result']=='verified_request' for a in m.cases.load(c['id'])['audit'])
+ assert any(a['kind']=='harness_tool_result' and a['details']['result']=='verified_request' for a in m.cases.audit_entries(c['id']))
 
 def test_resume_received_hands_off_without_contacts_even_with_old_unknown(env):
  m,c,p,plan,snap,controls=env
@@ -385,7 +385,7 @@ async def test_semantic_harness_precedes_legacy_router_and_dispatches_grounded_r
  saved=m.cases.load(c['id']);person=saved['candidates'][p['id']]
  assert calls[0]=='understand' and '您好，可以的' in calls[1]
  assert not person.get('pending_question_id')
- assert any(e['kind']=='harness_conversation_understood' for e in saved['audit'])
+ assert any(e['kind']=='harness_conversation_understood' for e in m.cases.audit_entries(saved))
  from cloakup.attention import AttentionStore
  assert not any(t['kind']=='question' for t in AttentionStore(m.db).reconcile([], [saved]))
 
@@ -586,7 +586,7 @@ async def test_unmet_skips_and_continues_to_next_card(env,monkeypatch):
  saved=m.cases.load(c['id']);p=saved['candidates']['boss-geek:g0']
  assert p['screening']['outcome']=='reject' and not p['outbox']
  assert saved['candidates']['boss-geek:g1']['screening']['outcome']=='pass'
- audit=[e for e in saved['audit'] if e['kind']=='precontact_screening']
+ audit=[e for e in m.cases.audit_entries(saved) if e['kind']=='precontact_screening']
  assert [(e['candidate_id'],e['details']['outcome']) for e in audit]==[('boss-geek:g0','reject')]
 
 
@@ -1099,7 +1099,7 @@ def _rehearsal_env(tmp_path,monkeypatch,liepin_adapter,count=5,choose=lambda gee
 
 
 def _rehearsal_audit(m,case):
- return [e for e in m.cases.load(case['id'])['audit'] if e['kind']=='outreach_rehearsal']
+ return [e for e in m.cases.audit_entries(case['id']) if e['kind']=='outreach_rehearsal']
 
 
 def _ledger_rows(db):

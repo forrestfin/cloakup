@@ -297,14 +297,16 @@ def state_run_events(job):
     return {'events':events[-STATE_RUN_EVENTS:],'events_total':len(events)}
 
 
-def state_audit(case):
+def state_audit(case,db=None):
     """11-30 工作台刷新慢：/api/state 每 2.5 秒一次，完整审计记录占了大半（线上单岗位 7325 条、14MB）。状态里每个岗位只带
     最近 STATE_AUDIT_RECENT 条，加上最近 STATE_AUDIT_DECISIONS 条决策（任务概览“持续决策”面板），按原顺序；audit_total 是总条数。
     完整记录仍在库里：审计页导出与 GET /api/cases/<id>/audit 照旧，候选人的“执行依据”按 ?candidate_id= 取。"""
-    audit=case.get('audit') or []
-    keep=set(range(max(0,len(audit)-STATE_AUDIT_RECENT),len(audit)))
-    keep.update([i for i,a in enumerate(audit) if a.get('kind') in DECISION_AUDIT_KINDS][-STATE_AUDIT_DECISIONS:])
-    return {'audit':[audit[i] for i in sorted(keep)],'audit_total':len(audit)}
+    from . import case_audit
+    key=lambda a:a.get('id') or a.get('hash') or id(a)
+    recent=case_audit.entries(case,db,last=STATE_AUDIT_RECENT);seen={key(a) for a in recent}
+    # 更早的决策都排在最近这些之前：最近 STATE_AUDIT_RECENT 条是全部记录的末尾一段。
+    older=[a for a in case_audit.entries(case,db,kinds=DECISION_AUDIT_KINDS,last=STATE_AUDIT_DECISIONS) if key(a) not in seen]
+    return {'audit':older+recent,'audit_total':case_audit.count(case,db)}
 
 
 def member_platform(wb,task_id):
@@ -666,6 +668,8 @@ class Workbench:
             load_overrides(self.db)
         except Exception as exc:
             logging.getLogger("cloakup").warning("读取页面定位替换记录失败，按原写法运行：%s",exc)
+        # 12-12 岗位文档瘦身第 2 批：还放在岗位文档里的审计记录搬进自己的表（可重复执行；对不上不删并生成待办）。先于 CaseStore：它启动时会逐个读岗位。
+        __import__('cloakup.case_audit',fromlist=['x']).migrate(self.db,self.root)
         self.cases = CaseStore(self.root, self.db)
         self.account_execution = AccountExecution(self.db)
         self.attention = AttentionStore(self.db, root=self.root)
@@ -1417,11 +1421,28 @@ class Workbench:
         return Recipe.load(self.root / "recipes" / filename)
 
     def execution_metrics(self,cases=None):
-        events=[a for c in (cases if cases is not None else self.cases.list()) for a in c.get('audit',[])]
-        traces=[a['details']['harness_trace'] for a in events if a['details'].get('harness_trace')]
-        traces += [s['harness_trace'] for r in self.jobs.values() for s in r.get('harness_steps',[]) if s.get('harness_trace')]
-        traces=list({t['session_id']:t for t in traces if t.get('session_id')}.values())
-        return {'program_decisions':sum(a['kind']=='program_decision' for a in events),'model_decisions':len(traces),'gateway_requests':sum(t.get('gateway_requests',0) for t in traces),'runtime_reuses':sum(bool(t.get('runtime_reused')) for t in traces),'input_tokens':sum(t.get('input_tokens',0) for t in traces),'output_tokens':sum(t.get('output_tokens',0) for t in traces),'scope':'执行决策记录；不含规划与环境测试，历史未记录用量不计入'}
+        """执行决策的累计数字。12-12：审计记录在自己的表里，按岗位记住已经数到第几条，每次只读新增的行（原来每次快照把全部审计扫一遍）。"""
+        from . import case_audit
+        cache=self.__dict__.setdefault('_metrics_cache',{});program=0;by_session={}
+        def fold(slot,a):
+            if a.get('kind')=='program_decision':slot['program']+=1
+            t=(a.get('details') or {}).get('harness_trace')
+            if t and t.get('session_id'):slot['traces'][t['session_id']]=t
+        for c in (cases if cases is not None else self.cases.list()):
+            slot=cache.setdefault(c['id'],{'seq':0,'program':0,'traces':{}})
+            tail=self.db.audit_tail(c['id'])[0]
+            if tail>slot['seq']:
+                for a in self.db.audit_query(c['id'],after=slot['seq'],upto=tail):fold(slot,a)
+                slot['seq']=tail
+            extra={'program':0,'traces':{}}
+            for a in case_audit._carried(c,self.db):fold(extra,a)  # 岗位上还带着、没入表的（没迁走的旧文档）
+            program+=slot['program']+extra['program'];by_session.update(slot['traces']);by_session.update(extra['traces'])
+        for r in self.jobs.values():
+            for s in r.get('harness_steps',[]):
+                t=s.get('harness_trace')
+                if t and t.get('session_id'):by_session[t['session_id']]=t
+        traces=list(by_session.values())
+        return {'program_decisions':program,'model_decisions':len(traces),'gateway_requests':sum(t.get('gateway_requests',0) for t in traces),'runtime_reuses':sum(bool(t.get('runtime_reused')) for t in traces),'input_tokens':sum(t.get('input_tokens',0) for t in traces),'output_tokens':sum(t.get('output_tokens',0) for t in traces),'scope':'执行决策记录；不含规划与环境测试，历史未记录用量不计入'}
 
     def runtime_status(self):
         from .selection_recovery import public_records
@@ -1567,7 +1588,7 @@ class Workbench:
             "ui_version": str((ASSETS / "app.js").stat().st_mtime_ns),
             "definitions": self.definitions.list(), "readiness": self.latest_readiness(), "executor_checks": executor_checks, "database": self.db.backend, "runtime": "docker" if Path("/.dockerenv").exists() else "local",
             "capabilities": {"boss_first_contact": True, "boss_recommend": True, "boss_autopilot": True},
-            "cases": [{**c,**state_audit(c),"editable_config":view_config(c),"anonymous_draft":draft_anonymous_job(c),"config_locked_by":locks.get(c['id']),"jd_review":jd_review(c),"screening_stats":screening_stats(c,week),**({"search_recent":__import__('cloakup.liepin_search_plan',fromlist=['x']).recent_searches(c)} if c.get('platform')=='liepin' else {})} for c in raw], "recipes": self.recipes(), "runs": [{"created":0,"params":{},"mode":"login","task":"历史浏览器恢复记录",**j,**state_run_events(j),"can_recover_login":can_recover_login(j)} for j in sorted(self.jobs.values(), key=lambda j: j.get("created",0), reverse=True)],
+            "cases": [{**c,**state_audit(c,self.db),"editable_config":view_config(c),"anonymous_draft":draft_anonymous_job(c),"config_locked_by":locks.get(c['id']),"jd_review":jd_review(c),"screening_stats":screening_stats(c,week),**({"search_recent":__import__('cloakup.liepin_search_plan',fromlist=['x']).recent_searches(c,db=self.db)} if c.get('platform')=='liepin' else {})} for c in raw], "recipes": self.recipes(), "runs": [{"created":0,"params":{},"mode":"login","task":"历史浏览器恢复记录",**j,**state_run_events(j),"can_recover_login":can_recover_login(j)} for j in sorted(self.jobs.values(), key=lambda j: j.get("created",0), reverse=True)],
             "busy": self.busy()["id"] if self.busy() else None})
         self._note_snapshot_timing(steps,time.perf_counter()-began)
         return state
@@ -2904,9 +2925,9 @@ def make_server(manager: Workbench, port: int = 8765):
                     cand=(_qs(self.path.split('?',1)[1]).get('candidate_id') or [None])[0] if '?' in self.path else None
                     if cand is not None:
                         # 11-30：状态里只带最近的审计；候选人的“执行依据”按候选人取完整记录。
-                        self.send({'case_id':case['id'],'candidate_id':cand,'audit':[a for a in case.get('audit',[]) if a.get('candidate_id')==cand]});return
+                        self.send({'case_id':case['id'],'candidate_id':cand,'audit':__import__('cloakup.case_audit',fromlist=['x']).entries(case,manager.db,candidate_id=cand)});return
                     self.send({'case_id':case['id'],'job':case['job'],
-                               'audit':case.get('audit',[]),'candidates':case['candidates'],
+                               'audit':__import__('cloakup.case_audit',fromlist=['x']).entries(case,manager.db),'candidates':case['candidates'],
                                'config_revision':case.get('config_revision',0),'config_history':case.get('config_history',[]),
                                'effective_config':view_config(case),'source_job_snapshot':case.get('source_job_snapshot')})
                 elif re.fullmatch(r"/api/tasks/[a-f0-9]{32}/browser-diagnostics", path):

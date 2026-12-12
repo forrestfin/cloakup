@@ -1217,7 +1217,7 @@ async def sync_and_follow(manager,job,session,case):
     rows=await P.chat.open_menu(session,initiated=True) if FM and FM.wants_initiated(store.list(),P.outreach_enabled) else await P.chat.open_menu(session)
     if FM:
         # 12-07：以前判 ambiguous 的记录重新打开核对一次（之后分不清时还比会话头部）。
-        if FM.reopen_ambiguous(case):store.save(case);case=store.load(case['id'])
+        if FM.reopen_ambiguous(case,store.db):store.save(case);case=store.load(case['id'])
         # 复核修复第 2 轮：每条未对上记录“还欠结果的行”存在岗位上；只在真读了“我发起的”的轮次更新（缺席满 3 次的记为 gone）。
         rows=FM.flag_rows(case,rows);changed,gone=FM.note_owed(case,rows)
         if changed:store.save(case)
@@ -1913,8 +1913,7 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
 
 def _harness_reason(store,case_id,cid,since):
     """本次打开详情之后 Harness 对这一位的决定理由（岗位审计 harness_decision）；没有（冷却、暂缓未问模型）返回空字符串。"""
-    for entry in reversed(store.load(case_id).get('audit',[])):
-        if entry.get('at',0)<since:break
+    for entry in reversed(__import__('cloakup.case_audit',fromlist=['x']).entries(store.load(case_id),store.db,since=since)):
         if entry.get('kind')=='harness_decision' and entry.get('candidate_id')==cid:return str(((entry.get('details') or {}).get('proposal') or {}).get('reason') or '')[:200]
     return ''
 

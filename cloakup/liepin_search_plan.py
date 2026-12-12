@@ -144,10 +144,15 @@ YEARS_FLOOR = {'1-3年': 1, '3-5年': 3, '5-10年': 5, '10年以上': 10}
 YEARS_STEP, YEARS_CEILING = 2, 30
 
 
-def run_history(case) -> list[dict]:
+def _search_runs(case, db=None):
+    from .case_audit import entries
+    return [a for a in entries(case, db, kinds='search_run') if isinstance(a.get('at'), (int, float))]
+
+
+def run_history(case, db=None, runs=None) -> list[dict]:
     """本岗位以往的正式搜索（search_run 审计，按时间先后）：条件、结果数、没用上的条件，加上这次搜索之后到下一次搜索之前
     初筛的审阅数、通过数、各条必须项（按 must_haves 序号）筛掉的人数。只取程序写的审计与候选人初筛结论里的计数，不取候选人资料。"""
-    runs = [a for a in case.get('audit') or [] if a.get('kind') == 'search_run' and isinstance(a.get('at'), (int, float))]
+    if runs is None:runs = _search_runs(case, db)
     order = {str(v.get('id')): str(i + 1) for i, v in enumerate((case.get('job_sourcing') or {}).get('must_haves') or [])}
     verdicts = [(p.get('screening') or {}) for p in (case.get('candidates') or {}).values() if isinstance(p.get('screening'), dict)]
     out = []
@@ -248,11 +253,11 @@ async def plan_search(manager, case: dict, history: list[dict], *, llm=None) -> 
     return result
 
 
-def recent_searches(case, limit=3) -> list[dict]:
+def recent_searches(case, limit=3, db=None) -> list[dict]:
     """12-04 岗位页“猎聘搜索条件”的最近效果：最近 limit 次实际搜索（新的在前）的条件、结果数、是否沿用上一批，以及审阅、通过人数（run_history 口径）。
     只取 search_run 审计与初筛结论里的计数。"""
-    runs = [a for a in case.get('audit') or [] if a.get('kind') == 'search_run' and isinstance(a.get('at'), (int, float))]
-    stats = run_history({**case, 'audit': runs[-HISTORY_LIMIT:]})
+    runs = _search_runs(case, db)
+    stats = run_history(case, db, runs[-HISTORY_LIMIT:])
     out = [{'at': run['at'], 'conditions': stat['conditions'], 'total': stat['total'], 'reused': bool((run.get('details') or {}).get('reused')),
             'reviewed': stat['reviewed'], 'passed': stat['passed']} for run, stat in zip(runs[-HISTORY_LIMIT:], stats)]
     return out[::-1][:limit]

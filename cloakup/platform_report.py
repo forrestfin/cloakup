@@ -169,7 +169,7 @@ def _actions(events, platform, attr):
     return [e for e in events if attr.of(e) == platform and str(e.get('message') or '').startswith('浏览器操作')]
 
 
-def behaviour_section(events, cases, platform, attr, start, end, tz):
+def behaviour_section(events, cases, platform, attr, start, end, tz, db=None):
     """机器人特征：节奏、行为模式、时间分布、平台信号。返回指标与触发的提示。"""
     from .task_policy import window_status_for
     acts = _actions(events, platform, attr)
@@ -195,8 +195,8 @@ def behaviour_section(events, cases, platform, attr, start, end, tz):
     idle = Counter()  # 只因“追聊到期”“资料或回执待核验”打开的次数；当天这条会话没发出任何消息的算没有结果的打开
     opens, open_reasons = Counter(), Counter()  # 12-09：同一会话当天打开几次、因为什么（12-08 现场：两个会话因“追聊到期”各 13 次，日报看不出来）
     for c in pcases:
-        for a in c.get('audit') or []:
-            if start <= a.get('at', 0) < end and a.get('kind') == 'conversation_visit' and (a.get('details') or {}).get('result') == 'verified':
+        for a in __import__('cloakup.case_audit',fromlist=['x']).entries(c, db, kinds='conversation_visit', since=start, until=end):
+            if (a.get('details') or {}).get('result') == 'verified':
                 visited.add((c['id'], a.get('candidate_id')));opens[(c['id'], a.get('candidate_id'))] += 1
                 open_reasons.update(str(t) for t in (a.get('details') or {}).get('triggers') or [])
                 if (a.get('details') or {}).get('triggers') and set((a.get('details') or {}).get('triggers')) <= IDLE_OPEN_REASONS:idle[(c['id'], a.get('candidate_id'))] += 1
@@ -240,11 +240,11 @@ def behaviour_section(events, cases, platform, attr, start, end, tz):
     return {'metrics': metrics, 'flags': flags, 'level': level}
 
 
-def funnel_section(cases, platform, start, end):
+def funnel_section(cases, platform, start, end, db=None):
     from .daily_report import outcomes
     from .screening import stats
     pcases = [c for c in cases if (c.get('platform') or 'boss') == platform]
-    _per_job, _latency, unanswered = outcomes(pcases, start, end)
+    _per_job, _latency, unanswered = outcomes(pcases, start, end, db)
     totals = Counter()
     for row in _per_job:
         for key in ('first_contacts', 'messages_sent', 'replies', 'resumes_archived', 'delivery_unknown'):totals[key] += row[key]
@@ -254,9 +254,8 @@ def funnel_section(cases, platform, start, end):
         screen['reviewed'] += s['reviewed'];screen['rejected'] += s['rejected']
         must = {str(v.get('id')): v.get('text') for v in (c.get('job_sourcing') or {}).get('must_haves') or []}
         for mid, n in s['by_item'].items():rejected_by[must.get(mid) or '已删除的条目'] += n
-        for a in c.get('audit') or []:
-            if start <= a.get('at', 0) < end and a.get('kind') == 'search_run':
-                searches += 1;results.append((a.get('details') or {}).get('total') or 0)
+        for a in __import__('cloakup.case_audit',fromlist=['x']).entries(c, db, kinds='search_run', since=start, until=end):
+            searches += 1;results.append((a.get('details') or {}).get('total') or 0)
     asks = Counter()
     for c in pcases:
         for p in (c.get('candidates') or {}).values():
@@ -291,13 +290,13 @@ def build(db, cases, root, day: date, platform: str, *, now=None):
     events = [e for e in read_logs(root, day, 'event') if start <= e.get('at', 0) < end]
     states = read_logs(root, day, 'state');errors = read_logs(root, day, 'error');models = read_logs(root, day, 'model')
     attr = Attribution(db, cases, events)
-    behaviour = behaviour_section(events, cases, platform, attr, start, end, tz)
+    behaviour = behaviour_section(events, cases, platform, attr, start, end, tz, db)
     report = {'id': f'{day.isoformat()}:{platform}', 'version': VERSION, 'day': day.isoformat(), 'platform': platform, 'label': LABELS[platform],
               'generated_at': now, 'complete': now >= end or datetime.fromtimestamp(now, tz) >= datetime.combine(day, datetime.min.time(), tz).replace(hour=READY_AT[0], minute=READY_AT[1]),
               'errors': errors_section(errors, platform, attr), 'signals': signals_section(events, platform, attr),
               'restarts': restarts_section(states, platform, attr), 'pauses': pauses_section(db, platform, attr, start, end, now, events, tz),
               'validations': validations_section(db, platform, attr, start, end), 'model': model_section(models),
-              'funnel': funnel_section(cases, platform, start, end), 'behaviour': behaviour, 'todos': todos_section(db, platform, attr)}
+              'funnel': funnel_section(cases, platform, start, end, db), 'behaviour': behaviour, 'todos': todos_section(db, platform, attr)}
     report['markdown'] = render_markdown(report)
     report['html'] = render_html(report['markdown'], f"{LABELS[platform]} 平台日报 {day.isoformat()}")
     return report

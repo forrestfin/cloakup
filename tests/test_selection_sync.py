@@ -496,7 +496,7 @@ async def test_deferred_chat_claimed_by_another_job_is_released(inbox):
     case=inbox.store.load(inbox.case['id'])
     assert case['deferred_chat_ids']==['88-0'] and '77-0' not in inbox.selected
     assert '77-0' not in case['deferred_chat_since'] and '77-0' not in case['withdrawn_unreadable'] and '77-0' not in case['outreach_isolation_exceptions']
-    assert any(a['kind']=='deferred_chat_released' and a['details'].get('chat_id')=='77-0' for a in case.get('audit',[]))
+    assert any(a['kind']=='deferred_chat_released' and a['details'].get('chat_id')=='77-0' for a in inbox.store.audit_entries(case))
     # 另一岗位只是有同名候选人、但绑定的岗位名不是它自己的：不算接手
     taken['conversation']['job_title']='旧岗位名';other=inbox.store.load(other['id']);other['candidates'][taken['id']]['conversation']['job_title']='旧岗位名';inbox.store.save(other)
     case['deferred_chat_ids'].append('77-0');inbox.store.save(case)
@@ -768,7 +768,7 @@ async def test_readonly_platform_skips_unread_rows(inbox,monkeypatch,liepin_adap
     inbox.add('12-0');inbox.add('13-0');inbox.rows[0]['unread']=True
     for _ in range(2):await ap.sync_and_follow(inbox.manager,inbox.job,session,inbox.case)
     assert inbox.selected==[] and not inbox.decisions
-    skipped=[e for e in inbox.store.load(inbox.case['id'])['audit'] if e['kind']=='readonly_unread_skipped']
+    skipped=[e for e in inbox.store.audit_entries(inbox.case['id']) if e['kind']=='readonly_unread_skipped']
     assert len(skipped)==1 and skipped[0]['details']=={'chat_id':'12-0','reason':'只读接入期间不打开有未读来信的会话'}
 
 
@@ -802,6 +802,6 @@ async def test_readonly_platform_never_opens_or_imports_from_the_list(inbox,monk
     for _ in range(3):assert await ap.sync_and_follow(inbox.manager,inbox.job,session,inbox.store.load(inbox.case['id']))==0
     case=inbox.store.load(inbox.case['id'])
     assert touched==[] and inbox.selected==[] and not inbox.decisions and len(case['candidates'])==2
-    audits=[(e['kind'],e['details'].get('chat_id')) for e in case['audit'] if e['details'].get('chat_id')]
+    audits=[(e['kind'],e['details'].get('chat_id')) for e in inbox.store.audit_entries(case) if e['details'].get('chat_id')]
     assert audits==[('readonly_unread_skipped','13-0')]
     assert not case.get('deferred_chat_preview') and not case.get('deferred_chat_next_at')

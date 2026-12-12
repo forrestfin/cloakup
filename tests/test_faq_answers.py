@@ -63,7 +63,7 @@ def test_idle_submit_applies_faq_to_release_and_case_for_all_waiting_candidates(
     new_release=m.db.get('agent_release',t['id']);version=m.db.get('agent_bundle',new_release['version_id'])
     assert new_release['revision']==release['revision']+1 and version['origin']=='admin_todo_answer' and version['tested_version_id']==release['version_id']
     assert saved['agent_release_id']==version['id']
-    assert any(a['kind']=='admin_answer_confirmed' for a in saved['audit'])
+    assert any(a['kind']=='admin_answer_confirmed' for a in m.cases.audit_entries(saved))
     stored=m.db.get('attention',todo['id']);assert stored['faq_answer']['status']=='applied' and stored['status']=='in_progress'
 
 
@@ -160,9 +160,9 @@ def test_safe_point_moves_a_stale_pointer_to_the_newest_owed_question(setup):
     fa.apply_pending(m)
     saved=m.cases.load(c['id'])
     assert saved['candidates'][p['id']]['pending_question_id']=='q3'
-    assert any(a['kind']=='answer_owed_restored' for a in saved['audit'])
+    assert any(a['kind']=='answer_owed_restored' for a in m.cases.audit_entries(saved))
     fa.apply_pending(m)
-    assert sum(a['kind']=='answer_owed_restored' for a in m.cases.load(c['id'])['audit'])==1
+    assert sum(a['kind']=='answer_owed_restored' for a in m.cases.audit_entries(c['id']))==1
 
 
 def test_applied_answer_releases_holds_waiting_for_the_admin(setup):

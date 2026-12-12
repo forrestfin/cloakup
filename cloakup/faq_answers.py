@@ -163,7 +163,7 @@ def apply(manager, record):
     record = {**record, 'status': 'applied', 'applied_at': now, 'version_id': version_id}
     items = [('agent_bundle', version_id, version, 0, True),
              ('agent_release', record['task_id'], next_release, db.revision('agent_release', record['task_id']), True),
-             ('case', case['id'], case, db.revision('case', case['id']), True),
+             ('case', case['id'], __import__('cloakup.case_audit', fromlist=['x']).detach(db, case), db.revision('case', case['id']), True),
              (KIND, record['id'], record, db.revision(KIND, record['id']), False)]
     # 运行中的任务绑在旧版本上：新版本只多了管理员确认的这条问答，由执行器在安全点写入，
     # 同一事务里把任务绑到新版本。否则 availability 判定 release_changed，任务显示运行却不再发送。

@@ -150,22 +150,35 @@ class CaseStore:
                     if state in ('claimed','executing'):ledger.transition(message['operation_id'],'unknown',reason='会话发送结果待核实')
                     message['operation_state']='unknown'
         case["updated_at"] = time.time()
-        self.db.put("case", case["id"], case)
+        from .case_audit import detach
+        doc = detach(self.db, case)  # 12-12：审计记录在自己的表里，存下去的岗位文档和本机文件都不带 audit
+        self.db.put("case", case["id"], doc)
         path = self._path(case["id"])
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(case, ensure_ascii=False, indent=2))
+        tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2))
         tmp.replace(path)
 
     def audit(self, case, kind, *, candidate_id=None, **details):
         """Append a durable hash-linked event (local trace, not model input)."""
         trail = case.setdefault('audit', [])
-        entry = {'id': uuid.uuid4().hex, 'at': time.time(), 'kind': kind,
-                 'candidate_id': candidate_id, 'details': copy.deepcopy(details),
-                 'previous_hash': trail[-1]['hash'] if trail else None}
-        entry['hash'] = _fingerprint(entry)
+        # 12-12：审计记录插进自己的表（storage.case_audit）；岗位上还带着没入表的先同步，哈希链接在表里最后一条之后。
+        # 这份内存里的岗位照旧能看到刚写的这条（trail），但存下去的文档不带 audit（save 里 detach）。
+        if trail:self.db.audit_import(case['id'], trail)
+        def build(previous):
+            entry = {'id': uuid.uuid4().hex, 'at': time.time(), 'kind': kind,
+                     'candidate_id': candidate_id, 'details': copy.deepcopy(details),
+                     'previous_hash': previous}
+            entry['hash'] = _fingerprint(entry)
+            return entry
+        entry = self.db.audit_append(case['id'], build)
         trail.append(entry)
         self.save(case)
         return entry
+
+    def audit_entries(self, case, **filters):
+        """本岗位的审计记录（12-12 起在自己的表里，不在岗位文档里）；case 可以是岗位或岗位标识，筛选同 case_audit.entries。"""
+        from .case_audit import entries
+        return entries(case if isinstance(case, dict) else {'id': case}, self.db, **filters)
 
     def set_autonomy(self, case, enabled, *, source):
         if type(enabled) is not bool or not source:

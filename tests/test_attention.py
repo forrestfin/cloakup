@@ -1236,7 +1236,7 @@ def test_todo_for_admin_first_contact_and_auto_close(tmp_path):
     s.update(todo['id'],{'status':'resolved','note':'这位不合适，不联系'})
     assert record(store.load(case['id']))['status']=='admin_pending' and liepin_contact.manual_hold(store)=='pending'
     assert liepin_contact.expire_admin_pending(store)==1 and liepin_contact.expire_admin_pending(store)==0
-    done=record(store.load(case['id']));audit=[a for a in store.load(case['id'])['audit'] if a['kind']=='first_contact_admin_expired'][-1]
+    done=record(store.load(case['id']));audit=[a for a in store.audit_entries(case['id']) if a['kind']=='first_contact_admin_expired'][-1]
     assert done['status']=='expired' and '这位不合适，不联系' in audit['details']['reason'] and liepin_contact.manual_hold(store) is None  # 交出是 6 天前：今天可以再交下一位
     assert [t['status'] for t in s.reconcile([],[store.load(case['id'])]) if t['kind']=='liepin_first_contact']==['resolved']
 
@@ -1374,14 +1374,14 @@ def test_setup_hold_is_dropped_when_resolved_or_dismissed(tmp_path):
     held(desired_greeting='您好，想和您聊聊');assert liepin_contact.settle_setup_holds(store,{cid})==1 and not has()
     held(job_id='87654321');assert liepin_contact.settle_setup_holds(store,{cid})==1 and not has()
     held();assert liepin_contact.settle_setup_holds(store,set())==1 and not has()
-    assert [a['details']['reason'] for a in store.load(cid)['audit'] if a['kind']=='first_contact_hold_cleared']==['岗位的首聊话术或绑定职位已改动']*2+['岗位已不在运行中的任务里']
+    assert [a['details']['reason'] for a in store.audit_entries(cid) if a['kind']=='first_contact_hold_cleared']==['岗位的首聊话术或绑定职位已改动']*2+['岗位已不在运行中的任务里']
     # 管理员写说明关闭待办：记录去掉；同一岗位之后再次对不上是新的一条待办，不会被上次的关闭盖住。
     from cloakup.account_execution import AccountExecution
     AccountExecution(db).set_task('lp-task',[cid],'running',env='liepin:default')
     held();[todo]=[t for t in s.reconcile([],[store.load(cid)]) if t['kind']=='liepin_contact_setup'];assert todo['status']=='pending'
     s.update(todo['id'],{'status':'resolved','note':'已在猎聘改回原来的打招呼语'})
     assert has() and liepin_contact.settle_setup_holds(store,{cid})==1 and not has() and liepin_contact.settle_setup_holds(store,{cid})==0
-    assert '已在猎聘改回原来的打招呼语' in store.load(cid)['audit'][-1]['details']['reason']
+    assert '已在猎聘改回原来的打招呼语' in store.audit_entries(cid)[-1]['details']['reason']
     assert [t['status'] for t in s.reconcile([],[store.load(cid)]) if t['kind']=='liepin_contact_setup']==['resolved']
     time.sleep(1.1);held()
     assert sorted(t['status'] for t in s.reconcile([],[store.load(cid)]) if t['kind']=='liepin_contact_setup')==['pending','resolved']

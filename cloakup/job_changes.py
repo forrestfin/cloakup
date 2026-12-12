@@ -348,7 +348,7 @@ def apply(manager,record):
             case['job_sourcing']={**copy.deepcopy(case.get('job_sourcing') or item['sourcing']),'must_haves':copy.deepcopy(item['sourcing']['must_haves'])}
             case['job_sourcing'].pop('must_have_drafts',None)  # 11-30 Task 4：保存后的清单生效即清空 JD 必须项草稿
         overlay(case,prepared);case['agent_release_id']=version_id;case['updated_at']=now
-        items.append(('case',c,case,db.revision('case',c),True))
+        items.append(('case',c,__import__('cloakup.case_audit',fromlist=['x']).detach(db,case),db.revision('case',c),True))
     record={**record,'status':'applied','applied_at':now,'version_id':version_id}
     items.append((KIND,record['id'],record,db.revision(KIND,record['id']),False))
     # 运行中的任务绑在当前生效版本上：同一事务换绑到新版本并更新岗位范围，否则 availability 判定 release_changed。

@@ -107,10 +107,11 @@ def apply_to_cases(db,task):
    p.pop('decision_wait_until',None);p.pop('harness_decision',None)
    for m in p.get('outbox',[]):
     if m['status'] in ('draft','approved'):m.update(status='stale',approved_fingerprint=None)
-  trail=case.setdefault('audit',[])
-  entry={'id':uuid.uuid4().hex,'at':time.time(),'kind':'task_policy_changed','candidate_id':None,'details':{'task_id':task['id'],'task_revision':task['revision'],'reason':'执行策略和追聊规则由所属任务统一管理；岗位只维护事实差异'},'previous_hash':trail[-1]['hash'] if trail else None}
-  entry['hash']=hashlib.sha256(json.dumps(entry,sort_keys=True,ensure_ascii=False).encode()).hexdigest();trail.append(entry)
-  case['updated_at']=time.time();db.put('case',cid,case)
+  from .case_audit import detach
+  def build(previous):
+   entry={'id':uuid.uuid4().hex,'at':time.time(),'kind':'task_policy_changed','candidate_id':None,'details':{'task_id':task['id'],'task_revision':task['revision'],'reason':'执行策略和追聊规则由所属任务统一管理；岗位只维护事实差异'},'previous_hash':previous}
+   entry['hash']=hashlib.sha256(json.dumps(entry,sort_keys=True,ensure_ascii=False).encode()).hexdigest();return entry
+  case['updated_at']=time.time();doc=detach(db,case);db.audit_append(cid,build);db.put('case',cid,doc)  # 12-12：审计记录在自己的表里，文档不带 audit
 
 
 def window_status(schedule,now=None):

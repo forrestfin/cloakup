@@ -63,7 +63,7 @@ def _person(store, case_id, chat_id):
 
 
 def _audits(store, case_id, kind):
-    return [a for a in store.load(case_id).get('audit', []) if a['kind'] == kind]
+    return [a for a in store.audit_entries(case_id) if a['kind'] == kind]
 
 
 async def test_candidate_started_chat_is_taken_over(world):

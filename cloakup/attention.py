@@ -120,7 +120,7 @@ def label_platform_todos(desired,members,cases,runs,errands):
         if isinstance(item.get('detail'),str):item['detail']=item['detail'].replace('BOSS',label)
 
 
-AUTO_CLOSE_ONLY=('schedule_never_runs','launcher_halted','platform_report_failed','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift','browser_isolation',
+AUTO_CLOSE_ONLY=('schedule_never_runs','launcher_halted','audit_migration_failed','platform_report_failed','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift','browser_isolation',
                  # 12-02 猎聘第 3b 批 Task 5：招呼语含联系方式的待办只随岗位话术改好关闭。fix round 1：代点待办、开聊弹窗对不上的待办可以写说明手动关闭
                  # （分别是决定不联系这一位、让下一批在页面上重新核对；执行器在安全点照此处理记录）。
                  'liepin_greeting_contact')
@@ -700,7 +700,7 @@ class AttentionStore:
                 where=('在 BOSS 沟通列表里名字是「'+row['receiver']+'」' if row.get('receiver') else '')+(('、' if row.get('receiver') else '在 BOSS 沟通列表里')+'沟通职位显示「'+row['job_title']+'」' if row.get('job_title') else '')
                 where=(where+'，' if where else '')+'本系统岗位「'+case.get('job',{}).get('label','')+'」，从 '+datetime.fromtimestamp(since.get(chat_id,0),report_timezone()).strftime('%m-%d %H:%M')+' 起打不开。'
                 # 12-01 3a Task 3 复核遗留：因读不出会话由谁发起放下的（审计 conversation_origin_unknown），写明真实原因，不说成人或岗位对不上。
-                if any(a.get('kind')=='conversation_origin_unknown' and (a.get('details') or {}).get('chat_id')==chat_id and a.get('at',0)>=since.get(chat_id,0)-1 for a in case.get('audit') or []):
+                if any(a.get('kind')=='conversation_origin_unknown' and (a.get('details') or {}).get('chat_id')==chat_id and a.get('at',0)>=since.get(chat_id,0)-1 for a in __import__('cloakup.case_audit',fromlist=['x']).entries(case,self.db,kinds='conversation_origin_unknown')):
                     add('isolated_chat:'+case['id']+':'+chat_id,'isolated_chat',name+' 的会话一天多都没能接手',
                         '这条会话'+where.replace('起打不开','起暂不接手').replace('BOSS','猎聘')+'系统打开了这条会话，但读不出这条会话由谁发起（最早一条消息没加载出来或看不出是谁发的，或可能对得上的系统首聊回执还不明）；'
                         '为免接手管理员手动发起的会话，系统没有回复或追聊这位候选人，'+('自动重查了 '+str(DEFERRED_RECHECK_LIMIT)+' 次仍读不出，已停止自动重查，只在这位候选人发来新消息时再查一次；' if stopped else '一直在按间隔自动重查；')+'其他候选人和新开聊不受影响。'
@@ -920,6 +920,12 @@ class AttentionStore:
             add('launcher_halted:'+str(at),'launcher_halted','工作台多次意外退出，启动器已停止自动重启',
                 '工作台 1 小时内意外退出 '+str(info.get('restarts','多'))+' 次（最近一次退出码 '+str(info.get('last_exit','未知'))+'），启动器已停止自动重启，期间没有操作网站。'
                 '请查看 data/logs/error-'+day+'.jsonl（以及同日的 data/logs/workbench-console-'+day+'.log）找到原因，处理后在任务计划程序里手动运行 cloakup-workbench；重新运行后工作台连续正常运行约 10 分钟，此待办自动关闭。')
+        # 12-12 岗位文档瘦身第 2 批：某个岗位的审计记录没能全部搬进审计表（case_audit.migrate）。原记录仍在岗位文档里，迁移成功后记录删除、待办自动关闭。
+        for r in self.db.list('audit_migration'):
+            if r.get('status')!='failed':continue
+            add('audit_migration:'+str(r.get('id')),'audit_migration_failed','岗位审计记录迁移没有完成',
+                '岗位「'+str(r.get('label') or '')+'」的审计记录搬到新的存放位置时，有 '+str(r.get('missing','若干'))+' 条没有写进去（共 '+str(r.get('entries','若干'))+' 条）。原记录仍留在岗位里，一条没删，岗位照常运行；'
+                '系统每次启动会再试一次，成功后此待办自动关闭。连续几次都不成功，请把 data/logs/state-<日期>.jsonl 里的 audit_migration 记录交给维护人员。',case_id=r.get('id'))
         # 12-10 BOSS 现场改动 2：还没建档的新来信认不出只放下这一条（autopilot.sync_and_follow），连续两个自然日都认不出才请管理员看一眼。
         # 只写条数：会话标识和称呼不进待办。接手成功（记录清掉）或今天没再看到这条会话后自动关闭。
         from .autonomy import day_key as _today

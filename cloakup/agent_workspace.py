@@ -580,7 +580,7 @@ class AgentWorkspace:
             if cid not in bundle['config']['case_ids']:raise ValueError('历史会话不属于该草案')
             person=self.m.cases.candidate(case,body.get('candidate_id'))
             event_id=body.get('event_id')
-            events=[e for e in case.get('audit',[]) if e.get('candidate_id')==person['id'] and e['kind']=='harness_conversation_understood']
+            events=__import__('cloakup.case_audit',fromlist=['x']).entries(case,self.db,kinds='harness_conversation_understood',candidate_id=person['id'])
             event=next((e for e in events if e['id']==event_id),None) if event_id else None
             if event_id and not event:raise ValueError('历史事件不属于该候选人的语义记录')
             if event:
@@ -673,7 +673,7 @@ class AgentWorkspace:
                 for msg in p.get('outbox',[]):
                     if msg['status'] in ('draft','approved'):msg.update(status='stale',approved_fingerprint=None)
             case['updated_at']=now;updated_cases.append(case)
-            items.append(('case',cid,case,self.db.revision('case',cid),True))
+            items.append(('case',cid,__import__('cloakup.case_audit',fromlist=['x']).detach(self.db,case),self.db.revision('case',cid),True))
         from .task_planning import planning_signature
         plan_id=uuid.uuid4().hex
         plan_definition=copy.deepcopy(prepared)

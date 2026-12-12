@@ -170,7 +170,7 @@ async def test_manual_phase_hands_first_contact_to_admin_without_clicking(liepin
     assert env.seen.built == 0 and env.seen.claims == [] and _ledger_rows(env.db) == 0 and not msg.get('claimed_at') and msg.get('approval_actor') is None
     assert person['status'] == 'profile_collected' and not ap._automated_first_contact(msg) and ap.daily_attempts(env.store, 'first_contact', platform='liepin') == 0
     assert env.seen.detail_closes == 1 and env.session._boss_recommend_detail is None and env.seen.profiles == ['res0000']
-    [audit] = [a for a in env.case()['audit'] if a['kind'] == 'first_contact_admin_pending']
+    [audit] = [a for a in env.store.audit_entries(env.case()) if a['kind'] == 'first_contact_admin_pending']
     assert audit['candidate_id'] == person['id'] and audit['details']['message_id'] == msg['id']
     [event] = [e for e in env.seen.events if '交给管理员代点' in e]
     assert person['profile']['display_name'] in event and daily_report._classify({'kind': 'step', 'message': event}) == ('first_contact_admin', 'manual')
@@ -235,7 +235,7 @@ async def test_auto_phase_setup_mismatch_releases_claim_and_parks_job(liepin_env
     assert msg['status'] == 'stale' and msg['abort_reason'] == 'contact_setup_mismatch' and person['status'] == 'profile_collected'
     if step == 'contact_once': assert env.seen.claims == [person['id']] and ActionLedger(env.db).get(msg['operation_id'])['state'] == 'failed'
     else: assert env.seen.claims == []
-    assert not any(a['kind'] == 'delivery_unknown' for a in env.case()['audit']) and ap.daily_attempts(env.store, 'first_contact', platform='liepin') == 0
+    assert not any(a['kind'] == 'delivery_unknown' for a in env.store.audit_entries(env.case())) and ap.daily_attempts(env.store, 'first_contact', platform='liepin') == 0
     assert job['outreach_exhausted'] == {ap.day_key(): [env.case_id]} and env.case()['first_contact_hold']['kind'] == 'contact_setup' and env.case()['first_contact_hold']['mismatch'] == kind
     # fix round 1：记下当时在用的首聊话术和绑定职位（之后任一项改了待办就关闭）；同一原因再出现沿用原来的时间，不换一条待办。
     held = env.case()['first_contact_hold'];assert held['greeting'] == GREETING and held['job_id'] == '12345678'
@@ -261,7 +261,7 @@ async def test_auto_phase_already_contacted_moves_on(liepin_env, monkeypatch, st
     people = {p['profile']['geek_id']: p for p in env.case()['candidates'].values()}
     first = people['res0000']['outbox'][-1];second = people['res0001']['outbox'][-1]
     # 这一位在猎聘上已沟通过：没点、没发，记为 contacted_elsewhere（不是回执不明、不算当天首聊），接着看下一位并发出。
-    assert first['status'] == 'contacted_elsewhere' and people['res0000']['status'] == 'profile_collected' and not any(a['kind'] == 'delivery_unknown' for a in env.case()['audit'])
+    assert first['status'] == 'contacted_elsewhere' and people['res0000']['status'] == 'profile_collected' and not any(a['kind'] == 'delivery_unknown' for a in env.store.audit_entries(env.case()))
     assert second['status'] == 'sent' and second['receipt']['delivery_status'] == 'submitted' and people['res0001']['status'] == 'waiting_reply'
     assert env.seen.profiles == ['res0000', 'res0001'] and ap.daily_attempts(env.store, 'first_contact', platform='liepin') == 1
     # 之后的批次不再打开这一位。
@@ -288,7 +288,7 @@ async def test_auto_phase_records_the_adopted_platform_greeting_issue1_12_11(lie
     [(person, msg)] = _first_contacts(env)
     assert msg['text'] == GREETING and msg['sent_text'] == adopted and env.case()['platform_greeting_text'] == adopted
     assert msg['status'] == ('sent' if button == '继续沟通' else 'delivery_unknown') and out == ('contacted' if button == '继续沟通' else 'blocked')
-    [audit] = [a for a in env.case()['audit'] if a['kind'] == 'first_contact_greeting_adopted']
+    [audit] = [a for a in env.store.audit_entries(env.case()) if a['kind'] == 'first_contact_greeting_adopted']
     assert audit['candidate_id'] == person['id'] and audit['details']['message_id'] == msg['id']
     assert 'first_contact_hold' not in env.case() and not env.case().get('first_contact_parked')
     assert not liepin_contact._failed_greeting(msg, {'direction': 'out', 'text': adopted})
@@ -349,7 +349,7 @@ def test_expired_admin_handoff_is_voided_at_the_safe_point(liepin_env):
     assert liepin_contact.expire_admin_pending(env.store) == 0
     assert liepin_contact.expire_admin_pending(env.store, now=time.time() + 86400) == 1 and liepin_contact.expire_admin_pending(env.store, now=time.time() + 86400) == 0
     [(p, m)] = _first_contacts(env)
-    assert m['status'] == 'expired' and any(a['kind'] == 'first_contact_admin_expired' for a in env.case()['audit'])
+    assert m['status'] == 'expired' and any(a['kind'] == 'first_contact_admin_expired' for a in env.store.audit_entries(env.case()))
 
 
 async def test_boss_first_contact_unchanged(env, monkeypatch):  # noqa: F811

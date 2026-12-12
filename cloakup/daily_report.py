@@ -325,7 +325,7 @@ def _held_minutes(events, category, release_markers, end, now):
     return _minutes(total)
 
 
-def outcomes(cases, start, end):
+def outcomes(cases, start, end, db=None):
     """按岗位统计当天结果，以及来信到我方下一条消息的响应时长。"""
     per_job = []
     latencies = []
@@ -356,9 +356,7 @@ def outcomes(cases, start, end):
                     latencies.append(min(answers) - at)
                 else:
                     unanswered += 1
-        for entry in case.get('audit', []):
-            if not start <= entry.get('at', 0) < end:
-                continue
+        for entry in __import__('cloakup.case_audit',fromlist=['x']).entries(case, db, since=start, until=end):
             kind = entry.get('kind')
             if kind == 'resume_file_archived':
                 row['resumes_archived'] += 1
@@ -448,12 +446,10 @@ def _conversation_quality(cases, start, end, tz):
     return {'checked': checked, 'flagged': len(issues), 'counts': counts, 'issues': issues}
 
 
-def _audit_anomalies(cases, start, end):
+def _audit_anomalies(cases, start, end, db=None):
     counts = {'delivery_unknown': 0, 'decision_held': 0, 'isolation_verified': 0, 'isolated': 0, 'profile_changed': 0}
     for case in cases:
-        for entry in case.get('audit', []):
-            if not start <= entry.get('at', 0) < end:
-                continue
+        for entry in __import__('cloakup.case_audit',fromlist=['x']).entries(case, db, since=start, until=end):
             kind = entry.get('kind')
             if kind == 'delivery_unknown':
                 counts['delivery_unknown'] += 1
@@ -628,8 +624,8 @@ def build(db, cases, day: date, *, tz=None, now=None):
     events = _events(db, start, end)
     window_minutes, spans = _window_minutes(db, day, tz)
     pauses = _pauses(db, start, end, events, now)
-    per_job, latency, unanswered = outcomes(cases, start, end)
-    audit_counts = _audit_anomalies(cases, start, end)
+    per_job, latency, unanswered = outcomes(cases, start, end, db)
+    audit_counts = _audit_anomalies(cases, start, end, db)
     notifications = _notifications(db, start, end)
     anomalies = _anomaly_table(events, audit_counts, notifications, pauses, end)
     totals = {key: sum(row[key] for row in per_job) for key in

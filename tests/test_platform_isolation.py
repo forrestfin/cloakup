@@ -518,7 +518,7 @@ async def test_closing_the_todo_resumes_the_chat(card_world):
     assert 'manual_review' not in person and w.conversations == [person['id']]
     assert 'm2' in person['manual_reviewed']
     assert all(t['status'] == 'resolved' for t in w.todos())
-    assert any(a['kind'] == 'manual_review_cleared' for a in w.store.load(w.case_id)['audit'])
+    assert any(a['kind'] == 'manual_review_cleared' for a in w.store.audit_entries(w.case_id))
 
 
 async def test_card_closed_without_new_message_does_not_reply_to_the_card(card_world):

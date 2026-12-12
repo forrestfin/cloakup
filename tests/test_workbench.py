@@ -2508,7 +2508,7 @@ def test_state_carries_only_recent_audit_and_audit_loads_per_candidate(manager):
     ats=[a['at'] for a in view['audit']]
     assert view['audit_total']==320 and len(view['audit'])==112
     assert ats==sorted(ats) and ats[-100:]==list(range(300,400)) and ats[:12]==list(range(8,20))
-    assert len(manager.cases.load(case['id'])['audit'])==320
+    assert len(manager.cases.audit_entries(case['id']))==320
     server=web.make_server(manager,0);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
     try:
         base=f'http://127.0.0.1:{server.server_port}'
@@ -2694,7 +2694,7 @@ def test_rehearsal_results_route_returns_recent_batches(manager):
         person=body['rehearsals'][0]['details']['people'][0]
         assert person['number']==2 and '李四' not in json.dumps(body,ensure_ascii=False) and '张三' not in json.dumps(body,ensure_ascii=False)
         assert [e['id'] for e in body['pending']]==[record['id']] and '执行器没有在运行' in body['pending'][0]['waiting']
-        assert all('number' not in p for a in manager.cases.load(case['id'])['audit'] for p in a['details'].get('people') or [])  # 编号只在返回里加，不改库里的审计
+        assert all('number' not in p for a in manager.cases.audit_entries(case['id']) for p in a['details'].get('people') or [])  # 编号只在返回里加，不改库里的审计
     finally:
         server.shutdown();server.server_close()
 
@@ -3211,3 +3211,20 @@ def test_task_plan_records_use_the_jobs_already_loaded_12_12(manager, monkeypatc
     loaded = manager.cases.list()
     monkeypatch.setattr(manager.cases, 'load', lambda *a, **k: (_ for _ in ()).throw(AssertionError('不应重读岗位')))
     assert manager.task_plan_records(loaded) == expected and expected[0]['stale'] is True
+
+
+def test_execution_metrics_fold_only_new_audit_rows_12_12(manager, monkeypatch):
+    # 12-12 岗位文档瘦身第 2 批：累计数字按岗位记住数到第几条，只读新增的行；数字与全部扫一遍相同，不重复计。
+    case = manager.cases.create('https://www.zhipin.com/job_detail/x.html')
+    manager.cases.audit(case, 'program_decision')
+    manager.cases.audit(case, 'harness_decision', harness_trace={'session_id': 's1', 'gateway_requests': 2, 'input_tokens': 10, 'output_tokens': 3, 'runtime_reused': True})
+    first = manager.execution_metrics()
+    assert (first['program_decisions'], first['model_decisions'], first['gateway_requests'], first['input_tokens'], first['runtime_reuses']) == (1, 1, 2, 10, 1)
+    reads = []
+    original = manager.db.audit_query
+    monkeypatch.setattr(manager.db, 'audit_query', lambda cid, **kw: reads.append(kw) or original(cid, **kw))
+    assert manager.execution_metrics() == first and reads == []                                   # 没有新记录：不读
+    manager.cases.audit(manager.cases.load(case['id']), 'program_decision')
+    manager.cases.audit(manager.cases.load(case['id']), 'harness_decision', harness_trace={'session_id': 's2', 'gateway_requests': 1})
+    again = manager.execution_metrics()
+    assert (again['program_decisions'], again['model_decisions'], again['gateway_requests']) == (2, 2, 3) and len(reads) == 1 and reads[0]['after'] > 0

@@ -81,7 +81,7 @@ def test_numbers_match_daily_report_columns(env):
     env.store.save(case);env.task([case['id']])
     job = _job(env.build(), case['id'])
     start, end = dr.day_bounds(DAY, dr.report_timezone())
-    row = dr.outcomes([env.store.load(case['id'])], start, end)[0][0]
+    row = dr.outcomes([env.store.load(case['id'])], start, end, env.db)[0][0]
     assert (job['incoming'], job['replies_sent'], job['resumes'], job['first_contacts_sent']) == (row['replies'], row['messages_sent'], row['resumes_archived'], row['first_contacts'])
     assert (job['incoming'], job['replies_sent'], job['resumes'], job['first_contacts_sent']) == (2, 1, 1, 1)
     assert dr._outcomes is dr.outcomes

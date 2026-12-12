@@ -573,14 +573,14 @@ def surname_pending(case, label, now=None):
     return bool(name) and any(surname((p.get('profile') or {}).get('platform_label')) == name and now - reference_at(m) <= SURNAME_WAIT_SECONDS for p, m in unreconciled(case, now))
 
 
-def reopen_ambiguous(case):
+def reopen_ambiguous(case, db=None):
     """12-07 起分不清时还比会话头部：把以前判 ambiguous 的记录从“核对过”里拿掉一次（只按岗位审计里程序写的 ambiguous 结论），下一轮重新打开核对。只做一次。
     返回是否改了岗位（调用方保存）。"""
     if case.get('ambiguous_reopened'):return False
     checked = case.get('first_contact_checked') or {}
-    for entry in case.get('audit') or []:
+    for entry in __import__('cloakup.case_audit',fromlist=['x']).entries(case, db, kinds='first_contact_checked'):
         details = entry.get('details') or {}
-        if entry.get('kind') != 'first_contact_checked' or details.get('result') != 'ambiguous':continue
+        if details.get('result') != 'ambiguous':continue
         chat_id, ids = details.get('chat_id'), set(details.get('message_ids') or [])
         if chat_id in checked:checked[chat_id] = [mid for mid in checked[chat_id] if mid not in ids]
     if checked:case['first_contact_checked'] = {k: v for k, v in checked.items() if v}

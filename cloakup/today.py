@@ -130,7 +130,7 @@ def build(db,store,cases,members,availability,now=None)->dict:
         for cid in job_ids:
             case=by_id.get(cid)
             if not case:continue
-            row=daily_report.outcomes([case],start,end)[0][0];greet,silent=_greetings(case,start,end);screened=screening.stats(case,start)
+            row=daily_report.outcomes([case],start,end,db)[0][0];greet,silent=_greetings(case,start,end);screened=screening.stats(case,start)
             jobs.append({'case_id':cid,'label':case.get('job',{}).get('label',''),'quota_used':quota['usage'].get(cid,0),'quota_share':quota['shares'].get(cid,0),
                 'first_contacts_sent':row['first_contacts'],'incoming':row['replies'],'replies_sent':row['messages_sent'],'resumes':row['resumes_archived'],
                 'greetings':greet,'greetings_unanswered':silent,'waiting_now':_waiting(case),
@@ -139,7 +139,7 @@ def build(db,store,cases,members,availability,now=None)->dict:
                 for m in p.get('outbox',[]):
                     if m.get('status')=='sent' and m.get('sent_at') and start<=m['sent_at']<end:
                         activity.append({'at':m['sent_at'],'job_label':jobs[-1]['label'],'text':'向一位候选人发出首聊' if m.get('intent')=='first_contact' else '追聊了一位候选人' if (m.get('decision') or {}).get('nudge') else '回复了一位候选人'})
-            activity+=[{'at':e['at'],'job_label':jobs[-1]['label'],'text':AUDIT_TEXT[e.get('kind')]} for e in case.get('audit',[]) if e.get('kind') in AUDIT_TEXT and start<=e.get('at',0)<end]
+            activity+=[{'at':e['at'],'job_label':jobs[-1]['label'],'text':AUDIT_TEXT[e.get('kind')]} for e in __import__('cloakup.case_audit',fromlist=['x']).entries(case,db,kinds=tuple(AUDIT_TEXT),since=start,until=end)]
         name=cfg.get('name','')
         activity+=_member_activity(member,name,start,end)
         state,detail,next_at=_status(member,job_ids,availability,open_todos,tz)

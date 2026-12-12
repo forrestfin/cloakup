@@ -485,13 +485,14 @@ def reset(session):
     session._liepin_search = None
 
 
-def _prior_history(case):
+def _prior_history(case, db=None):
     """本岗位以往几批的搜索：有正式批次的搜索记录（search_run，12-04）就用它（带审阅、通过与各条必须项筛掉的人数，liepin_search_plan.run_history）；
     没有就用以往几批演练的搜索（条件、结果数、没用上的条件），每批最后一次搜索记上这批通过初筛的人数。只取审计里程序自己写的统计，不取候选人资料。"""
-    runs = run_history(case)
+    runs = run_history(case, db)
     if runs:return runs
     out = []
-    for entry in (case.get('audit') or [])[-200:]:
+    from .case_audit import entries
+    for entry in entries(case, db, last=200):
         if entry.get('kind') != 'outreach_rehearsal':continue
         details = entry.get('details') or {};searches = [x for x in details.get('searches') or [] if isinstance(x, dict)]
         passed = sum(1 for p in details.get('people') or [] if ((p or {}).get('screening') or {}).get('outcome') == 'pass')
@@ -509,7 +510,7 @@ async def open_list(session, case):
         if state.get('total') and _on(session.page, SEARCH_PATH):return await read_cards(session)
         log('state', type='liepin_search', step='reentry_without_list', case_id=case.get('id'));return []
     state = session._liepin_search = {'case_id': case.get('id'), 'job_id': job_id, 'searches': [], 'total': None, 'started_at': time.time()}
-    history = _prior_history(case)  # 12-01：带上本岗位以往几批的搜索，不再每批从零定条件
+    history = _prior_history(case, getattr(getattr(session, 'manager', None), 'db', None))  # 12-01：带上本岗位以往几批的搜索，不再每批从零定条件
     for attempt in range(MAX_SEARCHES):
         if attempt:
             try:_room(session, SEARCH_NAV_NEED + DETAIL_NAV_NEED)

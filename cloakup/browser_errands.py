@@ -356,7 +356,7 @@ def rehearsal_view(manager, case_id, limit=10):
     """11-30 猎聘外联演练 Task 7：岗位页“首聊演练”区。从岗位完整审计里取最近 limit 批 outreach_rehearsal（新的在前），加上本岗位排队中的演练代办
     和最近一次没做成的（开批前检查不满足时不写审计，原因只在代办里）。每位候选人只给编号（岗位候选人顺序），不带姓名或平台标识以外的资料。"""
     case = manager.cases.load(case_id);order = {cid: i + 1 for i, cid in enumerate(case.get('candidates') or {})}
-    batches = [copy.deepcopy(a) for a in case.get('audit', []) if a.get('kind') == REHEARSAL][-limit:][::-1]
+    batches = [copy.deepcopy(a) for a in __import__('cloakup.case_audit',fromlist=['x']).entries(case, manager.db, kinds=REHEARSAL, last=limit)][::-1]
     for a in batches:
         for p in (a.get('details') or {}).get('people') or []:p['number'] = order.get(p.get('candidate_id'))
     mine = [r for r in manager.db.list(KIND) if r['kind'] == REHEARSAL and r.get('case_id') == case_id]
