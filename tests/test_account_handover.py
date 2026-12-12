@@ -702,3 +702,47 @@ def test_old_candidate_writing_in_gets_replies_and_a_new_resume_request_12_12(tm
     # 新账号的平台申请用自己的占位，不被旧账号那次待核实的申请挡住。
     key = ah.lease_key(store.load(case['id'])['candidates'][pid])
     assert key != pid and ledger.claim(task_id='case:' + case['id'], resource='candidate:' + key + ':platform-request', capability='ask_resume', identity='ask_resume')
+
+
+def _offer_person(handed=True):
+    """12-12 终审复审 N-1：旧账号上同意过简历申请（accept_resume 已随交接挪走），申请原文还留在 inbox／history；之后在新账号来了一条普通消息。"""
+    from cloakup.boss_resume import is_resume_permission_text
+    T = time.time() - 600; offer = '对方想发送附件简历给您，您是否同意'
+    assert is_resume_permission_text(offer)
+    p = {'id': 'p', 'status': 'contacted', 'conversation': {'chat_id': 'new-1'}, 'outbox': [],
+         'inbox': [{'external_id': 'x0', 'text': offer, 'observed_at': T - 100}, {'external_id': 'x1', 'text': '你好，请问在哪上班？', 'observed_at': T + 60}],
+         'history': [{'external_id': 'x0', 'direction': 'in', 'text': offer, 'observed_at': T - 100}]}
+    if handed: p.update(account_handover={'at': T, 'id': 'h1'}, handed_over_platform_actions=[{'kind': 'accept_resume', 'status': 'sent', 'at': T - 90, 'handed_over': True}])
+    return p, T, offer
+
+
+def _offer_case(p): return {'id': 'c1', 'platform': 'boss', 'candidates': {'p': p}, 'deferred_chat_ids': []}
+
+
+def test_pre_handover_resume_offer_is_not_pending_on_the_new_account_12_12():
+    # 12-12 终审复审 N-1：交接前的“想发送附件简历”是旧账号上的申请（已同意、记录已挪到 handed_over_platform_actions），新账号会话里没有可点的同意：
+    # 不再算简历申请（不排“同意接收简历”、不滚出来、不进资料核验）；交接后新来的申请照常处理；没交接过的人不变。
+    from cloakup import autopilot as ap
+    from cloakup.boss_resume import is_permission_text
+    m = NS(cases=NS(db=None)); job = {'params': {}}
+    p, T, offer = _offer_person()
+    assert not ap._resume_offer_pending(p) and not ap._row_resume_offer(p, {'text': '你好，请问在哪上班？'})
+    assert not ap._permission_pending(p, is_permission_text) and ap.reveal_targets(m, job, _offer_case(p))[0] == []
+    p['inbox'].append({'external_id': 'x2', 'text': offer, 'observed_at': T + 120})   # 新账号上再申请一次
+    assert ap._resume_offer_pending(p) and ap._permission_pending(p, is_permission_text) and ap.reveal_targets(m, job, _offer_case(p))[0] == ['new-1']
+    q, _, _ = _offer_person(handed=False)
+    assert ap._resume_offer_pending(q) and ap._permission_pending(q, is_permission_text) and ap.reveal_targets(m, job, _offer_case(q))[0] == ['new-1']
+    q['platform_actions'] = [{'kind': 'accept_resume', 'status': 'sent', 'at': T}]
+    assert not ap._resume_offer_pending(q) and not ap._permission_pending(q, is_permission_text)
+
+
+def test_new_platform_requests_block_rollback_12_12():
+    # 12-12 终审复审 new_writes：交接之后新账号上的平台申请（要简历、同意接收简历、交换联系方式）也算写过平台，回滚要拒绝。
+    T = 1000.0
+    p = {'outbox': [{'status': 'sent', 'claimed_at': T - 10, 'handed_over': True}],
+         'handed_over_platform_actions': [{'kind': 'ask_resume', 'at': T - 5, 'handed_over': True}],
+         'platform_actions': [{'kind': 'accept_resume', 'at': T - 1}]}
+    m = NS(cases=NS(list=lambda: [{'id': 'c1', 'platform': 'liepin', 'candidates': {'p': p}}]))
+    assert ah.new_writes(m, 'liepin', T) == 0
+    p['platform_actions'].append({'kind': 'ask_resume', 'at': T + 5})
+    assert ah.new_writes(m, 'liepin', T) == 1 and ah.new_writes(m, 'boss', T) == 0

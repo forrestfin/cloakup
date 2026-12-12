@@ -1221,6 +1221,8 @@ class Workbench:
         from .logbook import log
         from .sourcing_platform import busy_on
         from .boss_recommend import job_identity
+        held=ah.blocker(self.db,'boss',vars(self).get('account_handover_rollbacks') or (),head='岗位没有重新绑定',tail='不重新绑定岗位')
+        if held:raise StartBlocked(held,'account_handover_in_progress')  # 12-12 终审复审 N-3：回滚未完成（登录资料已换回旧账号）或交接写库中不绑定
         if busy_on(self,'boss'):raise ValueError('执行器尚未到达安全点，请等待')
         case=self.db.get('case',case_id)  # 安全点之后再读，改的是最新的一份（CaseStore.save 没有按版本号保存，见 Task 7 修正报告）
         if (case.get('platform') or 'boss')!='boss':raise ValueError('猎聘岗位请在“岗位与职位绑定”里重新绑定职位')
@@ -1252,7 +1254,7 @@ class Workbench:
             if running is not self.loop:
                 self.loop.call_soon_threadsafe(self.maybe_handover_release,platform);return []
             hid=ah.gate_id(self.db,platform)
-            if not hid or not ah.all_rebound(self.db,platform):return []
+            if not hid or ah.rolling_back(self.db,platform) or not ah.all_rebound(self.db,platform):return []  # 12-12 终审复审 N-3：回滚未完成时不发起
             flows=vars(self).setdefault('handover_release_flows',{});started=[]
             members={m['id']:m for m in self.account_execution.members()}
             for definition in self.definitions.list():
@@ -1300,6 +1302,7 @@ class Workbench:
         try:label=self.definitions.get(task_id)['config'].get('name') or task_id
         except (FileNotFoundError,KeyError):label=task_id
         while record['attempts']<AUTO_RELEASE_MAX_ATTEMPTS:
+            if ah.rolling_back(self.db,platform):return record  # 12-12 终审复审 N-3：回滚未完成（登录资料已换回旧账号），不建草案、不发布、不计次数
             record.update(attempts=record['attempts']+1,result='running',stage='draft',error=None,failed_scenarios=[],started_at=time.time());save()
             note('start')
             self.runner_event(None,f"账号交接后系统开始自动验收：任务「{label}」的岗位都已在新账号里重新绑定，系统正在建草案并跑完整隔离验收"

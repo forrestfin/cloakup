@@ -226,3 +226,28 @@ def test_publish_flags_a_job_still_on_the_old_account_12_12(setup):
     raw = m.db.get('case', c['id']); raw.update(handed_over_job_url=raw['job']['url'], account_handover={'at': 1.0, 'id': 'h1'}); m.cases.save(raw)
     released, _ = publish_validated(lab, t)
     assert m.db.get('case', c['id'])['needs_rebind'] is True and released['handover_id'] is None
+
+
+def test_second_publish_with_an_own_job_still_on_the_old_account_carries_no_handover_id_12_12(setup):
+    # 12-12 终审复审 N-2：任务不在用（停止）时，第一次发布标上 needs_rebind；第二次发布 flag_stale_binding 不再新标、all_rebound 又不看不在用的岗位，
+    # 原来就带上了交接编号。本次发布的岗位自己还要重新绑定时一律不带。
+    lab, m, t, c = setup; m.account_execution.set_task(t['id'], [c['id']], 'stopped')
+    _handover(m.db, state='done')
+    raw = m.db.get('case', c['id']); raw.update(handed_over_job_url=raw['job']['url'], account_handover={'at': 1.0, 'id': 'h1'}); m.cases.save(raw)
+    assert publish_validated(lab, t)[0]['handover_id'] is None and m.db.get('case', c['id'])['needs_rebind'] is True
+    assert publish_validated(lab, t)[0]['handover_id'] is None
+    raw = m.db.get('case', c['id']); raw.pop('needs_rebind'); raw['job']['url'] = job_url(NEW_EID); m.cases.save(raw)
+    assert publish_validated(lab, t)[0]['handover_id'] == 'h1'
+
+
+async def test_interrupted_rollback_blocks_auto_release_and_rebind_12_12(setup, monkeypatch):
+    # 12-12 终审复审 N-3：回滚换回了登录资料、记录还没恢复（waiting_login + step=rollback_dirs）时 gate_id 仍返回交接编号；
+    # 这时不发起交接后的自动验收发布，已起的流程也不建草案；BOSS 重新绑定按 account_handover_in_progress 拒绝（回滚未完成）。
+    lab, m, t, c = setup; calls = _after_handover(lab, m, t, c, monkeypatch); m.loop = asyncio.get_running_loop(); m.account_handover_rollbacks = set()
+    rec = m.db.get('account_handover', 'h1'); rec['step'] = 'rollback_dirs'; m.db.put('account_handover', 'h1', rec)
+    with pytest.raises(StartBlocked) as raised: m.rebind_boss_job(c['id'], {'encrypt_id': NEW_EID})
+    assert raised.value.code == 'account_handover_in_progress' and '回滚未完成' in str(raised.value) and m.db.get('case', c['id'])['needs_rebind'] is True
+    raw = m.db.get('case', c['id']); raw.pop('needs_rebind'); m.cases.save(raw)
+    assert m.maybe_handover_release('boss') == [] and not getattr(m, 'handover_release_flows', {})
+    await m.handover_release(t['id'])
+    assert calls['validate'] == 0 and not [l for l in calls['logs'] if l['step'].startswith('release_')]

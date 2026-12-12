@@ -577,9 +577,11 @@ def note_login_ok(db,platform:str)->bool:
 
 
 def new_writes(manager,platform:str,since:float)->int:
-    """交接之后本平台的新发件占位与首聊记录（不带 handed_over、claimed_at 或 admin_pending_at 不早于交接时间）。"""
-    return sum(1 for c in manager.cases.list() if (c.get('platform') or 'boss')==platform for p in (c.get('candidates') or {}).values() if p
-               for m in p.get('outbox') or [] if not handed_over(m) and max(m.get('claimed_at') or 0,m.get('admin_pending_at') or 0)>=since)
+    """交接之后本平台的新发件占位与首聊记录（不带 handed_over、claimed_at 或 admin_pending_at 不早于交接时间），
+    以及新平台申请（要简历、同意接收简历、交换联系方式等 platform_actions，at 不早于交接时间；12-12 终审复审）。"""
+    people=[p for c in manager.cases.list() if (c.get('platform') or 'boss')==platform for p in (c.get('candidates') or {}).values() if p]
+    return (sum(1 for p in people for m in p.get('outbox') or [] if not handed_over(m) and max(m.get('claimed_at') or 0,m.get('admin_pending_at') or 0)>=since)
+            +sum(1 for p in people for a in p.get('platform_actions') or [] if not handed_over(a) and isinstance(a.get('at'),(int,float)) and a['at']>=since))
 
 
 def lost_changes(db,rec)->int:
@@ -606,7 +608,7 @@ async def rollback(manager,env_id,now=None,*,accept_lost_changes=False)->dict:
     platform=platform_of_env(env_id);db=manager.db;A=sp.adapter_for(platform);rec=current(db,platform)
     if not rec or rec.get('state')!='waiting_login':raise ValueError('只有交接完成、正在等新账号登录时才能回滚')
     wrote=new_writes(manager,platform,rec['requested_at'])
-    if wrote:raise ValueError(f'交接之后新账号已有 {wrote} 条发件或首聊记录，不能回滚（回滚会让这些记录和旧账号的数据混在一起）；没有改动任何东西。')
+    if wrote:raise ValueError(f'交接之后新账号已有 {wrote} 条发件、首聊或平台申请记录，不能回滚（回滚会让这些记录和旧账号的数据混在一起）；没有改动任何东西。')
     lost=lost_changes(db,rec)
     if lost and not accept_lost_changes and rec.get('step')!='rollback_dirs':
         raise ValueError(f'交接之后已有 {lost} 条问答或岗位变更应用到{A.label}岗位，回滚按交接时的快照恢复岗位，这些改动会丢失（回滚后需要重新提交）；没有改动任何东西。确认仍要回滚请再确认一次。')

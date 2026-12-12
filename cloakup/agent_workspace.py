@@ -704,7 +704,8 @@ class AgentWorkspace:
             case['updated_at']=now;updated_cases.append(case)
             items.append(('case',cid,__import__('cloakup.case_audit',fromlist=['x']).detach(self.db,case),self.db.revision('case',cid),True))
         # 12-12 终审 M-2：本平台还有在用的岗位没重新绑定（或这次发布刚标上）时不带交接编号，最后一个岗位绑定后系统的自动验收发布照常发起。
-        if next_release['handover_id'] and (flagged or not all_rebound(self.db,platform)):next_release['handover_id']=None
+        # 12-12 终审复审 N-2：本次发布自己的岗位还要重新绑定（之前已标上、任务已停止不算在用）同样不带。
+        if next_release['handover_id'] and (flagged or any(c.get('needs_rebind') for c in updated_cases) or not all_rebound(self.db,platform)):next_release['handover_id']=None
         from .task_planning import planning_signature
         plan_id=uuid.uuid4().hex
         plan_definition=copy.deepcopy(prepared)

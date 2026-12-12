@@ -16,7 +16,7 @@ import time
 
 from .autonomy import day_key, intent_labels, local_brief, next_step, compose_reply, trace_hash
 from .access import risk_record_level, state_risk
-from .account_handover import handed_over, unsettled
+from .account_handover import handed_over, predates, unsettled
 from .llm import LLM
 from .pacing import jitter, lognormal, stable_fraction
 from .logbook import log
@@ -66,9 +66,20 @@ def _resume_offer_pending(person,platform:str='boss'):
     from .followup import contact_stale
     if contact_stale(person):return False
     is_resume_permission_text=adapter_for(platform).resume.is_resume_permission_text
-    texts=[m.get('text','') for m in person.get('inbox',[])]
-    texts+=[m.get('text','') for m in person.get('history',[]) if m.get('direction')=='in']
+    texts=[m.get('text','') for m in _since_handover(person,person.get('inbox',[]))]
+    texts+=[m.get('text','') for m in _since_handover(person,person.get('history',[])) if m.get('direction')=='in']
     return any(is_resume_permission_text(text) for text in texts)
+
+
+def _since_handover(person,messages):
+    """12-12 终审复审 N-1：去掉这个人交接前看到的消息（observed_at 早于 account_handover.at）。旧账号上的“想发送附件简历／交换联系方式”已在旧会话里处理过
+    （accept_resume 随交接挪到 handed_over_platform_actions），新账号的会话里没有可点的同意，不再按申请打开、滚动、核验；交接后新来的申请照常。没交接过的人原样返回。"""
+    return [m for m in messages if not predates(person,m.get('observed_at'))]
+
+
+def _permission_pending(person,is_permission_text):
+    """候选人的“想发送附件简历／交换联系方式，是否同意”还在（交接前的不算），且没有同意接收简历的平台记录。"""
+    return bool(person and any(is_permission_text(m.get('text','')) for m in _since_handover(person,person.get('inbox',[]))) and not any(a.get('kind')=='accept_resume' for a in person.get('platform_actions',[])))
 
 
 def _row_resume_offer(person,row,platform:str='boss'):
@@ -1240,7 +1251,7 @@ async def sync_and_follow(manager,job,session,case):
         person=bind_chat(case,row)
         from .resume_closure import pending as closure_pending
         needs_sync=P.consent.needs_sync
-        needs=bool(person and (needs_sync(case,person) or closure_pending(person) or resume_collection_due(case,person) or person.get('pending_question_id') or can_revisit_question(case,person) or any(is_permission_text(m.get('text','')) for m in person.get('inbox',[])) and not any(a.get('kind')=='accept_resume' for a in person.get('platform_actions',[]))))
+        needs=bool(person and (needs_sync(case,person) or closure_pending(person) or resume_collection_due(case,person) or person.get('pending_question_id') or can_revisit_question(case,person) or _permission_pending(person,is_permission_text)))
         # 候选人主动申请发简历优先于未读和追聊；原会话核验仍先做，避免点到未核实的会话。
         offer=_row_resume_offer(person,row,P.platform)
         # 12-03 现场：已读进来、还没回的来信排在追聊等其他事之前（原来只看“新未读”，读过一次就排到后面，预算总在轮到它们之前用完）。
@@ -1318,7 +1329,7 @@ async def sync_and_follow(manager,job,session,case):
         hidden=reply_target(c,case.get('platform') or 'boss') if c else None
         hidden_question=bool(hidden and hidden.get('external_id')!=c.get('handled_reply_id') and answer_question(case,hidden.get('text',''),person=c)['action'] in ('answer','defer') and hidden.get('external_id')!=(c.get('inbox') or [{}])[-1].get('external_id'))
         pending_reply=bool(c and c['status'] not in TERMINAL and c.get('inbox') and (next_step(c)['action']!='wait' or can_revisit_question(case,c) or c.get('harness_feedback_pending') or hidden_question) and (not unsettled(c) or any(m.get('verification',{}).get('continuation_actions') for m in c['outbox'] if not handed_over(m))))
-        consent_pending=bool(c and any(is_permission_text(m.get('text','')) for m in c.get('inbox',[])) and not any(a.get('kind')=='accept_resume' for a in c.get('platform_actions',[])) and not c.get('resumes'))
+        consent_pending=bool(c and _permission_pending(c,is_permission_text) and not c.get('resumes'))
         from .decision_runtime import hold_pending
         # 等管理员答复的暂缓没有重试时间，也算冷却中；候选人来新消息时由“新未读”“列表摘要变化”打开。
         cooling=bool(c and (c.get('decision_wait_until',0)>time.time()
