@@ -79,7 +79,12 @@ def _since_handover(person,messages):
 
 def _permission_pending(person,is_permission_text):
     """候选人的“想发送附件简历／交换联系方式，是否同意”还在（交接前的不算），且没有同意接收简历的平台记录。"""
-    return bool(person and any(is_permission_text(m.get('text','')) for m in _since_handover(person,person.get('inbox',[]))) and not any(a.get('kind')=='accept_resume' for a in person.get('platform_actions',[])))
+    # 12-13 日报：交换微信／电话的申请已点过同意（accept_wechat／accept_phone，未执行的除外）就不再算待同意，回执复查只按 consent.needs_sync 的退避与终点。
+    done={a.get('kind') for a in person.get('platform_actions',[]) if a.get('status')!='not_executed'} if person else set()
+    def waiting(text):
+        exchange=re.search(r'我想要?和您交换(微信|电话)',text)
+        return not exchange or ('accept_wechat' if exchange.group(1)=='微信' else 'accept_phone') not in done
+    return bool(person and any(is_permission_text(m.get('text','')) and waiting(m.get('text','')) for m in _since_handover(person,person.get('inbox',[]))) and not any(a.get('kind')=='accept_resume' for a in person.get('platform_actions',[])))
 
 
 def _row_resume_offer(person,row,platform:str='boss'):
@@ -1223,6 +1228,9 @@ async def sync_and_follow(manager,job,session,case):
     is_permission_text=P.resume.is_permission_text
     resume_offers,pending_chat_ids,reveal=reveal_targets(manager,job,case)
     withdrawn=withdrawn_case(manager,case['id'])
+    # 12-13 日报：同意交换满 3 天仍没回执的在这个安全点记回执不明（不碰页面；之后不再为它打开会话，attention 生成待办）。
+    expire_consent=getattr(P.consent,'expire',None)
+    if expire_consent and expire_consent(store,case):case=store.load(case['id'])
     # 11-28 第三批 A：同一轮里列表只读一次、滚一次，各岗位共用（执行器每轮开始 begin_list_round）；发送前的核验照旧逐条在页面上做。
     # 12-02 第 3b 批 Task 6：猎聘岗位里有未对上的首聊记录（或已放开自动首聊）时同一趟再读“我发起的”标签；预筛通过的行才标 pending_first_contact、才会被打开。
     FM=_first_contact_matcher(P) if P.writes_enabled else None
@@ -2126,7 +2134,9 @@ async def run_outreach_rehearsal(manager,job,session,record):
     elif outcome=='stopped':
         # 不能再操作页面：只关掉自己开的详情标签页（收尾），不跳转、不读打招呼语；执行器恢复后自己回沟通页。
         why='任务暂停或不在执行时段，这次没读打招呼语'
-        try:await P.recommend.close_detail(session)
+        try:
+            await P.recommend.close_detail(session)
+            await _close_search_list(P,session,'rehearsal_end')  # 12-13 日报：找人标签页也关掉，切回沟通页标签页（不跳转）
         except Exception as exc:page_problem(exc)
     else:
         # 终审 Important 1：还在找人页就先读打招呼语（找人页 → 打招呼语页 → 沟通页），读不了再收尾回沟通页；预算用完或没正常结束就不读。
@@ -2347,7 +2357,9 @@ async def _chat_guard(session):
     if state.get('unknown_dialog'):return 'unknown_dialog'  # 11-29 猎聘第 2 批 Task 7 修正轮 1：猎聘检查脚本读出的看不懂的弹窗（BOSS 的检查没有这一项）
     # 与 recover_chat_selection 一致：没读到草稿字段、或列表和编辑器都没有，视为无法核验编辑器。
     if 'has_draft' not in state or (not state.get('editor_count') and not state.get('chat_rows')):return 'editor_unavailable'
-    return None
+    # 12-13 Fix round 2：猎聘的找人页、简历详情在单独的标签页里；上面还是登录、验证或看不懂的弹窗时同样算没处理好（只读，同一份检查脚本）。
+    side=getattr(getattr(P,'recommend',None),'tab_problem',None)
+    return await side(session) if side else None
 
 
 def _page_retry_delay(attempts):
@@ -2843,6 +2855,12 @@ def _screened_out_backoff(platform):
     return OUTREACH_BLOCKED_BACKOFF if platform=='liepin' else 1800
 
 
+async def _close_search_list(P,session,reason,**kw):
+    """12-13 日报：关掉找人标签页（只有猎聘有；没开着就什么都不做）。kw 交给 liepin_search.close_list（keep、keep_problem）。"""
+    close=getattr(getattr(P,'recommend',None),'close_list',None)
+    if close:await close(session,reason,**kw)
+
+
 async def _close_detail_quietly(P,session,cause):
     """fix round 1：开聊过程出错后尽量关掉猎聘的详情标签页；关不掉只记日志，不盖住原来的错误，也不改已经记下的回执不明。
     页面级问题和风险提示不关：任务会停下，页面原样留给人看，也不再做任何页面动作。"""
@@ -2939,6 +2957,9 @@ async def run_account_executor(manager,job,session):
             # 11-30 猎聘外联演练 Task 6：管理员登记的首聊演练（停在发送前）只在这里做，一轮最多一条。
             await browser_errands.rehearsal_at_safe_point(manager,job,session)
     due={};sync_due={};held={};read_failures={};cycle=0
+    # 12-13 Fix round 1：开工时（含浏览器重开后）先清掉恢复出来或上次留给人看的找人页、简历详情标签页（先查风险提示再关；只有猎聘有）。
+    sweep=getattr(getattr(P,'recommend',None),'sweep',None)
+    if sweep:await sweep(session)
     for cid,record in job.get('selection_recovery',{}).items():
         if record['status'] not in ('recovered','deferred'):
             sync_due[cid]=record.get('next_check_at') or 0
@@ -2971,6 +2992,7 @@ async def run_account_executor(manager,job,session):
         # 11-28 警告后降强度：连续运行约 50 分钟后休息 10–20 分钟（account_execution.duty_tick）。休息期间这里直接等：不收件、不首聊、不做代办、不做页面检查和自愈。
         rest=_duty(manager,'duty_rest',env)
         if rest:
+            await _close_search_list(P,session,'resting')  # 12-13 日报：休息时不留找人标签页
             if job.get('autopilot_stage')!='resting' or job.get('next_check_at')!=rest:
                 job.update(autopilot_stage='resting',active_case_id=None,next_check_at=rest)
                 manager.event(job,'step',f'执行器已连续运行约 50 分钟，休息约 {max(1,round((rest-time.time())/60))} 分钟；休息期间不读取、不点击、不跳转页面，来信等休息结束后处理，系统自行继续，不需要处理')
@@ -2986,6 +3008,7 @@ async def run_account_executor(manager,job,session):
                 manager.event(job,'step','全部任务已暂停，自动释放席位给排队任务；本地资料保留')
                 return {'status':'succeeded','summary':'已释放待机浏览器席位，排队任务接续；任务暂停状态保留'}
             idle_stage='selection_blocked' if any(r['status']=='blocked' for r in job.get('selection_recovery',{}).values()) else 'standby'
+            await _close_search_list(P,session,'standby')  # 12-13 日报：任务全部暂停或结束时关掉找人标签页
             if job.get('autopilot_stage')!=idle_stage:
                 job.update(autopilot_stage=idle_stage,active_case_id=None,next_check_at=None)
                 manager.event(job,'step','所有任务已暂停或结束，执行器待机；保留浏览器，不操作网站')
@@ -3022,6 +3045,9 @@ async def run_account_executor(manager,job,session):
                               else f'今天的页面操作已达上限（{budget["day_used"]}/{budget["day_limit"]}），今天不再操作页面，任务保持运行，下一个执行时段开始后自动继续，没处理完的来信顺延到那时；已生成待办，过了今天自动关闭，暂不需要处理' if stage=='action_budget_day'
                               else '任务等待允许的执行时段或规划完成；保留登录资料，不操作网站')
                 manager.persist(job)
+            # 12-13 日报：时段结束、休息、版本或验收失效、等页面操作预算都关掉找人标签页（关是收尾、不被预算拦）：
+            # 这些等待里不走到每轮的 tend，留着就没人查它上面的风险提示、列表有效期也没人管（Fix round 1）。
+            await _close_search_list(P,session,stage)
             # 12-06 管理员：执行时段外等待时，排队的岗位维护代办（读职位列表、绑定、读 JD）照样在这个安全点做；休息、预算用完时不做。
             if stage=='outside_window':await browser_errands.maintenance_at_safe_point(manager,job,session)
             await asyncio.sleep(1)
@@ -3039,6 +3065,9 @@ async def run_account_executor(manager,job,session):
         # 12-02 猎聘第 3b 批 Task 7：当天第一轮评一次首聊级别（猎聘自动首聊阶段才评；BOSS 没有级别，不做）。只读写本机的库。
         evaluate_outreach_level(manager,job,P)
         job['case_results']=held.copy();job['inbound_resume_cases']=[]
+        # 12-13 日报：找人标签页还开着时，列表不能再接着看就关掉，能接着看就只读查一次它上面的风险提示（只有猎聘有）。
+        tend=getattr(getattr(P,'recommend',None),'tend',None)
+        if tend:await tend(session)
         # 安全点（未持有任何会话）：做一条浏览器代办（读取、绑定 BOSS 岗位），做完回沟通页再做页面检查；页面级问题照常停止。
         await run_browser_errands(manager,job,session)
         # 11-29 猎聘第 2 批 Task 8：当天第一轮读一次平台额度（整页跳转余量够时；BOSS 没有额度读取，不做）。本批只记录。
@@ -3307,6 +3336,9 @@ async def run_account_executor(manager,job,session):
                     if funnel is not None:session._outreach_funnel=None
                     # 11-28 警告后降强度：开聊批次结束后不再立即重读沟通列表（原来每批成功后把各岗位收件时间清零），收件仍按约 20 分钟的轮询间隔。
                     manager.event(job,'step',f'主动开聊批次结束，已提交 {confirmed} 次，收件按轮询间隔继续')
+                # 12-13 日报：批次结束切回沟通页标签页（不跳转）；列表还能接着看就留着找人标签页，否则关掉。页面级问题不走到这里，由执行器退出时关。
+                park=getattr(P.recommend,'park',None)
+                if park:await park(session)
                 # 12-02 猎聘第 3b 批 Task 5：first_contact 自己把岗位记入当天 outreach_exhausted（招呼语含联系方式、开聊弹窗对不上）时并进本轮名单。
                 for parked in (job.get('outreach_exhausted') or {}).get(day) or []:
                     if parked not in drained:drained.append(parked)
@@ -3353,8 +3385,19 @@ async def run_account_executor(manager,job,session):
 
 async def run_autopilot(manager, job, session):
     if job.get('account_runner'):
+        exit_error=None
         try:return await run_account_executor(manager,job,session)
-        finally:adapter_of(session).chat.end_list_round(session)  # 执行器退出（含出错）后不留本轮列表缓存
+        except BaseException as exc:
+            exit_error=exc;raise
+        finally:
+            adapter_of(session).chat.end_list_round(session)  # 执行器退出（含出错）后不留本轮列表缓存
+            # 12-13 日报：执行器退出（出错、浏览器关闭）不留找人标签页；关不掉（管理员接管、已有风险提示、浏览器已关）只记日志。
+            # Fix round 1（协调者裁定）：页面级问题退出时原样留给人看（只把沟通页切到前台），找人标签页上是登录、验证、看不懂的弹窗时也留着；下次开工由 sweep 查过风险再关。
+            page_exit=isinstance(exit_error,PlatformRiskNotice) or (isinstance(exit_error,SourcingError) and exit_error.error_level=='page')
+            try:await _close_search_list(adapter_of(session),session,'executor_exit',keep=page_exit,keep_problem=True)
+            except Exception as exc:
+                from .logbook import log
+                log('state',type='liepin_search',step='tab_close_failed',reason='executor_exit',error_type=type(exc).__name__)
     ids=job['params'].get('case_ids')
     if not ids:return await _run_single(manager,job,session)
     original=dict(job['params']);due={cid:0 for cid in ids};held=set()

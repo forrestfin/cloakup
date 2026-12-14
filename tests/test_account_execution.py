@@ -1373,6 +1373,71 @@ async def test_liepin_handoff_to_admin_ends_outreach_and_later_rounds_hold(tmp_p
  assert ap._liepin_manual_hold(w.manager,adapter_for('boss')) is None and ap._liepin_manual_hold(w.manager,adapter_for('liepin'))=='pending'
 
 
+async def test_executor_keeps_the_search_tab_only_while_the_list_can_be_continued_12_13(tmp_path,monkeypatch,liepin_adapter):
+ # 12-13 日报：找人页单独一个标签页。每轮开工前（收件之前）tend 看一眼或关掉；批次结束 park 切回沟通页标签页；
+ # 任务全部暂停（待机）、执行器退出时 close_list 关掉。BOSS 没有这些入口，照旧。
+ import dataclasses
+ from cloakup import autopilot as ap
+ order=[]
+ async def tend(session):order.append('tend')
+ async def park(session):order.append('park')
+ async def close_list(session,reason='closed',**kw):order.append('close:'+reason)
+ rec=NS(**vars(liepin_adapter.recommend))
+ rec.tend,rec.park,rec.close_list=tend,park,close_list
+ w=_liepin_executor(tmp_path,monkeypatch,dataclasses.replace(liepin_adapter,outreach_enabled=True,recommend=rec),boss_member=False)
+ real_sync=ap.sync_and_follow
+ async def sync(*a):order.append('sync');return await real_sync(*a)
+ monkeypatch.setattr(ap,'sync_and_follow',sync)
+ async def contact(*args):order.append('contact');return 'contacted'
+ monkeypatch.setattr(ap,'first_contact',contact)
+ monkeypatch.setattr(ap,'_page_room',lambda *a:True);monkeypatch.setattr(ap,'_inbox_reserve_room',lambda *a:True)
+ await w.run()
+ assert order[0]=='tend' and order.index('tend')<order.index('sync') and 'contact' in order and order[order.index('contact')+1:].count('park')==1
+ order.clear();w.account.set_task('lp-task',['l1'],'paused',actor='admin',reason='manual')
+ job={**w.job,'account_runner':True}
+ with pytest.raises(w.EndPass):await ap.run_autopilot(w.manager,job,NS(platform='liepin'))
+ assert order==['close:standby','close:executor_exit']
+
+
+async def test_budget_wait_closes_the_search_tab_too_12_13(tmp_path,monkeypatch,liepin_adapter):
+ # 12-13 Fix round 1（Important 1）：等页面操作预算时执行器不走到每轮的 tend，找人标签页留着就最多一小时没人看（一闪提示记录器 10 分钟后断开、列表也过期）：同样关掉。
+ import dataclasses
+ order=[]
+ async def close_list(session,reason='closed',**kw):order.append(reason)
+ rec=NS(**vars(liepin_adapter.recommend));rec.close_list=close_list
+ w=_liepin_executor(tmp_path,monkeypatch,dataclasses.replace(liepin_adapter,outreach_enabled=True,recommend=rec),boss_member=False)
+ monkeypatch.setattr(w.account,'can_send',lambda *a,**k:False)
+ monkeypatch.setattr(w.account,'round_availability',lambda *a,**k:{'state':'action_budget_hour','next_at':time.time()+600})
+ monkeypatch.setattr(w.account,'action_budget',lambda **k:{'hour_used':40,'hour_limit':40,'day_used':1,'day_limit':2,'navigate_used':1,'navigate_limit':6})
+ await w.run()
+ assert order==['action_budget_hour'] and w.job['autopilot_stage']=='action_budget_hour'
+
+
+@pytest.mark.parametrize('error',['page','other'])
+async def test_executor_exit_closes_the_search_tab_unless_a_page_problem_needs_a_human_12_13(tmp_path,monkeypatch,liepin_adapter,error):
+ # 12-13 Fix round 1（Important 2、3，Minor 7）：用真的 liepin_search（sweep／close_list／_tidy）走一遍执行器：开工先清掉恢复出来的找人标签页；
+ # 一批里开的找人标签页在执行器出错退出时关掉（走 _tidy）；页面级问题退出时原样留给人看，只把沟通页切到前台。
+ import dataclasses
+ from cloakup import autopilot as ap, liepin_search as ls
+ from cloakup.sourcing import SourcingError
+ from test_liepin_search import Page, Session, search_html
+ w=_liepin_executor(tmp_path,monkeypatch,dataclasses.replace(liepin_adapter,outreach_enabled=True),boss_member=False)
+ s=Session();chat=s.page;restored=Page(s.context,ls.SEARCH_URL,search_html());s.context.pages.append(restored);s.page=restored
+ tidied=[]
+ async def tidy(kind,fn):tidied.append(kind);return await fn()
+ s._tidy=tidy
+ async def sync(manager,job,session,case):
+  assert restored not in s.context.pages and session.page is chat  # 开工时已查过风险、关掉
+  tab=Page(s.context,ls.SEARCH_URL,search_html());s.context.pages.append(tab);session._liepin_search_tab=tab;session.page=tab
+  if error=='page':raise SourcingError('猎聘登录已失效',error_level='page',error_code='login_required')
+  raise RuntimeError('执行器意外出错')
+ monkeypatch.setattr(ap,'sync_and_follow',sync)
+ with pytest.raises((SourcingError,RuntimeError)):await ap.run_autopilot(w.manager,{**w.job,'account_runner':True},s)
+ assert s.page is chat
+ if error=='page':assert len(s.context.pages)==2 and tidied==['close_tab']   # 只关了恢复出来的那个；这一个留给人看
+ else:assert s.context.pages==[chat] and tidied==['close_tab','close_tab']
+
+
 async def test_executor_round_runs_the_level_evaluation_before_page_work(tmp_path,monkeypatch,liepin_adapter):
  # 12-02 猎聘第 3b 批 Task 7：执行器每一轮开头（碰页面之前）过一次级别评定的钩子；待机、休息、时段外不开新一轮时不过。
  from cloakup import autopilot as ap

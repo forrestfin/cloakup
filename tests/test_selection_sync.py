@@ -805,3 +805,50 @@ async def test_readonly_platform_never_opens_or_imports_from_the_list(inbox,monk
     audits=[(e['kind'],e['details'].get('chat_id')) for e in inbox.store.audit_entries(case) if e['details'].get('chat_id')]
     assert audits==[('readonly_unread_skipped','13-0')]
     assert not case.get('deferred_chat_preview') and not case.get('deferred_chat_next_at')
+
+
+def _exchange(person,at,**action):
+    # 12-13 日报现场：BOSS 候选人请求交换微信，系统点了同意（accept_wechat），一直没看到回执；这位没有简历。
+    person['inbox']=[{'external_id':'w','direction':'in','text':'我想要和您交换微信，您是否同意\n拒绝\n同意'}]
+    # 之前已要过简历（ask_resume 没要到），“要简历到期”不是打开原因，只看交换回执这一条路。
+    person['platform_actions']=[{'id':'r','kind':'ask_resume','status':'awaiting_verification','at':at-86400},
+                                {'id':'a','kind':'accept_wechat','status':'awaiting_verification','at':at,'accepted_before':[],**action}]
+    person['last_sync_at']=0
+
+
+async def test_consent_receipt_unknown_exchange_is_not_reopened_12_13(inbox):
+    # 12-13 日报：满 3 天记回执不明后不再为它打开会话；原来 _permission_pending 把交换申请的文字也当待同意，“资料或回执待核验”照样每天打开。
+    now=time.time();p=inbox.add('12-0');_exchange(p,now-4*86400,receipt_unknown_at=now-86400)
+    p['list_preview_hash']=ap._row_hash(inbox.rows[0]);inbox.store.save(inbox.case);inbox.job['params']['read_only']=False
+    await ap.sync_and_follow(inbox.manager,inbox.job,NS(),inbox.store.load(inbox.case['id']))
+    assert inbox.selected==[]
+
+
+async def test_consent_receipt_pending_exchange_opens_only_when_recheck_due_12_13(inbox):
+    # 12-13 日报：满 3 天前按 recheck 退避复查（约 1 小时 → 4 小时 → 每天），没到点不打开，到点打开。
+    now=time.time();p=inbox.add('12-0');_exchange(p,now-7200,recheck={'checks':1,'next_at':now+1800})
+    p['list_preview_hash']=ap._row_hash(inbox.rows[0]);inbox.store.save(inbox.case);inbox.job['params']['read_only']=False
+    await ap.sync_and_follow(inbox.manager,inbox.job,NS(),inbox.store.load(inbox.case['id']))
+    assert inbox.selected==[]
+    case=inbox.store.load(inbox.case['id']);case['candidates'][p['id']]['platform_actions'][1]['recheck']['next_at']=now-60;inbox.store.save(case)
+    await ap.sync_and_follow(inbox.manager,inbox.job,NS(),inbox.store.load(inbox.case['id']))
+    assert inbox.selected==['12-0']
+
+
+async def test_brand_new_exchange_request_still_opens_12_13(inbox):
+    # 对照：还没点过同意的新交换申请照常打开。
+    p=inbox.add('12-0');_exchange(p,time.time());p['platform_actions']=p['platform_actions'][:1]
+    p['list_preview_hash']=ap._row_hash(inbox.rows[0]);inbox.store.save(inbox.case);inbox.job['params']['read_only']=False
+    await ap.sync_and_follow(inbox.manager,inbox.job,NS(),inbox.store.load(inbox.case['id']))
+    assert inbox.selected==['12-0']
+
+
+def test_permission_pending_ignores_exchange_already_agreed_12_13():
+    from cloakup.boss_resume import is_permission_text
+    p={'inbox':[{'text':'我想要和您交换微信，您是否同意'}],'platform_actions':[]}
+    assert ap._permission_pending(p,is_permission_text)
+    p['platform_actions']=[{'kind':'accept_wechat','status':'not_executed'}];assert ap._permission_pending(p,is_permission_text)
+    p['platform_actions']=[{'kind':'accept_wechat','status':'awaiting_verification'}];assert not ap._permission_pending(p,is_permission_text)
+    p['inbox'].append({'text':'我想要和您交换电话，您是否同意'});assert ap._permission_pending(p,is_permission_text)  # 另一种交换还没点
+    q={'inbox':[{'text':'对方想发送附件简历给您，您是否同意'}],'platform_actions':[{'kind':'accept_wechat','status':'awaiting_verification'}]}
+    assert ap._permission_pending(q,is_permission_text)  # 简历申请照常

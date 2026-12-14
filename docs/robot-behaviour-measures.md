@@ -49,6 +49,7 @@
 | 每条会话每天最多整页重载一次 | 再对不上就放下 | `autopilot` | 已上线 |
 | 近 7 天没有沟通的不再扫描 | 追聊放弃、不再滚出来复核 | `followup.contact_stale` | 已上线 |
 | 放下的会话、回执不明按次数退避并有终点 | 挂起的决策退避到 4 小时封顶 | `autopilot.DEFERRED_RECHECK_STEPS` 等 | 已上线 |
+| BOSS 同意交换后的回执复查有终点 | 约 1 小时 → 4 小时 → 每天一次；点击后满 3 天记回执不明、不再打开、生成待办 | `boss_contact_consent.RECHECK_STEPS`、`receipt_unknown`、`expire` | 已实现（12-13 日报） |
 | 回复优先 | 来信没回完不开首聊批次 | `autopilot.REPLY_FIRST_MESSAGE` | 已上线 |
 | 猎聘取消选中一轮只做一次 | 处理完会话后点“新招呼 → 全部”让会话区回到未选中，原来每个会话一次，改为每个岗位的收件循环结束时一次 | `autopilot._flush_release` | 已上线（12-09） |
 | BOSS 招呼语每个职位每天核对一次 | 原来凭证只管 5 分钟且只有一格，几乎每批首聊都打开招呼语设置页（12-08：8 批 7 次）；改为凭证当天有效、按职位各存一份，话术变了、隔天、服务重启才重读 | `boss_recommend.current_greeting`、`greeting_reusable` | 已上线（12-09） |

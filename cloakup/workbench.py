@@ -100,7 +100,8 @@ RESTART_BLOCKED_SELECTION = ('login_required', 'verification_required', 'draft_p
 # 带类型的页面级错误里，管理员处理好后系统可只读确认并恢复的原因码（与 selection_recovery.PAGE_PROBLEMS 一致）；风险提示、页面换了不在内。
 # unknown_dialog：猎聘看不懂的模态弹窗（11-29 第 2 批 Task 7 修正轮 1）。同样标在成员记录上（待办据此说明），但只能管理员恢复：
 # 暂停期间的只读检查、看护都不恢复它（11-29 审阅修复 A1a，selection_recovery.admin_only_pause）。
-PAGE_PROBLEM_CODES = ('login_required', 'verification_required', 'draft_present', 'unknown_dialog')
+# tab_unreadable（12-13 Fix round 3）：开工时猎聘的找人页、简历详情标签页读不出来，标签页留着，暂停期间的只读检查读得出来、页面正常后自动恢复。
+PAGE_PROBLEM_CODES = ('login_required', 'verification_required', 'draft_present', 'unknown_dialog', 'tab_unreadable')
 # 系统发起的恢复：恢复后第一轮只读（11-28 第二批 B 加上页面问题处理好后的 page_recovered）。
 READONLY_RESUME_REASONS = ('auto_restart_after_error', AUTO_RELEASE_REASON, 'page_recovered')
 # 12-04：执行浏览器在空闲时断开（Mac 睡眠等）后的自动重启：没有进行中的操作，不在上面，重启后照常收件回复。

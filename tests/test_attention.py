@@ -1689,3 +1689,28 @@ def test_old_questions_and_archive_failures_stay_closed_when_the_person_writes_i
     person['resume_archives']['platform-message:new']={'status':'failed','error':'未取得唯一PDF原文件','at':now}
     kinds=live()
     assert ('question','q-new') in kinds and [k for k,_ in kinds].count('resume_archive')==1 and ('question','q-old') not in kinds
+
+
+def test_consent_receipt_unknown_raises_todo_that_closes_when_receipt_or_contact_seen(tmp_path):
+    # 12-13 日报：BOSS 同意交换微信后满 3 天没看到回执，系统不再打开会话；生成待办请管理员在 BOSS 窗口里看会话实际显示什么。
+    import time
+    from cloakup.attention import AUTO_CLOSE_ONLY
+    s=AttentionStore(Database(tmp_path));now=time.time()
+    person={'id':'p','status':'contacted','profile':{'display_name':'王某'},'inbox':[],'outbox':[],
+            'platform_actions':[{'id':'a1','kind':'accept_wechat','status':'awaiting_verification','at':now-2*86400}]}
+    case={'id':'c'*32,'platform':'boss','job':{'label':'岗位A'},'candidates':{'p':person}}
+    assert not [t for t in s.reconcile([],[case]) if t['kind']=='contact_consent_unconfirmed']
+    person['platform_actions'][0]['at']=now-3*86400-60
+    [todo]=[t for t in s.reconcile([],[case]) if t['kind']=='contact_consent_unconfirmed']
+    assert todo['status']=='pending' and todo['manual_close'] is True and 'contact_consent_unconfirmed' not in AUTO_CLOSE_ONLY
+    assert todo['case_id']==case['id'] and todo['candidate_id']=='p' and todo['action_id']=='a1' and '王某' in todo['title']
+    for word in ('发生了什么','已做','需要','微信','3 天','不会再点','BOSS'):assert word in todo['detail']
+    person['platform_actions'][0]['status']='accepted'
+    closed=next(t for t in s.reconcile([],[case]) if t['id']==todo['id'])
+    assert closed['status']=='resolved' and closed['auto_resolved']
+    # 读到实际联系方式（对应字段）同样自动关闭
+    person['platform_actions'].append({'id':'a2','kind':'accept_phone','status':'claimed','at':now-4*86400,'receipt_unknown_at':now-86400})
+    [phone]=[t for t in s.reconcile([],[case]) if t['kind']=='contact_consent_unconfirmed' and t['status']=='pending']
+    assert '电话' in phone['detail']
+    person['contact_records']=[{'kind':'phone'}]
+    assert next(t for t in s.reconcile([],[case]) if t['id']==phone['id'])['status']=='resolved'

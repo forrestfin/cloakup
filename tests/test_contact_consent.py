@@ -51,3 +51,70 @@ def test_unknown_lock_only_allows_context_proven_distinct_closure(tmp_path):
  snap={'valid':True,'chat_id':'12-0','messages':[{'external_id':'cv','direction':'in','text':'resume.pdf','resume':True},{'external_id':'later','direction':'in','text':'好的，有需要可以联系'}]}
  s.claim_send(c,p['id'],ack['id'],observed_snapshot=snap)
  assert ack['status']=='sending' and old['status']=='delivery_unknown'
+
+
+def _consent_person(at,**action):
+ return {'id':'p','status':'contacted','last_sync_at':0,'inbox':[{'external_id':'w','text':'我想要和您交换微信，您是否同意'}],'history':[],
+         'platform_actions':[{'id':'a','kind':'accept_wechat','status':'awaiting_verification','at':at,'accepted_before':[],**action}]}
+
+
+def test_consent_receipt_recheck_backs_off_by_count_not_every_five_minutes():
+ # 12-13 日报：12-12 13:44 BOSS 候选人请求交换微信，系统点了同意，一直没看到回执；needs_sync 只要求距上次同步 5 分钟，两天打开 18 次。
+ events=[];saved=[];store=NS(audit=lambda *a,**kw:events.append(a[1]),save=lambda case:saved.append(case))
+ now=1_000_000_000.0;p=_consent_person(now-7200);case={'id':'c','candidates':{'p':p}}
+ assert needs_sync(case,p,now=now)  # 还没复查过：照旧到期一次
+ reconcile(store,case,p,{},now=now);p['last_sync_at']=now
+ a=p['platform_actions'][0];assert a['status']=='awaiting_verification' and a['recheck']['checks']==1 and saved
+ assert 3600*0.6<=a['recheck']['next_at']-now<=3600*1.8
+ assert not needs_sync(case,p,now=now+600) and not needs_sync(case,p,now=now+3600*0.5)
+ t=now+3600*1.81;assert needs_sync(case,p,now=t)
+ reconcile(store,case,p,{},now=t);assert a['recheck']['checks']==2 and 14400*0.6<=a['recheck']['next_at']-t<=14400*1.8
+ reconcile(store,case,p,{},now=t+60);assert a['recheck']['checks']==2  # 还没到下一次就不计
+ t2=a['recheck']['next_at'];reconcile(store,case,p,{},now=t2);assert a['recheck']['checks']==3 and 86400*0.6<=a['recheck']['next_at']-t2<=86400*1.8
+ t3=a['recheck']['next_at'];reconcile(store,case,p,{},now=t3);assert a['recheck']['checks']==4 and a['recheck']['next_at']-t3<=86400*1.8
+ assert 'contact_permission_receipt_unknown' not in events
+
+
+def test_consent_receipt_unknown_after_three_days_stops_opening_and_keeps_status():
+ # 12-13 日报：点击后满 3 天仍没回执，记回执不明（状态值不改、不重点），不再为它打开会话。
+ events=[];store=NS(audit=lambda *a,**kw:events.append(a[1]),save=lambda case:None)
+ now=1_000_000_000.0;p=_consent_person(now-3*86400-60);case={'id':'c','candidates':{'p':p}}
+ assert not needs_sync(case,p,now=now)
+ reconcile(store,case,p,{},now=now)
+ a=p['platform_actions'][0];assert a['status']=='awaiting_verification' and a['receipt_unknown_at']==now
+ assert events.count('contact_permission_receipt_unknown')==1
+ reconcile(store,case,p,{},now=now+60);assert events.count('contact_permission_receipt_unknown')==1 and a['receipt_unknown_at']==now
+ assert not needs_sync(case,p,now=now+86400*5)
+ # 之后看到回执仍按原逻辑记为已同意
+ reconcile(store,case,p,{'contact_accepted':[{'text':'已同意交换微信','id':'x'}]},now=now+120)
+ assert a['status']=='accepted' and not available(case,p,{'contact_requests':[{'kind':'accept_wechat'}]})
+
+
+def test_consent_receipt_unknown_marked_at_safe_point_without_opening():
+ # 12-13 日报：满 3 天后不再打开会话，回执不明由执行器安全点记下（expire，幂等）；12-12 13:45 那条按新规则 12-15 满 3 天。
+ from cloakup.boss_contact_consent import expire
+ events=[];saved=[];cases={}
+ store=NS(audit=lambda *a,**kw:events.append(a[1]),save=lambda case:saved.append(case),load=lambda cid:cases[cid])
+ clicked=1_000_000_000.0;p=_consent_person(clicked);case={'id':'c','platform':'boss','candidates':{'p':p}};cases['c']=case
+ assert expire(store,case,now=clicked+2*86400)==0 and 'receipt_unknown_at' not in p['platform_actions'][0]
+ assert needs_sync(case,p,now=clicked+2*86400)
+ assert expire(store,case,now=clicked+3*86400+1)==1 and p['platform_actions'][0]['receipt_unknown_at']==clicked+3*86400+1
+ assert expire(store,case,now=clicked+4*86400)==0 and events.count('contact_permission_receipt_unknown')==1
+ p['platform_actions'][0].update(status='accepted');q=_consent_person(clicked);q['contact_records']=[{'kind':'wechat'}]
+ cases['d']={'id':'d','candidates':{'q':q}};assert expire(store,cases['d'],now=clicked+5*86400)==0
+
+
+def test_consent_expire_reloads_the_case_and_dates_actions_without_click_time():
+ # 12-13 日报复核：expire 重新读一份岗位再写，不盖掉别处刚写的字段；没有点击时刻的旧记录按第一次看到的时刻起算，不会永远不到期。
+ from cloakup.boss_contact_consent import expire
+ events=[];saved=[];now=1_000_000_000.0
+ stale=_consent_person(now-4*86400);fresh=_consent_person(now-4*86400);fresh['note']='newer'
+ cases={'c':{'id':'c','candidates':{'p':fresh}}}
+ store=NS(audit=lambda case,*a,**kw:(events.append(a[0]),saved.append(case)),save=lambda case:saved.append(case),load=lambda cid:cases[cid])
+ assert expire(store,{'id':'c','candidates':{'p':stale}},now=now)==1
+ assert fresh['platform_actions'][0]['receipt_unknown_at']==now and saved[-1]['candidates']['p']['note']=='newer' and 'receipt_unknown_at' not in stale['platform_actions'][0]
+ old=_consent_person(None);del old['platform_actions'][0]['at'];cases['d']={'id':'d','candidates':{'p':old}}
+ assert expire(store,cases['d'],now=now)==0 and old['platform_actions'][0]['first_seen_at']==now and saved[-1] is cases['d']
+ assert needs_sync(cases['d'],old,now=now+86400)
+ assert expire(store,cases['d'],now=now+3*86400)==1 and old['platform_actions'][0]['receipt_unknown_at']==now+3*86400
+ assert not needs_sync(cases['d'],old,now=now+3*86400+60)

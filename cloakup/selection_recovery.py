@@ -48,7 +48,9 @@ PAGE_STUCK_REASONS = ('loading_stuck', 'content_missing')
 # 暂停期间自愈时发现、必须管理员处理的页面问题（给管理员的说明）。
 # unknown_dialog：猎聘页面上看不懂的模态弹窗（11-29 第 2 批 Task 7 修正轮 1）；BOSS 的检查不会读出这一项。只能管理员恢复（ADMIN_ONLY_PROBLEMS）。
 PAGE_PROBLEMS = {'draft_present': '发现输入框里有没发出去的文字', 'login_required': '登录已失效', 'verification_required': '平台要求验证',
-                 'unknown_dialog': '页面上有未识别的弹窗'}
+                 'unknown_dialog': '页面上有未识别的弹窗',
+                 # 12-13 Fix round 3：猎聘的找人页、简历详情标签页读不出来（只读检查不放过：读不出来不等于没问题，与沟通页读不出来时一样继续等）。
+                 'tab_unreadable': '猎聘的找人页或简历详情标签页读不出来'}
 # 停止自动重试的原因（给管理员的说明）。
 PAGE_CAPS = {'incident': '本次暂停已自动尝试 ' + str(PAGE_MAX_ATTEMPTS) + ' 次仍未恢复',
              'daily_attempts': '今天已自动尝试 ' + str(PAGE_DAILY_ATTEMPTS) + ' 次',

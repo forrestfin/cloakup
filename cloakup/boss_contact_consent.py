@@ -5,6 +5,14 @@ from .boss_selectors import inject
 from .sourcing import SourcingError,TERMINAL
 from .account_execution import case_env_kw
 from .action_gateway import ActionLedger,ActionBlocked,digest
+from .pacing import jitter
+
+# 12-13 日报：12-12 13:44 一位 BOSS 候选人请求交换微信，系统点了同意，一直没看到回执；原来只要求距上次同步 5 分钟，两天打开 18 次。
+# 同意交换处于 claimed／awaiting_verification 时按次数退避复查（约 1 小时 → 4 小时 → 每天一次）；点击后满 3 天仍没回执记回执不明
+# （receipt_unknown_at，状态值不改、不重点、不再为它打开会话），由 attention 生成待办；之后看到回执或读到联系方式照常记下、待办自动关闭。
+RECHECK_STEPS=(3600,14400,86400)
+RECEIPT_UNKNOWN_DAYS=3
+PENDING=('claimed','awaiting_verification')
 
 INSPECT_JS=inject(r'''(()=>{
  const visible=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};
@@ -27,6 +35,41 @@ INSPECT_JS=inject(r'''(()=>{
 })()''')
 
 
+def receipt_unknown(person,action,now=None):
+ """这条同意交换已满 RECEIPT_UNKNOWN_DAYS 天仍没回执（或已记过回执不明），且还没读到对应的联系方式。"""
+ if action.get('kind') not in ('accept_wechat','accept_phone') or action.get('status') not in PENDING:return False
+ field='wechat' if action['kind']=='accept_wechat' else 'phone'
+ if any(c.get('kind')==field for c in (person or {}).get('contact_records',[])):return False
+ now=time.time() if now is None else now
+ # 没有点击时刻（旧记录）的按 expire 第一次看到它的时刻（first_seen_at）起算；两个都没有时先不算满。
+ start=action.get('at') or action.get('first_seen_at')
+ return bool(action.get('receipt_unknown_at')) or bool(start) and now-start>=RECEIPT_UNKNOWN_DAYS*86400
+
+
+def _mark_unknown(store,case,person,action,now):
+ action['receipt_unknown_at']=now
+ store.audit(case,'contact_permission_receipt_unknown',candidate_id=person['id'],action_id=action.get('id'),reason='同意交换后满 '+str(RECEIPT_UNKNOWN_DAYS)+' 天没看到回执，记回执不明；状态不改、不重点、不再为它打开会话')
+ from .logbook import log
+ log('state',type='contact_permission_receipt_unknown',platform=case.get('platform') or 'boss',case_id=case.get('id'),candidate_id=person['id'],action_id=action.get('id'),kind=action['kind'],actor='executor',reason='receipt_unknown')
+
+
+def expire(store,case,now=None):
+ """执行器安全点：满 3 天仍没回执的同意交换记回执不明（不碰页面、幂等）。返回新记的条数。"""
+ now=time.time() if now is None else now
+ def todo(c):
+  for person in (c.get('candidates') or {}).values():
+   if person.get('alias_of'):continue
+   for action in person.get('platform_actions',[]):
+    if action.get('kind') in ('accept_wechat','accept_phone') and action.get('status') in PENDING and not action.get('receipt_unknown_at') and (receipt_unknown(person,action,now) or not (action.get('at') or action.get('first_seen_at'))):yield person,action
+ if not any(True for _ in todo(case)):return 0
+ fresh=store.load(case['id']);count=0;stamped=False  # 重新读一份再写，不盖掉别处刚写的字段
+ for person,action in list(todo(fresh)):
+  if not (action.get('at') or action.get('first_seen_at')):action['first_seen_at']=now;stamped=True;continue
+  _mark_unknown(store,fresh,person,action,now);count+=1
+ if stamped and not count:store.save(fresh)
+ return count
+
+
 def needs_sync(case,person,now=None):
  if not person or person['status'] in TERMINAL or not case.get('execution',{}).get('accept_contact_requests',True):return False
  now=time.time() if now is None else now
@@ -35,6 +78,9 @@ def needs_sync(case,person,now=None):
   if not any(re.search(r'我想要?和您交换'+word+r'[，,]?\s*您是否同意',m.get('text','')) for m in person.get('inbox',[])+person.get('history',[])):continue
   previous=[a for a in person.get('platform_actions',[]) if a.get('kind')==kind]
   if previous and previous[-1]['status']=='obtained':continue
+  if previous and previous[-1]['status'] in PENDING:
+   if receipt_unknown(person,previous[-1],now):continue
+   if now<(previous[-1].get('recheck') or {}).get('next_at',0):continue
   if previous and previous[-1]['status'] in ('claimed','awaiting_verification','accepted') and now-person.get('last_sync_at',0)<300:continue
   return True
  return False
@@ -50,8 +96,8 @@ def available(case,person,controls):
  return result
 
 
-def reconcile(store,case,person,controls):
- changed=False
+def reconcile(store,case,person,controls,now=None):
+ changed=False;noted=False;now=time.time() if now is None else now
  for action in person.get('platform_actions',[]):
   if action.get('kind') not in ('accept_wechat','accept_phone'):continue
   field='wechat' if action['kind']=='accept_wechat' else 'phone';word='微信' if field=='wechat' else '电话'
@@ -64,7 +110,16 @@ def reconcile(store,case,person,controls):
   if action['status'] in ('accepted','obtained') and action.get('operation_id'):
    ledger=ActionLedger(store.db);op=ledger.get(action['operation_id'])
    if op['state'] in ('executing','unknown'):ledger.transition(op['id'],'verified',evidence=action['evidence'],verification='incoming_permission');changed=True
+  if action['status'] not in PENDING:continue
+  # 12-13 日报：还没回执的按次数退避复查；满 3 天记回执不明（只记一次）。
+  if receipt_unknown(person,action,now):
+   if not action.get('receipt_unknown_at'):_mark_unknown(store,case,person,action,now)
+   continue
+  recheck=action.get('recheck') or {}
+  if now>=recheck.get('next_at',0):
+   checks=recheck.get('checks',0)+1;action['recheck']={'checks':checks,'next_at':now+jitter(RECHECK_STEPS[min(checks,len(RECHECK_STEPS))-1])};noted=True
  if changed:store.audit(case,'contact_permission_verified',candidate_id=person['id'],reason='同意交换与实际联系方式分别核验，资料只保存本机')
+ elif noted:store.save(case)
 
 
 async def execute(manager,job,session,case,person,kind):

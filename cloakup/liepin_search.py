@@ -1,6 +1,7 @@
 """猎聘找人页、简历详情与打招呼语的只读页面动作（11-30 猎聘外联演练 Task 5b）：适配的 recommend 命名空间，成员名与 liepin_readonly.recommend 一致。
 
-找人（open_list）：条件由 liepin_search_plan.plan_search 定（独立模型调用，只送岗位资料）；本模块把条件填进找人页（会话所在标签页整页跳转 1 次），
+找人（open_list）：条件由 liepin_search_plan.plan_search 定（独立模型调用，只送岗位资料）；本模块把条件填进找人页（12-13 日报起在单独的找人标签页里整页跳转 1 次，沟通页留在原标签页；
+找不到唯一的沟通页时照旧在会话所在标签页跳转），
 勾“隐藏已查看”“隐藏已沟通”，点“搜索”，只读第 1 页。结果数为 0 或超过 SEARCH_MAX_RESULTS 时带着本批以往的条件和结果数再定一次条件、再搜一次，
 每批最多 MAX_SEARCHES 次。history 来自本岗位以往几批与本批 plan_search 的输出、读到的结果数和通过初筛的人数（整数，12-01 起跨批），不取页面上的任何文字（条件标签、卡片等）。
 页面表达不了的条件（城市不在常用城市里、统招、行业、当前职位、页面上没有的选项）跳过并记在 session._liepin_search 里，不编造。年龄、性别永不碰。
@@ -283,19 +284,229 @@ async def _leave(session):
     if blocker == 'unreadable' or not await liepin_jobs._leave_check(session):raise _item('离开当前页面前读不出页面状态，未跳转')
 
 
-async def _goto(session, url, path):
+async def _front(page, path=None):
+    """把标签页切到前台（后台标签页不跑动画帧，点击会超时）。与原来跳转后切前台相同：不是页面操作，不计预算；切不了只记日志。"""
+    front = getattr(page, 'bring_to_front', None)
+    if front is None:return
+    try:await asyncio.wait_for(front(), timeout=5)
+    except Exception as exc:log('state', type='liepin_search', step='bring_to_front_timeout' if isinstance(exc, asyncio.TimeoutError) else 'bring_to_front_failed', path=path)
+
+
+async def _goto(session, url, path, *, tab=False):
+    """tab=True（12-13 日报）：在找人标签页里打开（沟通页留在原标签页、不跳走）；找不到唯一的沟通页时照旧在当前标签页跳转。"""
     await _leave(session)
-    liepin_chat.list_changed(session, 'navigate')
+    if not (tab and await _enter_tab(session)):liepin_chat.list_changed(session, 'navigate')
     await session.navigate(url)
     if liepin_chat._login_url(getattr(session.page, 'url', '')):raise liepin_chat._login_error()
     if not _on(session.page, path):raise SourcingError('猎聘页面没有打开到预期位置，未读取', error_level='page', error_code='page_changed')
     # 12-02 16:18／16:27：浏览器恢复的标签页里前台可能是别的页；后台标签页不跑动画帧，填条件的点击会超时。跳过来后切到前台。
-    front = getattr(session.page, 'bring_to_front', None)
-    if front is not None:
-        try:await asyncio.wait_for(front(), timeout=5)
-        except asyncio.TimeoutError:log('state', type='liepin_search', step='bring_to_front_timeout', path=path)
+    await _front(session.page, path)
     await _guard(session, session.page, path)
     return session.page
+
+
+# ---- 找人标签页（12-13 日报） ----
+# 12-13 现场：16 批首聊全部重新搜索（约 300 次页面操作，占猎聘全天约 40%）。两批之间执行器在同一标签页读沟通列表，找人结果页就不在了。
+# 现在找人页在执行浏览器里单独一个标签页（session._liepin_search_tab），沟通页留在原标签页：一批里 session.page 是找人标签页（与原来一批里停在找人页相同），
+# 批次结束 park 切回沟通页标签页（不跳转）。列表不能再接着看（过期、批数满、看完、换岗位）、暂停、休息、时段结束、执行器退出、演练收尾时 close_list 关掉它。
+# 收件、核验、发送一律在沟通页标签页上做（liepin_chat 只认沟通页网址）；找人标签页永远不是沟通页。
+
+def _tab(session):
+    """还开着的找人标签页；没有或已关返回 None（已关的顺手清掉）。"""
+    tab = getattr(session, '_liepin_search_tab', None)
+    if tab is None:return None
+    try:closed = tab.is_closed()
+    except Exception:closed = True
+    if closed:session._liepin_search_tab = None;return None
+    return tab
+
+
+def _chat_tab(session):
+    """沟通页所在的标签页（不改 session.page）：钉住的沟通页、当前页、或全部标签页里唯一的沟通页；找不到唯一的返回 None。"""
+    for page in (getattr(session, '_liepin_chat_page', None), getattr(session, 'page', None)):
+        if liepin_chat.is_chat_page(page):return page
+    pages = [p for p in list(getattr(getattr(session, 'context', None), 'pages', None) or []) if liepin_chat.is_chat_page(p)]
+    return pages[0] if len(pages) == 1 else None
+
+
+async def _enter_tab(session):
+    """切到找人标签页（没有就新开一个：开标签页计 1 次页面操作，之后在里面打开找人页计 1 次整页跳转）。已开着的跳转前在它上面再查一次页面。
+    找不到唯一的沟通页返回 None（调用方照旧在当前标签页跳转）。"""
+    chat = _chat_tab(session)
+    if chat is None or getattr(session, 'context', None) is None or not callable(getattr(session.context, 'new_page', None)):return None
+    tab = _tab(session)
+    if tab is chat:session._liepin_search_tab = tab = None
+    if tab is None:
+        session.page = chat;opened = []
+        async def create():opened.append(await session.context.new_page())
+        await session._act('open_tab', create)
+        tab = session._liepin_search_tab = opened[0]
+        log('state', type='liepin_search', step='tab_opened')
+    session.page = tab
+    if not await liepin_jobs._leave_check(session):
+        session.page = chat
+        raise _item('找人标签页跳转前读不出页面状态，未跳转')
+    return tab
+
+
+async def _to_chat(session):
+    """回到沟通页标签页并切到前台（不跳转、不计页面操作）；找不到唯一的沟通页返回 False，session.page 不动。"""
+    chat = _chat_tab(session)
+    if chat is None:return False
+    session.page = chat
+    await _front(chat, 'chat')
+    return True
+
+
+async def _guard_state(page):
+    """只读读一次这个标签页的 RECOVERY_GUARD_JS（内嵌一闪提示记录器）；读不出来返回 None。不点、不计预算。"""
+    from .dom_reader import read_dom
+    try:return await read_dom(page, liepin_chat.RECOVERY_GUARD_JS)
+    except Exception as exc:
+        log('state', type='liepin_search', step='tab_unreadable', exception_type=type(exc).__name__);return None
+
+
+async def _risk_check(session, page):
+    """只读查一次这个标签页上的风险提示（当场看到的和一闪提示记录器取出的）；命中即停（stop_for_risk_notice 抛出 PlatformRiskNotice）。
+    返回读到的页面状态；读不出来返回 None（调用方据此不再留着这个标签页）。不在猎聘页面上的返回 {}。"""
+    if not liepin_access.is_url(getattr(page, 'url', '') or ''):return {}
+    state = await _guard_state(page)
+    notice, source = liepin_access.state_risk(state)
+    if notice:liepin_chat.stop_for_risk_notice(session, notice, source)
+    return state if isinstance(state, dict) else None
+
+
+def _note(session, step, level='state', **kw):
+    """12-13 Fix round 1（Minor 4）：关不掉、留着这类结果在待机、时段外每秒都会再来一遍，只在结果变化时记一条日志。"""
+    key = (step, kw.get('reason'), kw.get('why'), kw.get('error_type'))
+    if getattr(session, '_liepin_tab_note', None) == key:return
+    try:session._liepin_tab_note = key
+    except AttributeError:pass
+    log(level, type='liepin_search', step=step, **kw)
+
+
+async def _close_page(session, page):
+    """关掉一个本模块认得的猎聘标签页（收尾：照常计数、不被页面预算拦下；走 session._tidy，任务暂停、休息、时段外也能关）。
+    管理员接管时 _tidy 拒绝（SourcingError），本次运行已有风险提示时 _tidy 抛 PlatformRiskNotice：都原样抛给调用方。"""
+    close = getattr(session, '_tidy', None) or session._act
+    await _wind_down(session, lambda: close('close_tab', lambda: page.close()))
+
+
+async def close_list(session, reason='closed', *, keep=False, keep_problem=False):
+    """关掉找人标签页：先回沟通页标签页、在找人标签页上查一次风险提示（命中即停，抛 PlatformRiskNotice），再关（_close_page）。关掉或本来就没有返回 True。
+    管理员接管时关不掉，返回 False、只记一条日志；本次运行已有风险提示时 _tidy 抛出的 PlatformRiskNotice 照样抛出。
+    keep=True（12-13 Fix round 1，页面级问题退出）：不关，原样留给人看，只把沟通页切到前台；keep_problem=True：找人标签页上是登录、验证或看不懂的弹窗时同样留着。
+    留着的由下次执行器开工时的 sweep 查过风险再关。"""
+    tab = _tab(session)
+    if tab is None:return True
+    if liepin_chat.is_chat_page(tab):session._liepin_search_tab = None;return True
+    if not await _to_chat(session) or session.page is tab:
+        _note(session, 'tab_kept', reason=reason, why='no_chat_tab');return False  # 没有别的标签页可回：不把浏览器关成没有页面
+    if keep:
+        _note(session, 'tab_left_for_admin', reason=reason, why='page_level');return False
+    if _taken_over(session):
+        _note(session, 'tab_close_failed', 'error', reason=reason, error_type='manual_takeover');return False  # Fix round 2：_tidy 反正会拒绝，不再先读页面
+    state = await _risk_check(session, tab)
+    if keep_problem and isinstance(state, dict) and (state.get('login') or state.get('login_notice') or state.get('challenge') or liepin_access.unknown_dialog(state)):
+        _note(session, 'tab_left_for_admin', reason=reason, why='page_problem');return False
+    try:await _close_page(session, tab)
+    except Exception as exc:
+        from .access import PlatformRiskNotice
+        if isinstance(exc, PlatformRiskNotice):raise
+        _note(session, 'tab_close_failed', 'error', reason=reason, error_type=type(exc).__name__);return False
+    closed = _tab(session) is None
+    if closed:session._liepin_tab_note = None;log('state', type='liepin_search', step='tab_closed', reason=reason)
+    else:_note(session, 'tab_close_failed', 'error', reason=reason, error_type='still_open')
+    return closed
+
+
+def _taken_over(session):
+    job = getattr(session, 'job', None)
+    return isinstance(job, dict) and bool(job.get('manual_takeover'))
+
+
+def _problem(state):
+    """一次只读检查里的页面级问题（不含风险提示，风险提示另外即停）：登录、验证、看不懂的弹窗；没有返回 None。原因与 autopilot._chat_guard 相同。"""
+    if not isinstance(state, dict):return None
+    if state.get('login') or state.get('login_notice'):return 'login_required'
+    if state.get('challenge'):return 'verification_required'
+    return 'unknown_dialog' if liepin_access.unknown_dialog(state) else None
+
+
+def _side_tabs(session):
+    return [p for p in list(getattr(getattr(session, 'context', None), 'pages', None) or []) if not liepin_chat.is_chat_page(p) and _on(p, (SEARCH_PATH, RESUME_PATH))]
+
+
+def _unreadable(page, state):
+    """12-13 Fix round 3：读不出来不等于没问题（与沟通页读不出来按 editor_unavailable 继续等相同）：还开着却读不出来返回 tab_unreadable；已经关了、不在了的不算。"""
+    if state is not None:return None
+    try:gone = page.is_closed() or not _on(page, (SEARCH_PATH, RESUME_PATH))
+    except Exception:gone = True
+    return None if gone else 'tab_unreadable'
+
+
+async def tab_problem(session):
+    """12-13 Fix round 2：页面问题暂停后的自动检查（autopilot._chat_guard）除沟通页外，也只读看找人页、简历详情标签页（同一份检查脚本）：
+    有一个是登录、验证或看不懂的弹窗就返回原因（不自动恢复，与沟通页上看到时相同）；风险提示即停。还开着却读不出来返回 tab_unreadable（继续等，受每次暂停的检查上限约束）。"""
+    for page in _side_tabs(session):
+        state = await _risk_check(session, page)
+        problem = _unreadable(page, state) or _problem(state)
+        if problem:
+            log('state', type='liepin_search', step='side_tab_problem', problem=problem, path='search' if _on(page, SEARCH_PATH) else 'resume');return problem
+    return None
+
+
+async def sweep(session):
+    """12-13 Fix round 1（Important 2）：执行器开工时清掉浏览器恢复出来（--restore-last-session）或上次留给人看的找人页、简历详情标签页：
+    没人引用、没人查过风险，下一批又会再开一个。先在每一个上查风险提示（命中即停），再关（收尾，不被预算拦）；不接手，恢复出来的列表已过时。
+    沟通页标签页永不关；找不到唯一的沟通页时不关当前标签页（不把浏览器关成没有页面）。返回关掉几个。"""
+    try:session._liepin_tab_note = None  # Fix round 2：新的一次运行，之前记过的失败再出现时照样记一条
+    except AttributeError:pass
+    pages = _side_tabs(session)
+    if not pages or _taken_over(session):return 0
+    await _to_chat(session)
+    closed = 0
+    for page in pages:
+        if page is session.page:continue
+        state = await _risk_check(session, page)
+        # Fix round 2：停在登录、验证或看不懂的弹窗上的标签页不关（关了下一批又撞上同一道验证），按同样的页面级问题报出，任务照现有规则暂停、留给人看。
+        if _problem(state):
+            log('state', type='liepin_search', step='restored_tab_kept', problem=_problem(state));liepin_chat._check_state(session, state)
+        if _unreadable(page, state):
+            # 12-13 Fix round 3：读不出来的不关（没查过风险就关等于放过），按页面级问题报出 tab_unreadable，暂停期间的只读检查读得出来、页面正常后自动恢复。
+            log('state', type='liepin_search', step='restored_tab_kept', problem='tab_unreadable')
+            raise SourcingError('猎聘的找人页或简历详情标签页读不出来，没有关它，任务先暂停；系统会定时只读再查，读得出来且页面正常后自动继续', error_level='page', error_code='tab_unreadable')
+        if state is None:continue  # 读的时候刚好关掉了：不算
+        try:await _close_page(session, page)
+        except Exception as exc:
+            from .access import PlatformRiskNotice
+            if isinstance(exc, PlatformRiskNotice):raise
+            _note(session, 'restored_tab_close_failed', 'error', error_type=type(exc).__name__);continue
+        closed += bool(page.is_closed())
+    # 关掉的才清引用（_tab 会把已关的清掉）；没关掉的仍由 close_list 负责。
+    detail = (getattr(session, '_boss_recommend_detail', None) or {}).get('page')
+    if detail is not None and detail.is_closed():session._boss_recommend_detail = None
+    session._liepin_search = None
+    log('state', type='liepin_search', step='restored_tabs_closed', found=len(pages), closed=closed)
+    return closed
+
+
+async def park(session):
+    """一批首聊结束（执行器在批次之后调用）：列表还能接着看就切回沟通页标签页、找人标签页留着；不能就关掉它（原因记日志）。"""
+    if _tab(session) is None:return
+    why = _why_not(session)
+    if why:await close_list(session, why)
+    else:await _to_chat(session)
+
+
+async def tend(session):
+    """执行器每轮开工前（安全点，不持有会话）：找人标签页还开着时，列表不能再接着看就关掉；还能接着看就只读查一次它上面的风险提示
+    （顺带取出一闪提示记录器，记录器不会因为没人取而断开），读不出来也关掉，不留没人看着的标签页。"""
+    tab = _tab(session)
+    if tab is None:return
+    why = _why_not(session)
+    if why is None and await _risk_check(session, tab) is None:why = 'unreadable'
+    if why:await close_list(session, why)
 
 
 # ---- 填条件 ----
@@ -460,7 +671,7 @@ async def _note_memory(session, page, conditions, left):
 async def _search(session, conditions):
     """打开找人页（整页跳转 1 次），填条件、点搜索、勾隐藏；返回 (结果数, 跳过的条件)。"""
     _room(session, SEARCH_NAV_NEED)
-    page = await _goto(session, SEARCH_URL, SEARCH_PATH)
+    page = await _goto(session, SEARCH_URL, SEARCH_PATH, tab=True)  # 12-13 日报：找人页单独一个标签页
     # 12-11 采集：条件区画出来后、清空之前，先读一眼页面留着的条件（_fill_form 里本来就等同一个就绪状态，这里只多读不多点）。
     left = None
     try:
@@ -492,13 +703,22 @@ def finish(session, left):
     if isinstance(state, dict):state.update(ended=True, left=left)
 
 
-def continuable(session):
-    """上一批留下的找人列表还能接着看时返回那个岗位的编号，否则 None。只读、不碰页面：
-    上一批已结束、搜到了人、还有没看的卡片，没超过 LIST_CONTINUE_SECONDS、没连着做满 LIST_CONTINUE_BATCHES 批，页面还在找人页（中间读过沟通列表就不在了）。"""
+def _why_not(session, case_id=None):
+    """上一批的找人列表为什么不能接着看（只读、不碰页面）；能接着看返回 None。原因：no_list（没有结束的一批或没搜到人）、other_case（换了岗位）、
+    list_done（卡片看完了或没有计数）、batches_full（连着做满 LIST_CONTINUE_BATCHES 批）、expired（超过 LIST_CONTINUE_SECONDS）、
+    tab_missing（找人标签页不在了或已不在找人页；12-13 前同一标签页读过沟通列表就是这样）。"""
     state = getattr(session, '_liepin_search', None)
-    if not isinstance(state, dict) or not state.get('ended') or not state.get('total') or not state.get('left'):return None
-    if state.get('batches', 1) >= LIST_CONTINUE_BATCHES or time.time() - (state.get('started_at') or 0) > LIST_CONTINUE_SECONDS:return None
-    return state.get('case_id') if _on(getattr(session, 'page', None), SEARCH_PATH) else None
+    if not isinstance(state, dict) or not state.get('ended') or not state.get('total'):return 'no_list'
+    if case_id is not None and state.get('case_id') != case_id:return 'other_case'
+    if not state.get('left'):return 'list_done'
+    if state.get('batches', 1) >= LIST_CONTINUE_BATCHES:return 'batches_full'
+    if time.time() - (state.get('started_at') or 0) > LIST_CONTINUE_SECONDS:return 'expired'
+    return None if _on(_tab(session) or getattr(session, 'page', None), SEARCH_PATH) else 'tab_missing'
+
+
+def continuable(session):
+    """上一批留下的找人列表还能接着看时返回那个岗位的编号，否则 None（原因见 _why_not）。只读、不碰页面。"""
+    return getattr(session, '_liepin_search', None)['case_id'] if _why_not(session) is None else None
 
 
 def continued(session):
@@ -508,25 +728,39 @@ def continued(session):
 
 
 def reset(session, case_id=None):
-    """新的一批开始前清掉上一批的找人记录（Task 6 在开批时调用）。12-12：这一批还是同一个岗位、上一批的列表还能接着看时留着，由 open_list 接着看。"""
+    """新的一批开始前清掉上一批的找人记录（Task 6 在开批时调用）。12-12：这一批还是同一个岗位、上一批的列表还能接着看时留着，由 open_list 接着看。
+    12-13 日报：没接着看的原因记在 session._liepin_search_why，open_list 重新搜索时写进 liepin_search 日志。"""
     state = getattr(session, '_liepin_search', None)
-    if case_id is not None and continuable(session) == case_id:state['resume'] = True;return
+    why = _why_not(session, case_id) if case_id is not None else ('no_list' if state is None else 'no_case')
+    if why is None:state['resume'] = True;return
+    session._liepin_search_why = why
     session._liepin_search = None
 
 
+def _tab_used(session):
+    return _tab(session) is not None and getattr(session, 'page', None) is _tab(session)
+
+
 async def _continue_list(session, state):
-    """接着看上一批留下的列表：不跳转、不点击，只重读结果数和卡片；结果数变了或读不出来返回空列表（调用方照旧重新搜索）。页面级问题照常抛出。"""
+    """接着看上一批留下的列表：切回找人标签页（不跳转），只重读结果数和卡片；结果数变了或读不出来返回空列表（调用方照旧重新搜索，原因记在 _liepin_search_why）。页面级问题照常抛出。"""
     try:
+        tab = _tab(session)
+        if tab is not None and tab is not session.page:session.page = tab;await _front(tab, SEARCH_PATH)
         page = session.page
         await _guard(session, page, SEARCH_PATH)
         result = await _read(page, SEARCH_PATH, RESULT_JS)
-        if not (_loaded(result) and result.get('total') == state.get('total')):raise _item('猎聘找人结果已经变了')
-        return await read_cards(session)
+        if not (_loaded(result) and result.get('total') == state.get('total')):
+            session._liepin_search_why = 'result_changed' if _loaded(result) and type(result.get('total')) is int else 'unreadable'
+            raise _item('猎聘找人结果已经变了')
+        cards = await read_cards(session)
+        if not cards:session._liepin_search_why = 'unreadable'
+        return cards
     except Exception as exc:
         if liepin_jobs._page_level(exc) or isinstance(exc, asyncio.CancelledError):raise
         from .account_execution import ActionBudgetExhausted
         if isinstance(exc, ActionBudgetExhausted):raise
-        log('state', type='liepin_search', step='continue_failed', case_id=state.get('case_id'), exception_type=type(exc).__name__);return []
+        if getattr(session, '_liepin_search_why', None) not in ('result_changed', 'unreadable'):session._liepin_search_why = 'unreadable'
+        log('state', type='liepin_search', step='continue_failed', case_id=state.get('case_id'), why=session._liepin_search_why, exception_type=type(exc).__name__);return []
 
 
 def _prior_history(case, db=None):
@@ -552,15 +786,17 @@ async def open_list(session, case):
     state = getattr(session, '_liepin_search', None)
     if isinstance(state, dict) and state.get('case_id') == case.get('id') and state.pop('resume', None):
         # 12-12：同一岗位的下一批接着看上一批的列表（reset 留下的）。读得出来就不搜索；读不出来照旧重新搜索。
+        session._liepin_search_why = None
         cards = await _continue_list(session, state)
         if cards:
             state.update(ended=False, left=None, searches=[], batches=state.get('batches', 1) + 1)
-            log('action', type='liepin_search', case_id=case.get('id'), attempt=0, total=state.get('total'), skipped=[], reused=False, continued=True, batches=state['batches'])
+            log('action', type='liepin_search', case_id=case.get('id'), attempt=0, total=state.get('total'), skipped=[], reused=False, continued=True, batches=state['batches'], tab=_tab_used(session))
             return cards
         state = session._liepin_search = None
     if isinstance(state, dict) and state.get('case_id') == case.get('id') and not state.get('ended'):
         if state.get('total') and _on(session.page, SEARCH_PATH):return await read_cards(session)
         log('state', type='liepin_search', step='reentry_without_list', case_id=case.get('id'));return []
+    why = getattr(session, '_liepin_search_why', None);session._liepin_search_why = None
     state = session._liepin_search = {'case_id': case.get('id'), 'job_id': job_id, 'searches': [], 'total': None, 'started_at': time.time()}
     history = _prior_history(case, getattr(getattr(session, 'manager', None), 'db', None))  # 12-01：带上本岗位以往几批的搜索，不再每批从零定条件
     for attempt in range(MAX_SEARCHES):
@@ -574,7 +810,8 @@ async def open_list(session, case):
         total, skipped = await _search(session, conditions)
         state['searches'].append({'conditions': conditions, 'total': total, 'skipped': skipped})
         state['total'] = total
-        log('action', type='liepin_search', case_id=case.get('id'), attempt=attempt + 1, total=total, skipped=skipped, reused=bool(reused))
+        # 12-13 日报：continued=False 照常写；另记这次是否在找人标签页里搜、上一批的列表为什么没接着看（why，见 _why_not；result_changed／unreadable 来自接着看时的重读）。
+        log('action', type='liepin_search', case_id=case.get('id'), attempt=attempt + 1, total=total, skipped=skipped, reused=bool(reused), continued=False, tab=_tab_used(session), why=why)
         cases = getattr(session.manager, 'cases', None)
         if cases is not None:cases.audit(case, 'search_run', conditions=conditions, total=total, skipped=skipped, reused=bool(reused))
         if total > 0:break
@@ -725,6 +962,8 @@ async def back_to_chat(session):
     # fix round 1：回沟通页即本批结束：找人记录留给调用方写演练结果，但不再挡下一批的 open_list（调用方忘了 reset 也不会一直拿到空列表）。
     state = getattr(session, '_liepin_search', None)
     if isinstance(state, dict):state['ended'] = True
+    # 12-13 日报：找人页开在单独的标签页里：演练收尾关掉它、切回沟通页标签页，不跳转。
+    if _tab(session) is not None:await close_list(session, 'rehearsal_end')
     if liepin_chat.is_chat_page(session.page):return True
     if len([p for p in getattr(session.context, 'pages', []) or [] if liepin_chat.is_chat_page(p)]) == 1:return True
     stuck = await _wind_down(session, lambda: liepin_jobs._back(session))
@@ -740,8 +979,10 @@ async def read_greetings(session):
     _room(session, GREETING_NAV_NEED)
     await close_detail(session)
     page_level = False;result = {'selected': None, 'by_job': None}
+    # 12-13 日报：找人页开在单独的标签页里时，打招呼语页也在那个标签页里打开，读完关掉它、回沟通页标签页（1 次整页跳转，不再跳回沟通页）。
+    in_tab = _tab(session) is not None and _chat_tab(session) is not None
     try:
-        page = await _goto(session, GREETING_URL, GREETING_PATH)
+        page = await _goto(session, GREETING_URL, GREETING_PATH, tab=in_tab)
         value = await _until(page, GREETING_PATH, GREETING_JS, lambda v: isinstance(v, dict) and (v.get('sections') or v.get('by_job') is not None))
         value = value if isinstance(value, dict) else {}
         selected = [s for s in value.get('selected') or [] if s]
@@ -762,7 +1003,9 @@ async def read_greetings(session):
     except Exception as exc:
         page_level = liepin_jobs._page_level(exc);raise
     finally:
-        if not page_level and not liepin_chat.is_chat_page(session.page):await liepin_jobs._back(session)
+        if page_level:pass
+        elif in_tab:await close_list(session, 'rehearsal_end')
+        elif not liepin_chat.is_chat_page(session.page):await liepin_jobs._back(session)
     return result
 
 
@@ -799,4 +1042,8 @@ recommend = SimpleNamespace(
     open_list=open_list, open_profile=open_profile, verify_list=verify_list, switch_job=liepin_readonly._refuse_async,
     read_cards=read_cards, close_profile=close_profile, greeting_reusable=greeting_reusable,
     job_identity=liepin_readonly._job_identity, card_fingerprint=card_fingerprint, checked_filters=liepin_readonly._refuse,
-    back_to_chat=back_to_chat, read_greetings=read_greetings, reset=reset, close_detail=close_detail)
+    back_to_chat=back_to_chat, read_greetings=read_greetings, reset=reset, close_detail=close_detail,
+    # 12-13：接着看上一批列表的三个入口要登记在这里，执行器只认这份清单（12-12 漏登记，上线后一批都没接上）。
+    continuable=continuable, finish=finish, continued=continued,
+    # 12-13 日报：找人页单独一个标签页；批次结束切回沟通页（park），每轮开工前看一眼或关掉（tend），暂停、休息、时段结束、退出时关掉（close_list）。
+    park=park, tend=tend, close_list=close_list, sweep=sweep, tab_problem=tab_problem)

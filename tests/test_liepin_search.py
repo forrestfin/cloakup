@@ -30,6 +30,9 @@ TARGET_JS = r'''setup(V.html,V.url);let set=[document];for(const [css,n] of V.ch
 
 class Ctx:
     def __init__(self):self.pages, self.clicks, self.fills, self.chosen, self.keys = [], [], [], [], []
+    async def new_page(self):
+        """12-13 日报：开一个空白标签页（找人页单独一个标签页）。"""
+        page = Page(self, 'about:blank', '<html><body></body></html>');self.pages.append(page);return page
 
 
 class Page:
@@ -169,6 +172,7 @@ class Session:
         self.page.url, self.page.html = url, self.pages[url]()
         self.page.on_click = self.clicks.get(url)
     async def _act(self, kind, fn):
+        if getattr(self, '_budget_exempt', False) and type(self) is Session:self.exempt_kinds.append(kind)
         self.kinds.append(kind)
         if self.before_act:self.before_act(kind)  # 节奏等待期间页面可能变了
         return await fn()
@@ -350,11 +354,18 @@ async def test_back_to_chat_ends_the_batch_so_the_next_open_list_searches_again(
 
 
 async def test_back_to_chat_winds_down_past_the_navigation_budget(plans):
-    # 终审 Important 2：回沟通页是收尾（与登录后回原页面相同）：照常计数、不被整页跳转余量拦下，最多跳 1 次。
+    # 终审 Important 2：回沟通页是收尾（与登录后回原页面相同）：照常计数、不被整页跳转余量拦下。
+    # 12-13 日报：找人页在单独的标签页里，回沟通页不再跳转：关掉找人标签页（收尾）、切回沟通页标签页。
     s = Session()
     await ls.open_list(s, CASE)
     s.manager.account_execution.left = 0
-    assert await ls.back_to_chat(s) is True and s.navs == [ls.SEARCH_URL, liepin_chat.CHAT_URL] and s.exempt_kinds == ['navigate']
+    assert await ls.back_to_chat(s) is True and s.navs == [ls.SEARCH_URL] and s.exempt_kinds == ['close_tab']
+    assert len(s.context.pages) == 1 and liepin_chat.is_chat_page(s.page)
+    # 找不到沟通页（只有一个标签页、停在找人页）时照旧在这个标签页里跳回沟通页，最多 1 次。
+    s = Session();s.page.url = ls.SEARCH_URL;s.page.html = search_html()
+    await ls.open_list(s, CASE)
+    s.manager.account_execution.left = 0
+    assert await ls.back_to_chat(s) is True and s.navs == [ls.SEARCH_URL, liepin_chat.CHAT_URL] and s.exempt_kinds == ['navigate'] and len(s.context.pages) == 1
 
 
 class BudgetSession(Session):
@@ -379,18 +390,20 @@ async def test_action_budget_running_out_still_closes_the_detail_and_returns_to_
     s.exhausted = True
     with pytest.raises(ActionBudgetExhausted):await ls.close_profile(s)
     assert await ls.back_to_chat(s) is True
-    assert len(s.context.pages) == 1 and s._boss_recommend_detail is None and liepin_chat.is_chat_page(s.page) and s.exempt_kinds == ['close_tab', 'navigate']
+    assert len(s.context.pages) == 1 and s._boss_recommend_detail is None and liepin_chat.is_chat_page(s.page) and s.exempt_kinds == ['close_tab', 'close_tab']  # 详情、找人标签页（12-13 日报）
 
 
 async def test_a_full_batch_reads_greetings_within_six_navigations(plans):
     # 终审 Important 1：找人 1 次 + 3 份详情 3 次 + 从找人页去打招呼语页再回沟通页 2 次 = 6 次，正好在每小时 6 次以内；回沟通页不再跳转。
+    # 12-13 日报：打招呼语页开在找人标签页里，读完关掉它、切回沟通页标签页，不再跳回沟通页：共 5 次。
     s = BudgetSession()
     cards = await ls.open_list(s, CASE)
     for card in [c for c in cards if c['contact_label'] == '打招呼'][:3]:
         await ls.open_profile(s, card['geek_id'], '12345678', '测试职位A')
         assert await ls.close_profile(s) is True
     assert (await ls.read_greetings(s))['by_job']
-    assert await ls.back_to_chat(s) is True and s.kinds.count('navigate') == 6 and s.navs[-2:] == [ls.GREETING_URL, liepin_chat.CHAT_URL] and s.exempt_kinds == []
+    assert len(s.context.pages) == 1 and liepin_chat.is_chat_page(s.page) and s.context.pages[0] is s.page
+    assert await ls.back_to_chat(s) is True and s.kinds.count('navigate') == 5 and s.navs[-1] == ls.GREETING_URL and s.exempt_kinds == ['close_tab']
 
 
 async def test_read_greetings_closes_a_leftover_detail_first(plans):
@@ -398,7 +411,7 @@ async def test_read_greetings_closes_a_leftover_detail_first(plans):
     cards = await ls.open_list(s, CASE)
     await ls.open_profile(s, cards[0]['geek_id'], '12345678', '测试职位A')
     await ls.read_greetings(s)
-    assert len(s.context.pages) == 1 and s._boss_recommend_detail is None and liepin_chat.is_chat_page(s.page) and s.exempt_kinds == ['close_tab']
+    assert len(s.context.pages) == 1 and s._boss_recommend_detail is None and liepin_chat.is_chat_page(s.page) and s.exempt_kinds == ['close_tab', 'close_tab']
 
 
 async def test_open_list_skips_the_retry_without_navigation_headroom(plans):
@@ -439,24 +452,27 @@ async def test_custom_year_range_uses_the_custom_inputs(monkeypatch):
 
 async def test_detail_in_new_tab_is_closed_and_chat_tab_stays(plans):
     s = Session()
+    chat_page = s.page
     cards = await ls.open_list(s, CASE)
     search_page = s.page
+    # 12-13 日报：找人页开在单独的标签页里，沟通页标签页留着、没被跳走。
+    assert search_page is not chat_page and s.context.pages == [chat_page, search_page] and liepin_chat.is_chat_page(chat_page)
     out = await ls.open_profile(s, cards[0]['geek_id'], '12345678', '测试职位A')
-    assert out['geek_id'] == 'a1b2c3d4e5f6' and len(s.context.pages) == 2 and s.page is search_page
+    assert out['geek_id'] == 'a1b2c3d4e5f6' and len(s.context.pages) == 3 and s.page is search_page
     detail = s._boss_recommend_detail
-    assert detail['page'] is s.context.pages[1] and detail['res_id_encode'] == 'a1b2c3d4e5f6'
+    assert detail['page'] is s.context.pages[2] and detail['res_id_encode'] == 'a1b2c3d4e5f6'
     assert '负责示例工作一' in detail['overview'] and '示例大学' in detail['overview'] and '求职意向' in detail['overview']
     assert '对方尚未授权' not in detail['overview'] and '测**' not in detail['overview'] and '联系方式' not in detail['overview']
-    # 打开详情按 1 次整页跳转计（点击以 navigate 计），关闭标签页是页面操作。
-    assert s.kinds.count('navigate') == 2 and s.navs == [ls.SEARCH_URL]
+    # 打开详情按 1 次整页跳转计（点击以 navigate 计），关闭标签页是页面操作；开找人标签页计 1 次页面操作。
+    assert s.kinds[:2] == ['open_tab', 'navigate'] and s.kinds.count('navigate') == 2 and s.navs == [ls.SEARCH_URL]
     assert await ls.close_profile(s) is True
-    assert s.context.pages == [search_page] and s._boss_recommend_detail is None and s.kinds[-1] == 'close_tab'
+    assert s.context.pages == [chat_page, search_page] and s._boss_recommend_detail is None and s.kinds[-1] == 'close_tab'
     await ls.verify_list(s, '12345678', '测试职位A')
     assert len(await ls.read_cards(s)) == 4
-    # 批次结束回沟通页：会话所在标签页跳回沟通页，执行器下一轮能找到唯一的沟通页。
-    assert await ls.back_to_chat(s) is True and s.navs == [ls.SEARCH_URL, liepin_chat.CHAT_URL]
-    assert liepin_chat._selection_page(s) is search_page
-    assert await ls.back_to_chat(s) is True and len(s.navs) == 2  # 已在沟通页：不再跳转
+    # 演练收尾回沟通页：关掉找人标签页、切回沟通页标签页，不跳转；执行器下一轮能找到唯一的沟通页。
+    assert await ls.back_to_chat(s) is True and s.navs == [ls.SEARCH_URL] and s.context.pages == [chat_page]
+    assert liepin_chat._selection_page(s) is chat_page
+    assert await ls.back_to_chat(s) is True and len(s.navs) == 1  # 已在沟通页：不再跳转
 
 
 async def test_detail_open_needs_navigation_headroom(plans):
@@ -466,7 +482,7 @@ async def test_detail_open_needs_navigation_headroom(plans):
     clicks = len(s.context.clicks)
     with pytest.raises(ActionBudgetExhausted) as caught:await ls.open_profile(s, cards[0]['geek_id'], '12345678', '测试职位A')
     assert caught.value.scope == 'navigate' and caught.value.error_code == 'action_budget'
-    assert len(s.context.clicks) == clicks and len(s.context.pages) == 1
+    assert len(s.context.clicks) == clicks and len(s.context.pages) == 2  # 沟通页 + 找人标签页（12-13 日报），没有开详情
 
 
 async def test_open_profile_refuses_contacted_or_missing_cards(plans):
@@ -475,7 +491,7 @@ async def test_open_profile_refuses_contacted_or_missing_cards(plans):
     with pytest.raises(ProfileChanged):await ls.open_profile(s, 'c3d4e5f6a1b2', '12345678', '测试职位A')  # 继续沟通
     with pytest.raises(ProfileChanged):await ls.open_profile(s, 'zzzzzzzzzzzz', '12345678', '测试职位A')
     with pytest.raises(SourcingError):await ls.open_profile(s, 'a1b2c3d4e5f6', '99999999', '别的职位')  # 不是本岗位这一批
-    assert len(s.context.pages) == 1
+    assert len(s.context.pages) == 2
 
 
 async def test_open_profile_closes_a_detail_that_does_not_match_the_card(plans):
@@ -483,7 +499,7 @@ async def test_open_profile_closes_a_detail_that_does_not_match_the_card(plans):
     s.context.detail_ids['a1b2c3d4e5f6'] = 'ffffffffffff'
     await ls.open_list(s, CASE)
     with pytest.raises(ProfileChanged):await ls.open_profile(s, 'a1b2c3d4e5f6', '12345678', '测试职位A')
-    assert len(s.context.pages) == 1 and s._boss_recommend_detail is None
+    assert len(s.context.pages) == 2 and s._boss_recommend_detail is None
 
 
 async def test_class_source_card_with_a_different_detail_id_is_refused(plans):
@@ -493,7 +509,7 @@ async def test_class_source_card_with_a_different_detail_id_is_refused(plans):
     cards = await ls.open_list(s, CASE)
     assert cards[3]['id_source'] == 'class'
     with pytest.raises(ProfileChanged):await ls.open_profile(s, 'd4e5f6a1b2c3', '12345678', '测试职位A')
-    assert len(s.context.pages) == 1 and s._boss_recommend_detail is None and s.kinds[-1] == 'close_tab'
+    assert len(s.context.pages) == 2 and s._boss_recommend_detail is None and s.kinds[-1] == 'close_tab'
     s.context.detail_ids.clear()
     assert (await ls.open_profile(s, 'd4e5f6a1b2c3', '12345678', '测试职位A'))['geek_id'] == 'd4e5f6a1b2c3'
 
@@ -507,7 +523,7 @@ async def test_list_redrawn_before_the_click_opens_nobody(plans):
     s.before_act = swap
     clicks = len(s.context.clicks)
     with pytest.raises(ProfileChanged):await ls.open_profile(s, cards[0]['geek_id'], '12345678', '测试职位A')
-    assert len(s.context.clicks) == clicks and len(s.context.pages) == 1
+    assert len(s.context.clicks) == clicks and len(s.context.pages) == 2
 
 
 async def test_click_that_opens_no_resume_tab_closes_what_it_opened(plans):
@@ -516,7 +532,7 @@ async def test_click_that_opens_no_resume_tab_closes_what_it_opened(plans):
     s.context.detail_url = 'https://h.liepin.com/other/page'
     cards = await ls.open_list(s, CASE)
     with pytest.raises(SourcingError) as caught:await ls.open_profile(s, cards[0]['geek_id'], '12345678', '测试职位A')
-    assert caught.value.error_level == 'item' and len(s.context.pages) == 1 and s.context.pages[0] is s.page and s.kinds[-1] == 'close_tab'
+    assert caught.value.error_level == 'item' and len(s.context.pages) == 2 and s.context.pages[1] is s.page and s.kinds[-1] == 'close_tab'
 
 
 async def test_write_buttons_are_never_clicked(plans):
@@ -641,8 +657,8 @@ async def test_search_page_is_brought_to_front_after_navigating_12_02(plans, mon
     # 跳到找人页后先把它切到前台，再填条件。
     s = Session()
     order = []
-    async def front():order.append(('front', s.page.url))
-    monkeypatch.setattr(s.page, 'bring_to_front', front)
+    async def front(page):order.append(('front', page.url))
+    monkeypatch.setattr(Page, 'bring_to_front', front)  # 12-13 日报：找人页在新开的标签页里，切前台的是那个标签页
     real_click = ls._click
     async def click(session, page, path, chain, **kw):
         order.append(('click', page.url));return await real_click(session, page, path, chain, **kw)
@@ -725,3 +741,201 @@ async def test_continued_list_that_cannot_be_read_falls_back_to_a_fresh_search_1
     s.page.html = '<html><body></body></html>'
     cards = await ls.open_list(s, CASE)
     assert len(cards) == 4 and len(plans) == 2 and s.navs == [ls.SEARCH_URL] * 2 and not ls.continued(s)
+
+
+def test_executor_can_reach_the_list_continuation_through_the_adapter_12_13():
+    """12-13 现场：上线后一上午 6 批首聊 6 次搜索、没有一批接着看。执行器用的是适配器上的 recommend 清单，
+    continuable／finish／continued 没登记进去，getattr 取不到就静默跳过。"""
+    from cloakup import liepin_search
+    from cloakup.sourcing_platform import adapter_for
+    rec = adapter_for('liepin').recommend
+    for name in ('continuable', 'finish', 'continued', 'reset'):
+        assert getattr(rec, name, None) is getattr(liepin_search, name), name
+
+
+async def test_inbox_read_between_batches_keeps_the_open_list_12_13(plans, monkeypatch):
+    # 12-13 日报现场：12-12 上线的“接着看上一批的列表”一次也没生效，16 批首聊全部重新搜索（约 300 次页面操作，占猎聘全天约 40%）：
+    # 两批之间执行器在同一标签页读沟通列表，找人结果页就不在了。现在找人页单独一个标签页，批次结束切回沟通页标签页（不跳转），收件在沟通页标签页上做。
+    logs = [];monkeypatch.setattr(ls, 'log', lambda category, **kw: logs.append(kw))
+    s = Session(totals=(128, 128));chat = s.page
+    ls.reset(s, 'case1');first = await ls.open_list(s, CASE);tab = s.page
+    ls.finish(s, 24);await ls.park(s)
+    assert s.page is chat and s.context.pages == [chat, tab] and ls._on(tab, ls.SEARCH_PATH)
+    assert await liepin_chat.evaluate(s, '1') == 1 and s.page is chat and s.navs == [ls.SEARCH_URL]  # 收件：沟通页标签页上读，不跳转
+    assert ls.continuable(s) == 'case1'
+    kinds = list(s.kinds);ls.reset(s, 'case1')
+    cards = await ls.open_list(s, CASE)
+    assert [c['geek_id'] for c in cards] == [c['geek_id'] for c in first] and len(plans) == 1 and s.navs == [ls.SEARCH_URL]
+    assert s.page is tab and s.kinds == kinds  # 切回找人标签页不跳转、不点击
+    [fresh] = [kw for kw in logs if kw.get('type') == 'liepin_search' and kw.get('attempt') == 1]
+    [again] = [kw for kw in logs if kw.get('type') == 'liepin_search' and kw.get('continued') is True]
+    assert fresh['continued'] is False and fresh['tab'] is True and fresh['why'] == 'no_list' and again['tab'] is True and again['batches'] == 2
+
+
+@pytest.mark.parametrize('reason', ['list_done', 'expired', 'batches_full', 'tab_missing', 'result_changed'])
+async def test_search_tab_goes_when_the_list_cannot_be_continued_12_13(plans, monkeypatch, reason):
+    # 12-13 日报：列表不能再接着看时不留找人标签页（看完、过期、批数满在批次结束或下一轮开工前关掉）；接着看没做成时记下原因，在找人标签页里重新搜索。
+    logs = [];monkeypatch.setattr(ls, 'log', lambda category, **kw: logs.append(kw))
+    s = Session(totals=(128, 128, 128, 128));chat = s.page
+    await ls.open_list(s, CASE);tab = s.page
+    ls.finish(s, 0 if reason == 'list_done' else 24);await ls.park(s)
+    if reason == 'batches_full':
+        for _ in range(ls.LIST_CONTINUE_BATCHES - 1):
+            ls.reset(s, 'case1');await ls.open_list(s, CASE);ls.finish(s, 24);await ls.park(s)
+    if reason == 'expired':
+        assert tab in s.context.pages
+        s._liepin_search['started_at'] -= ls.LIST_CONTINUE_SECONDS + 1;await ls.tend(s)
+    if reason in ('list_done', 'expired', 'batches_full'):
+        assert s.context.pages == [chat] and s.page is chat and s._liepin_search_tab is None and s.exempt_kinds == ['close_tab']
+        assert any(kw.get('step') == 'tab_closed' and kw.get('reason') == reason for kw in logs)
+        ls.reset(s, 'case1');assert s._liepin_search_why == reason and s._liepin_search is None
+        return
+    if reason == 'tab_missing':await tab.close()                      # 有人把找人标签页关了
+    else:tab.html = search_html(99)                                     # 结果数变了
+    assert ls.continuable(s) == (None if reason == 'tab_missing' else 'case1')
+    ls.reset(s, 'case1');await ls.open_list(s, CASE)
+    assert len(plans) == 2 and s.navs == [ls.SEARCH_URL] * 2 and not ls.continued(s) and len(s.context.pages) == 2 and s.context.pages[0] is chat
+    assert (s.page is tab) == (reason == 'result_changed')  # 结果变了：在原找人标签页里重新搜；标签页不在了：新开一个
+    [fresh] = [kw for kw in logs if kw.get('type') == 'liepin_search' and kw.get('attempt') == 1 and kw.get('why') not in (None, 'no_list')]
+    assert fresh['why'] == reason and fresh['tab'] is True and fresh['continued'] is False
+
+
+async def test_risk_notice_on_the_search_tab_is_not_left_unwatched_12_13(plans):
+    # 12-13 日报：找人标签页在后台留着时，每轮开工前（tend）与关掉之前都在它上面查风险提示（当场的与一闪提示记录器取出的），命中即停。
+    for step in ('tend', 'close_list'):
+        s = Session();await ls.open_list(s, CASE);tab = s.page
+        ls.finish(s, 24);await ls.park(s)
+        tab.html = fixture('risk_dialog.html')
+        with pytest.raises(PlatformRiskNotice):await getattr(ls, step)(s)
+        assert s.risks and tab in s.context.pages  # 停下，不在风险提示下面再关页面（管理员会看到这个标签页）
+
+
+async def test_closing_the_search_tab_uses_tidy_so_a_paused_task_still_closes_it_12_13(plans):
+    # 12-13 日报：暂停、休息、时段结束时也要关掉找人标签页：走 session._tidy（与清掉自己没发出的文字相同：不看任务暂停与预算，管理员接管、风险提示时拒绝）。
+    s = Session();await ls.open_list(s, CASE)
+    tidied = []
+    async def tidy(kind, fn):tidied.append(kind);return await fn()
+    s._tidy = tidy
+    assert await ls.close_list(s, 'standby') is True and tidied == ['close_tab'] and len(s.context.pages) == 1 and liepin_chat.is_chat_page(s.page)
+    async def refused(kind, fn):raise SourcingError('管理员接管中，未清理输入框')
+    s = Session();await ls.open_list(s, CASE);s._tidy = refused
+    assert await ls.close_list(s, 'executor_exit') is False and len(s.context.pages) == 2 and liepin_chat.is_chat_page(s.page)
+
+
+async def test_restored_search_and_detail_tabs_are_risk_checked_then_closed_at_start_12_13(plans):
+    # 12-13 日报 Fix round 1（Important 2）：--restore-last-session 会把重启前的找人页、简历详情标签页恢复出来，没人引用、没人查风险，
+    # 下一批又开一个，越积越多。执行器开工时 sweep 先在这些标签页上查风险提示，再关掉（收尾，不被预算拦；不接手，恢复出来的列表已过时）。沟通页标签页永不关。
+    s = Session();chat = s.page
+    restored = [Page(s.context, ls.SEARCH_URL, search_html()),
+                Page(s.context, 'https://h.liepin.com/resume/showresumedetail/?res_id_encode=a1b2c3d4e5f6', fixture('resume.html')),
+                Page(s.context, 'https://h.liepin.com/other/page', '<html><body></body></html>')]
+    s.context.pages += restored;s.page = restored[0]  # 浏览器恢复时前台可能是找人页
+    tidied = []
+    async def tidy(kind, fn):tidied.append(kind);return await fn()
+    s._tidy = tidy
+    assert await ls.sweep(s) == 2
+    assert s.context.pages == [chat, restored[2]] and s.page is chat and tidied == ['close_tab', 'close_tab'] and getattr(s, '_liepin_search_tab', None) is None
+    s = Session();tab = Page(s.context, ls.SEARCH_URL, fixture('risk_dialog.html'));s.context.pages.append(tab)
+    with pytest.raises(PlatformRiskNotice):await ls.sweep(s)
+    assert s.risks and tab in s.context.pages
+
+
+async def test_search_tab_is_left_for_the_admin_on_page_level_problems_12_13(plans, monkeypatch):
+    # 12-13 日报 Fix round 1（Important 3，协调者裁定）：页面级问题退出时，找人标签页原样留给人看（与 _close_detail_quietly 相同），只把沟通页切到前台；
+    # 找人标签页上是登录、验证或看不懂的弹窗时同样留着。下次执行器开工时由 sweep 查过风险再关。
+    logs = [];monkeypatch.setattr(ls, 'log', lambda category, **kw: logs.append(kw))
+    s = Session();await ls.open_list(s, CASE);tab = s.page
+    assert await ls.close_list(s, 'executor_exit', keep=True) is False and tab in s.context.pages and liepin_chat.is_chat_page(s.page)
+    assert any(kw.get('step') == 'tab_left_for_admin' for kw in logs)
+    s.page = tab
+    async def odd(page):return {'unknown_dialog': '某个看不懂的弹窗'}
+    monkeypatch.setattr(ls, '_guard_state', odd)
+    assert await ls.close_list(s, 'executor_exit', keep_problem=True) is False and tab in s.context.pages and liepin_chat.is_chat_page(s.page)
+
+
+async def test_close_failures_are_logged_once_not_every_loop_pass_12_13(plans, monkeypatch):
+    # 12-13 日报 Fix round 1（Minor 4）：待机、时段外每秒都会调 close_list；管理员接管时 _tidy 每次都拒绝，日志只在状态变化时写一条。
+    logs = [];monkeypatch.setattr(ls, 'log', lambda category, **kw: logs.append(kw))
+    s = Session();await ls.open_list(s, CASE)
+    async def refused(kind, fn):raise SourcingError('管理员接管中，未清理输入框')
+    s._tidy = refused
+    for _ in range(5):assert await ls.close_list(s, 'standby') is False
+    assert [kw.get('step') for kw in logs if kw.get('step', '').startswith('tab_')].count('tab_close_failed') == 1
+    async def ok(kind, fn):return await fn()
+    s._tidy = ok
+    assert await ls.close_list(s, 'standby') is True and [kw.get('step') for kw in logs].count('tab_closed') == 1
+
+
+@pytest.mark.parametrize('state,code', [({'challenge': True}, 'verification_required'), ({'login': True}, 'login_required'), ({'unknown_dialog': '看不懂的弹窗'}, 'unknown_dialog')])
+async def test_sweep_keeps_a_tab_with_a_page_problem_and_pauses_12_13(plans, monkeypatch, state, code):
+    # 12-13 Fix round 2：找人标签页上出现验证、登录或看不懂的弹窗时，任务按页面级问题暂停、标签页留给人看；
+    # 之前开工时的 sweep 只查风险提示，会把还停在验证页的标签页关掉，下一批又撞上同一道验证。现在留着它，按同样的页面级问题报出。
+    s = Session();chat = s.page;tab = Page(s.context, ls.SEARCH_URL, search_html());s.context.pages.append(tab)
+    async def guard(page):return dict(state) if page is tab else {}
+    monkeypatch.setattr(ls, '_guard_state', guard)
+    with pytest.raises(SourcingError) as caught:await ls.sweep(s)
+    assert caught.value.error_level == 'page' and caught.value.error_code == code and tab in s.context.pages and s.page is chat
+
+
+async def test_automatic_page_check_also_looks_at_the_search_tab_12_13(plans, monkeypatch):
+    # 12-13 Fix round 2：页面问题暂停后约每 10 分钟的自动检查（_chat_guard）原来只看沟通页；找人标签页上还是验证页时也算没处理好，不自动恢复。
+    # 人处理好（验证没了）之后照常恢复，开工时 sweep 查过风险把它关掉。
+    from cloakup import autopilot as ap
+    s = Session();chat = s.page;chat.html = fixture('chat_read.html')
+    assert await ap._chat_guard(s) is None
+    tab = Page(s.context, ls.SEARCH_URL, search_html());s.context.pages.append(tab)
+    shown = {'challenge': True}
+    real = ls._guard_state
+    async def guard(page):return dict(shown) if page is tab else await real(page)
+    monkeypatch.setattr(ls, '_guard_state', guard)
+    assert await ap._chat_guard(s) == 'verification_required' and tab in s.context.pages
+    shown.clear()
+    assert await ap._chat_guard(s) is None
+    tidied = []
+    async def tidy(kind, fn):tidied.append(kind);return await fn()
+    s._tidy = tidy
+    assert await ls.sweep(s) == 1 and s.context.pages == [chat] and tidied == ['close_tab']
+
+
+async def test_takeover_skips_the_page_read_and_sweep_logs_again_12_13(plans, monkeypatch):
+    # 12-13 Fix round 2（Minor 2、3）：管理员接管时不去读找人标签页（_tidy 反正会拒绝）；sweep 开工时清掉上一次的日志记号，之后同样的失败会再记一条。
+    logs = [];monkeypatch.setattr(ls, 'log', lambda category, **kw: logs.append(kw))
+    s = Session();await ls.open_list(s, CASE);s.job = {'id': 'run1', 'manual_takeover': True}
+    reads = []
+    async def guard(page):reads.append(page);return {}
+    monkeypatch.setattr(ls, '_guard_state', guard)
+    assert await ls.close_list(s, 'standby') is False and reads == [] and len(s.context.pages) == 2
+    assert await ls.close_list(s, 'standby') is False and [kw.get('step') for kw in logs].count('tab_close_failed') == 1
+    s.job = {'id': 'run1'}
+    async def refused(kind, fn):raise SourcingError('管理员接管中，未清理输入框')
+    s._tidy = refused
+    assert await ls.sweep(s) == 0
+    assert await ls.close_list(s, 'standby') is False and [kw.get('step') for kw in logs].count('tab_close_failed') == 2
+
+
+async def test_unreadable_side_tab_keeps_the_pause_and_is_not_swept_12_13(plans, monkeypatch):
+    # 12-13 Fix round 3：找人页、简历详情标签页读不出来时不放过（与沟通页读不出来按 editor_unavailable 继续等相同）：
+    # 自动检查返回 tab_unreadable（继续等，受每次暂停的检查上限约束），开工时 sweep 不关它、按页面级问题 tab_unreadable 报出；已经关掉的标签页不算。
+    from cloakup import autopilot as ap
+    from cloakup.workbench import page_problem_of
+    s = Session();chat = s.page;chat.html = fixture('chat_read.html')
+    tab = Page(s.context, ls.SEARCH_URL, search_html());s.context.pages.append(tab)
+    readable = {'ok': False}
+    real = ls._guard_state
+    async def guard(page):
+        if page is tab and not readable['ok']:return None   # _guard_state 读失败时返回 None
+        return await real(page)
+    monkeypatch.setattr(ls, '_guard_state', guard)
+    assert await ap._chat_guard(s) == 'tab_unreadable'
+    with pytest.raises(SourcingError) as caught:await ls.sweep(s)
+    assert caught.value.error_level == 'page' and caught.value.error_code == 'tab_unreadable' and tab in s.context.pages and s.page is chat
+    assert page_problem_of(caught.value) == 'tab_unreadable'  # 按可只读确认、自动恢复的页面问题暂停
+    readable['ok'] = True
+    assert await ap._chat_guard(s) is None
+    # 读的时候刚好关掉了：不算问题，也不报错
+    readable['ok'] = False
+    async def closing(page):
+        if page is tab:await tab.close()
+        return None
+    monkeypatch.setattr(ls, '_guard_state', closing)
+    assert await ap._chat_guard(s) is None and await ls.sweep(s) == 0 and s.context.pages == [chat]

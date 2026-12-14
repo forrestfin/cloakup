@@ -829,6 +829,22 @@ class AttentionStore:
                         '已做：系统已停止自动重开会话核对回执，也不会重发这条消息；在回执确认前不会给这位候选人自动回复。'
                         '需要：请在 BOSS 打开和这位候选人的会话，看这条消息是否已发出，必要时由顾问手动接续；看过后写一句说明关闭即可。系统之后核实到回执时此待办自动关闭。',
                         message_id=m['id'],**refs)
+                # 12-13 日报：BOSS 同意候选人交换微信／电话后满 3 天仍没看到回执（boss_contact_consent.receipt_unknown），系统不再为它打开会话。
+                # 管理员看过后可写说明关闭；之后看到回执（已同意／已交换）或读到对应联系方式时自动关闭。
+                PC=adapter_for(case.get('platform') or 'boss').consent;consent_unknown=getattr(PC,'receipt_unknown',None)
+                for a in c.get('platform_actions',[]):
+                    if not consent_unknown or not consent_unknown(c,a):continue
+                    RECEIPT_UNKNOWN_DAYS=PC.RECEIPT_UNKNOWN_DAYS
+                    from datetime import datetime
+                    from .daily_report import report_timezone
+                    from . import browser_view as BV
+                    who=c.get('profile',{}).get('display_name') or '一位候选人';word='微信' if a['kind']=='accept_wechat' else '电话'
+                    clicked=datetime.fromtimestamp(a['at'],report_timezone()).strftime('%m-%d %H:%M') if a.get('at') else '之前'
+                    add('contact_consent_unconfirmed:'+case['id']+':'+c['id']+':'+str(a.get('id') or a.get('at')),'contact_consent_unconfirmed',who+' 的交换'+word+'请求同意后 '+str(RECEIPT_UNKNOWN_DAYS)+' 天仍未看到回执',
+                        '发生了什么：'+who+'（岗位「'+case['job']['label']+'」）在 BOSS 上请求交换'+word+'，系统在 '+clicked+' 点了一次“同意”，之后满 '+str(RECEIPT_UNKNOWN_DAYS)+' 天都没在会话里看到“已同意／已交换”的回执，也没读到对方的'+word+'。'
+                        '已做：系统已记为回执不明，不会再点“同意”，也不再为核对这条回执打开会话；候选人再来消息时照常处理。'
+                        '需要：请'+BV.where_to_operate(adapter_for(case.get('platform') or 'boss'))+'，打开和这位候选人的会话，看交换'+word+'实际显示什么（是否已交换、对方的'+word+'），必要时由顾问手动接续；看过后写一句说明关闭即可。系统之后看到回执或读到'+word+'时此待办自动关闭。',
+                        action_id=a.get('id'),**refs)
                 # 12-01 3a 设计 5.6：猎聘要简历人工阶段，系统没点按钮，记了“等管理员点击”（liepin_requests.execute）。管理员写说明关闭即确认已点；
                 # 页面线索（我方新的非文字消息）或 7 天没人处理（记为未要到）由 liepin_requests.reconcile 解除，待办随之自动关闭。
                 from .liepin_requests import ADMIN_PENDING_DAYS,todo_key
