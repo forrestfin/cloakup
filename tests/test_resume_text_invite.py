@@ -52,3 +52,24 @@ def test_no_pending_request_keeps_normal_resume_flow(example):
     data=cs.model_input(case,p,None)
     assert data['state']['resume_text_invite_open'] is False
     assert cs.validate(positive_reply(),data)['text']
+
+
+def test_agreed_candidate_exchange_does_not_block_resume_text_12_12(example):
+    # 12-12 BOSS 现场：候选人主动申请交换微信，我方点了同意、回执待核验（accept_wechat awaiting_verification）；
+    # 对话理解每次想文字索要简历都被“资料申请已存在”拦下，决策暂缓、下一轮又打开。候选人发起的交换不是我方的资料申请。
+    case,p=example
+    p['platform_actions']=[{'id':'a1','kind':'accept_wechat','status':'awaiting_verification','at':100}]
+    data=cs.model_input(case,p,None)
+    assert 'resume' in data['catalog']
+    assert cs.validate(positive_reply(),data)['text']==cs.PHRASES['welcome']+cs.PHRASES['resume']
+
+
+def test_parts_the_validator_would_reject_are_not_offered(example):
+    # 校验必拦的片段不交给模型选，避免“被拦→暂缓→下一轮重来”的空转。
+    case,p=example
+    p['platform_actions']=[{'id':'w1','kind':'exchange_wechat','status':'pending','at':100}]
+    data=cs.model_input(case,p,None)
+    assert 'resume' not in data['catalog'] and 'resume_later' in data['catalog']
+    p['platform_actions']=[];p['resumes']=[{'id':'r'}]
+    data=cs.model_input(case,p,None)
+    assert 'resume' not in data['catalog'] and 'resume_later' not in data['catalog']

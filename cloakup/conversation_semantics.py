@@ -166,14 +166,30 @@ def jd_review(case):
     return out
 
 
+# 我方发起的资料申请；候选人发起、我方同意的交换（accept_*）不算（与 decision_runtime、autopilot.resume_collection_due 同一口径，12-12 BOSS 现场）。
+OWN_ASKS = ('ask_resume','exchange_phone','exchange_wechat')
+
+
+def own_pending_asks(person):
+    return [a for a in person.get('platform_actions',[]) if a.get('kind') in OWN_ASKS and a.get('status') in ('claimed','pending','awaiting_verification')]
+
+
 def resume_text_invite_open(person):
     """平台求简历申请等待中时为真：候选人每条新的正向回复都可以再次文字索要简历。
 
     与 communication_policy.RESUME_POLICY 一致；只有求简历申请等待中才放开，
     其他资料申请（交换微信、电话）仍按原有限制处理。
     """
-    pending=[a for a in person.get('platform_actions',[]) if a.get('status') in ('claimed','pending','awaiting_verification')]
+    pending=own_pending_asks(person)
     return bool(pending) and all(a.get('kind')=='ask_resume' for a in pending)
+
+
+def blocked_parts(state):
+    """validate 按状态必拦的片段：不交给模型选，免得被拦后暂缓、下一轮重来（12-12 BOSS 现场）。"""
+    out=set()
+    if state['has_resume']:out|={'resume','resume_later'}
+    if state['blocking_applications'] and not state.get('resume_text_invite_open'):out.add('resume')
+    return out
 
 
 def model_input(case,person,plan,platform:str='boss'):
@@ -195,10 +211,12 @@ def model_input(case,person,plan,platform:str='boss'):
         if latest not in turns:turns.append(latest)
     if not turns:raise SourcingError('缺少可脱敏的真实对话，未调用模型')
     sources=source_catalog(case)
-    return {'version':VERSION,'conversation':turns[-12:],'latest_candidate_text':latest['text'] if incoming else '', 'sources':sources,'catalog':{**PHRASES,**{k:v['text'] for k,v in sources.items()}},
-            'reference_plan':plan.get('plan') if plan else None,
-            'state':{'has_resume':bool(person.get('resumes')),'has_contact':bool(person.get('contacts')),'pending_applications':[a['kind'] for a in person.get('platform_actions',[]) if a.get('status') in ('claimed','pending','awaiting_verification')],
-                     'resume_text_invite_open':resume_text_invite_open(person),'goal':'持续获取合适候选人的简历；联系方式可选；尊重拒绝和稍后'}}
+    state={'has_resume':bool(person.get('resumes')),'has_contact':bool(person.get('contacts')),'pending_applications':[a['kind'] for a in person.get('platform_actions',[]) if a.get('status') in ('claimed','pending','awaiting_verification')],
+           'blocking_applications':[a['kind'] for a in own_pending_asks(person)],
+           'resume_text_invite_open':resume_text_invite_open(person),'goal':'持续获取合适候选人的简历；联系方式可选；尊重拒绝和稍后'}
+    blocked=blocked_parts(state)
+    return {'version':VERSION,'conversation':turns[-12:],'latest_candidate_text':latest['text'] if incoming else '', 'sources':sources,'catalog':{**{k:v for k,v in PHRASES.items() if k not in blocked},**{k:v['text'] for k,v in sources.items()}},
+            'reference_plan':plan.get('plan') if plan else None,'state':state}
 
 
 def validate(result,data):
@@ -215,7 +233,7 @@ def validate(result,data):
     if route=='answer' and not grounding and 'salary_boundary' not in parts:raise SourcingError('业务回答缺少已确认来源')
     if data['state']['has_resume'] and any(p in parts for p in ('resume','resume_later')):raise SourcingError('已有简历不能再次索要')
     # 求简历申请等待中时允许再次文字索要（与 RESUME_POLICY 一致），其他资料申请仍禁止。
-    if data['state']['pending_applications'] and 'resume' in parts and not data['state'].get('resume_text_invite_open'):raise SourcingError('资料申请已存在，不能重复索要')
+    if data['state'].get('blocking_applications',data['state']['pending_applications']) and 'resume' in parts and not data['state'].get('resume_text_invite_open'):raise SourcingError('资料申请已存在，不能重复索要')
     text=''.join(data['catalog'][part] for part in parts)
     if text:validate_reply(text,[],[])
     return {'action':'defer' if route=='defer' else 'answer' if text and route not in ('decline','later','identity') else 'continue',
