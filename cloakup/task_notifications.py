@@ -241,11 +241,20 @@ def enqueue(manager):
         item={'id':ident,'task_id':task['id'],'kind':kind,'destination':destination,'source':source,'app_id':os.environ.get('LARK_APP_ID') or None,
               'status':'queued','attempts':0,'created_at':time.time(),'version':0,**values}
         _save(db,item); existing[ident]=item
+    elsewhere={}
+    def delivered_elsewhere(destination):
+        if destination not in elsewhere:
+            elsewhere[destination]={(i['task_id'],i.get('source')) for i in existing.values() if i.get('kind')=='resume' and i.get('destination')!=destination
+                                    and (i.get('status') in ('sent','sending','unknown') or i.get('send_uncertain'))}
+        return elsewhere[destination]
     for task in manager.definitions.list():
         cfg=validate_config(task['config'].get('notifications'))
         if not cfg['enabled']: continue
         if cfg['resume_chat_id']:
             for record in files:
+                # 12-15：换简历群后不把已推过的历史简历补推到新群（去重键含接收群，现场一发布就会补推 165 份）。
+                # 已推到别的群、或结果未确认的不再推；还没推出去的照常改推到新群。
+                if (task['id'],record.get('sha256')) in delivered_elsewhere(cfg['resume_chat_id']):continue
                 if record.get('status')=='archived' and record['case_id'] in task['config'].get('case_ids',[]):
                     add(task,'resume',cfg['resume_chat_id'],record['sha256'],file_id=record['id'],case_id=record['case_id'],candidate_id=record['candidate_id'])
         if cfg['todo_user_id']:

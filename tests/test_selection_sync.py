@@ -298,6 +298,36 @@ async def test_due_deferred_chat_is_scrolled_in_for_recheck(inbox,monkeypatch,du
     assert seen==[['12-0'] if due else []]
 
 
+async def test_due_deferred_chat_not_found_after_scrolling_backs_off_12_14(inbox,monkeypatch):
+    """12-14 猎聘现场：一条放下的会话到了复查时间，沉到列表 20 屏以外，上午 6 轮收件每轮滚 20 屏都没找到；
+    找不到时不记失败、不排下次时间，于是每轮重来（120 次页面操作，每小时上限用完两次）。找不到也算一次重查失败并退避。"""
+    inbox.add('12-0')
+    inbox.add('13-0')
+    inbox.rows[:]=[row for row in inbox.rows if row['chat_id']=='13-0']
+    case=inbox.store.load(inbox.case['id'])
+    case['deferred_chat_ids']=['12-0'];case['deferred_chat_next_at']={'12-0':time.time()-1}
+    inbox.store.save(case)
+    seen=[];logged=[]
+    async def include(session,rows,chat_ids):
+        seen.append(list(chat_ids));return rows
+    monkeypatch.setattr(boss_chat,'include_chat_rows',include)
+    import cloakup.logbook as lb
+    monkeypatch.setattr(lb,'log',lambda category,**fields:logged.append(fields))
+    await ap.sync_and_follow(inbox.manager,inbox.job,NS(),inbox.store.load(inbox.case['id']))
+    case=inbox.store.load(inbox.case['id'])
+    assert case['deferred_chat_ids']==['12-0'] and case['deferred_chat_failures']['12-0']==1
+    assert case['deferred_chat_next_at']['12-0']>time.time()+60
+    assert any(f.get('type')=='deferred_chat_check' and f.get('result')=='failed' and f.get('reason')=='not_in_list' and f.get('failures')==1 for f in logged)
+    await ap.sync_and_follow(inbox.manager,inbox.job,NS(),inbox.store.load(inbox.case['id']))
+    assert seen==[['12-0'],[]] and inbox.store.load(inbox.case['id'])['deferred_chat_failures']['12-0']==1
+
+
+async def test_due_deferred_chat_found_in_list_is_not_counted_as_missing_12_14(inbox,monkeypatch):
+    logged=_deferred(inbox,monkeypatch)
+    await ap.sync_and_follow(inbox.manager,inbox.job,NS(),inbox.store.load(inbox.case['id']))
+    assert not any(f.get('reason')=='not_in_list' for f in logged)
+
+
 def _deferred(inbox,monkeypatch,guard=None):
     inbox.add('12-0')
     case=inbox.store.load(inbox.case['id'])

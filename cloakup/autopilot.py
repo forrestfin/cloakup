@@ -586,6 +586,27 @@ def _schedule_deferred_recheck(case,chat_id):
     case.setdefault('deferred_chat_next_at',{})[chat_id]=time.time()+jitter(DEFERRED_RECHECK_STEPS[min(failures,len(DEFERRED_RECHECK_STEPS)-1)])
 
 
+def note_deferred_not_listed(store,case,rows,reveal):
+    """到了重查时间、这一轮滚过列表仍没出现的放下会话：记一次重查失败并按退避排下次时间，返回最新的岗位数据。
+    12-14 猎聘现场：一条放下的会话沉到 20 屏以外，找不到就不记失败、不排下次时间，上午 6 轮收件每轮滚 20 屏（120 次页面操作，每小时上限用完两次）。
+    只记数和排期，不碰页面；它再出现在列表里（候选人来了新消息）照旧复核。"""
+    listed={row.get('chat_id') for row in rows}
+    absent=[chat_id for chat_id in case.get('deferred_chat_ids',[]) if chat_id in reveal and chat_id not in listed and deferred_recheck_due(case,chat_id)]
+    if not absent:return case
+    from .logbook import log
+    fresh=store.load(case['id']);failures=fresh.setdefault('deferred_chat_failures',{})
+    for chat_id in absent:
+        if chat_id not in fresh.get('deferred_chat_ids',[]):continue
+        failures[chat_id]=failures.get(chat_id,0)+1
+        _schedule_deferred_recheck(fresh,chat_id)
+        log('state',type='deferred_chat_check',case_id=case['id'],chat_id=chat_id,result='failed',reason='not_in_list',failures=failures[chat_id])
+        if failures[chat_id]==DEFERRED_RECHECK_LIMIT:
+            store.audit(fresh,'deferred_chat_recheck_stopped',chat_id=chat_id,reason='放下的会话重查失败满 %d 次，停止定时重查，只在候选人发来新消息时再查一次；待办保留给管理员'%DEFERRED_RECHECK_LIMIT)
+            log('state',type='deferred_chat_check',case_id=case['id'],chat_id=chat_id,result='stopped',failures=failures[chat_id])
+    store.save(fresh)
+    return store.load(case['id'])
+
+
 async def recheck_deferred_chat(manager,job,session,case,row):
     """只读复核一条隔离会话：核实同一会话身份与消息列表后解除隔离。
 
@@ -1246,6 +1267,7 @@ async def sync_and_follow(manager,job,session,case):
             from .logbook import log
             log('state',type='first_contact_check',case_id=case['id'],chat_id=chat_id,actor='executor',reason='gone')
     rows=await P.chat.include_chat_rows(session,rows,reveal)
+    case=note_deferred_not_listed(store,case,rows,reveal)  # 12-14：滚过仍没出现的到期放下会话记一次失败并退避，不每轮重滚
     probe=None;counted=None
     if hasattr(P.chat,'unread_probe'):
         # 诊断读取不能影响这一轮：会话对象不完整等读不出的情况直接跳过；风险提示、页面级问题照常抛出。

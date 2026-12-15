@@ -48,6 +48,7 @@
 | 列表摘要不因时间字样变化而触发打开 | 哈希去掉行上的时间和日期说法 | `autopilot._row_hash` | 已上线（12-09） |
 | 每条会话每天最多整页重载一次 | 再对不上就放下 | `autopilot` | 已上线 |
 | 近 7 天没有沟通的不再扫描 | 追聊放弃、不再滚出来复核 | `followup.contact_stale` | 已上线 |
+| 到期的放下会话滚过没找到就退避 | 记一次重查失败，按约 15 分钟 → 1 小时 → 4 小时 → 1 天排下次，满 8 次停止（12-14 猎聘现场：每轮滚 20 屏、上午 120 次） | `autopilot.note_deferred_not_listed` | 待上线 |
 | 放下的会话、回执不明按次数退避并有终点 | 挂起的决策退避到 4 小时封顶 | `autopilot.DEFERRED_RECHECK_STEPS` 等 | 已上线 |
 | BOSS 同意交换后的回执复查有终点 | 约 1 小时 → 4 小时 → 每天一次；点击后满 3 天记回执不明、不再打开、生成待办 | `boss_contact_consent.RECHECK_STEPS`、`receipt_unknown`、`expire` | 已实现（12-13 日报） |
 | 回复优先 | 来信没回完不开首聊批次 | `autopilot.REPLY_FIRST_MESSAGE` | 已上线 |

@@ -360,3 +360,41 @@ async def test_old_todo_not_headlined_by_unrelated_later_pause(env,monkeypatch):
  monkeypatch.setattr(n,'_in_window',lambda task,now:True)
  for _ in range(4):await n.tick(m)
  assert _todo_sends(m)[0][3]['text'].startswith('待办提醒')
+
+
+async def test_changing_resume_group_does_not_replay_delivered_resumes_12_15(env):
+ """12-15 现场：管理员换简历群，发布后会把两个任务已归档的 165 份历史简历全部补推到新群（去重键含接收群）。
+ 已推到原来的群（或结果未确认）的简历不再推给新群；换群之后新归档的照常推到新群。"""
+ m,task,c,p,record=env
+ task['config']['notifications']['todo_user_id']='';m.db.put('task',task['id'],task)
+ await n.tick(m);await n.tick(m)
+ assert [call[0] for call in m._notification_client.calls]==['oc_group','oc_group']
+ task['config']['notifications']['resume_chat_id']='oc_newgroup';m.db.put('task',task['id'],task)
+ await n.tick(m);await n.tick(m)
+ assert [call[0] for call in m._notification_client.calls]==['oc_group','oc_group']
+ assert not [r for r in m.db.list(n.KIND) if r['destination']=='oc_newgroup']
+ save_file(m.cases,c,p,'platform-message:file-new',b'%PDF-new-after-change','新简历.pdf')
+ await n.tick(m);await n.tick(m)
+ assert [call[0] for call in m._notification_client.calls][2:]==['oc_newgroup','oc_newgroup']
+
+
+async def test_changing_resume_group_still_delivers_resumes_never_sent_12_15(env):
+ """换群时还在排队、没推出去的简历：原来那条取消，改推到新群，不丢。"""
+ m,task,c,p,record=env
+ task['config']['notifications']['todo_user_id']='';m.db.put('task',task['id'],task)
+ n.enqueue(m)
+ task['config']['notifications']['resume_chat_id']='oc_newgroup';m.db.put('task',task['id'],task)
+ await n.tick(m);await n.tick(m)
+ assert {call[0] for call in m._notification_client.calls}=={'oc_newgroup'}
+ old=[r for r in m.db.list(n.KIND) if r['destination']=='oc_group']
+ assert old and all(r['status']=='cancelled' for r in old)
+
+
+async def test_resume_with_unconfirmed_delivery_is_not_replayed_to_a_new_group_12_15(env):
+ m,task,c,p,record=env
+ task['config']['notifications']['todo_user_id']='';m.db.put('task',task['id'],task)
+ n.enqueue(m)
+ for item in m.db.list(n.KIND):item.update(status='unknown',send_uncertain=True);m.db.put(n.KIND,item['id'],item)
+ task['config']['notifications']['resume_chat_id']='oc_newgroup';m.db.put('task',task['id'],task)
+ await n.tick(m);await n.tick(m)
+ assert not m._notification_client.calls and not [r for r in m.db.list(n.KIND) if r['destination']=='oc_newgroup']
