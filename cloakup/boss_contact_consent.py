@@ -140,7 +140,8 @@ async def execute(manager,job,session,case,person,kind):
  except ActionBlocked:return 'blocked'
  action={'id':uuid.uuid4().hex,'kind':kind,'fingerprint':fingerprint,'operation_id':op,'status':'claimed','at':time.time(),'accepted_before':controls.get('contact_accepted',[])}
  person.setdefault('platform_actions',[]).append(action);manager.cases.audit(latest,'contact_permission_claimed',candidate_id=person['id'],action_id=action['id'],request_kind=kind)
- started=False
+ from .boss_requests import ClickSample
+ started=False;sample=ClickSample(session);outcome='awaiting_verification';settled=False
  async def click():
   nonlocal started
   await boss_chat.read_conversation(session,**person['conversation'])
@@ -152,8 +153,10 @@ async def execute(manager,job,session,case,person,kind):
   if len(matches)!=1:raise SourcingError('主动交换申请已变化，未同意')
   loc=session.page.locator(request['selector'])
   if await loc.count()!=1:raise SourcingError('交换同意按钮不唯一')
+  await sample.mark('before')
   ledger.transition(op,'executing');started=True
   await asyncio.wait_for(loc.click(timeout=5000),timeout=12)
+  await sample.after_click('click')
  try:
   await session._act('click',click)
   for _ in range(3):
@@ -161,12 +164,16 @@ async def execute(manager,job,session,case,person,kind):
    latest=manager.cases.load(case['id']);p=manager.cases.candidate(latest,person['id'])
    reconcile_contacts(manager.cases,latest,p,current);reconcile(manager.cases,latest,p,current)
    a=next(a for a in p['platform_actions'] if a['id']==action['id'])
-   if a['status'] in ('accepted','obtained'):return a['status']
+   if a['status'] in ('accepted','obtained'):outcome=a['status'];return outcome
    await asyncio.sleep(1)
+  settled=True
  finally:
   latest=manager.cases.load(case['id']);p=manager.cases.candidate(latest,person['id']);a=next(a for a in p['platform_actions'] if a['id']==action['id'])
   if a['status']=='claimed':
    a['status']='awaiting_verification' if started else 'not_executed'
    ledger.transition(op,'unknown' if started else 'failed',reason='交换同意结果待核实，不重复点击' if started else '同意前校验未通过')
    manager.cases.audit(latest,'contact_permission_unknown',candidate_id=p['id'],action_id=a['id'])
+  # 12-16 issue #9：同意交换 6 次都等不到回执，与求简历同样取样（只读，只写本机日志）。
+  if started:
+   await sample.mark('settled');sample.log(job,p,kind,outcome if settled or outcome!='awaiting_verification' else 'interrupted',platform=latest.get('platform') or 'boss')
  return 'awaiting_verification'

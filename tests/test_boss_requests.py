@@ -221,3 +221,80 @@ def test_daily_message_cap_ignores_handed_over_messages_12_12():
  for flagged in (True,False):
   p=person();p['outbox']=[{'claimed_at':time.time(),'status':'sent',**({'handed_over':True} if flagged else {})}]
   assert bool(available(c,p,controls()))==flagged
+
+
+async def test_request_click_logs_what_appeared_right_after_each_click_12_16(tmp_path,monkeypatch):
+ # 12-16 issue #9：BOSS 求简历 178 次，点击后的回执 0 次读到，点完 3 秒取样也没有新卡片和弹窗。一闪而过的提示和确认小框只在点击后一刻可见：
+ # 点前、点后立刻、稍后、核验结束各记一次页面上浮层的样子和消息条数，按点击前比对，只记新出现的；文字隐去身份，只写本机日志，不多点。
+ from cloakup import logbook
+ br,store,c,p,calls,manager=_request_world(tmp_path,monkeypatch,confirm=False)
+ p['conversation']['receiver']='张三丰';store.save(c)
+ async def inspect(*a):
+  o=controls();o['buttons']['ask_resume']['selector']='#request';return o
+ marks=[]
+ async def evaluate(session,expression):
+  assert expression==br.MARK_JS
+  marks.append(len(calls))
+  if not calls:return {'messages':5,'tail':[],'overlays':[{'tag':'div','cls':'top-bar','role':'','text':'消息','buttons':[]}]}
+  return {'messages':6,'tail':[{'cls':'message-item item-system','out':False,'plain':False,'length':12,'text':'已向张三丰发送简历请求'}],
+          'overlays':[{'tag':'div','cls':'top-bar','role':'','text':'消息','buttons':[]},{'tag':'div','cls':'boss-popover','role':'','text':'确定向张三丰索取简历吗','buttons':['取消','确定']}]}
+ logs=[]
+ monkeypatch.setattr(br,'inspect',inspect);monkeypatch.setattr(br.boss_chat,'evaluate',evaluate)
+ monkeypatch.setattr(br,'probe',lambda s:(_ for _ in ()).throw(RuntimeError('skip')))
+ monkeypatch.setattr(logbook,'log',lambda category,**kw:logs.append((category,kw)))
+ async def no_sleep(_):return None
+ monkeypatch.setattr(br.asyncio,'sleep',no_sleep)
+ class Locator:
+  def __init__(self,sel):self.sel=sel
+  async def count(self):return 1
+  async def click(self,**kw):calls.append(self.sel)
+ class Session:
+  page=NS(locator=lambda sel:Locator(sel))
+  def page_budget_headroom(self,need):return True
+  async def _act(self,kind,fn):return await fn()
+ assert await br.execute(manager,{'id':'run'},Session(),c,p,'ask_resume')=='awaiting_verification'
+ assert calls==['#request'] and marks[0]==0 and len(marks)>=3
+ seen=[kw for cat,kw in logs if cat=='state' and kw.get('type')=='platform_request_click_sample']
+ assert len(seen)==1 and seen[0]['platform']=='boss' and seen[0]['request_kind']=='ask_resume' and seen[0]['run_id']=='run' and seen[0]['outcome']=='awaiting_verification'
+ stages={s['stage']:s for s in seen[0]['stages']}
+ assert {'click','click_late','settled'}<=set(stages)
+ click=stages['click']
+ assert click['messages_added']==1 and click['new_messages']==[{'cls':'message-item item-system','out':False,'plain':False,'length':12,'text':'已向[已隐去身份]发送简历请求'}]
+ assert click['appeared']==[{'tag':'div','cls':'boss-popover','role':'','text':'确定向[已隐去身份]索取简历吗','buttons':['取消','确定']}]
+ assert '张三丰' not in str(seen)
+
+
+async def test_click_sample_failure_never_changes_the_request(tmp_path,monkeypatch):
+ # 取样读不出来就不记，申请照旧：不多点、不改结果。
+ from cloakup import logbook
+ br,store,c,p,calls,manager=_request_world(tmp_path,monkeypatch)
+ async def evaluate(session,expression):raise RuntimeError('page gone')
+ logs=[]
+ monkeypatch.setattr(br.boss_chat,'evaluate',evaluate);monkeypatch.setattr(logbook,'log',lambda category,**kw:logs.append((category,kw)))
+ class Locator:
+  def __init__(self,sel):self.sel=sel
+  async def count(self):return 1
+  async def click(self,**kw):calls.append(self.sel)
+ class Session:
+  page=NS(locator=lambda sel:Locator(sel))
+  def page_budget_headroom(self,need):return True
+  async def _act(self,kind,fn):return await fn()
+ assert await br.execute(manager,{'id':'run'},Session(),c,p,'exchange_phone')=='verified_request'
+ assert calls==['#request','#confirm']
+ assert not [kw for cat,kw in logs if kw.get('type')=='platform_request_click_sample']
+
+
+def test_mark_script_lists_floating_layers_outside_messages_and_the_message_tail():
+ # 取样脚本在页面上能跑：类名像提示／弹层的可见元素只取最外层，消息里的不算；消息只数条数和最后几条的样子，普通文字不带正文。
+ from tests.liepin_dom import evaluate
+ import cloakup.boss_requests as br
+ html=('<html><body><div class="chat-message-list">'
+       '<div class="message-item"><div class="item-myself"><div class="text-content">我方说的话</div></div></div>'
+       '<div class="message-item"><div class="item-system"><div class="tip-text">简历请求已发送</div></div></div>'
+       '</div><div class="boss-popover"><div class="popover-content">确定索取简历吗</div><button>取消</button><button>确定</button></div>'
+       '<div class="toast-wrap">已发送</div></body></html>')
+ seen=evaluate(html,br.MARK_JS,'https://www.zhipin.com/web/chat/index')
+ assert seen['messages']==2
+ assert [(t['plain'],t['text']) for t in seen['tail']]==[(True,''),(False,'简历请求已发送')]
+ assert [(o['cls'],o['buttons']) for o in seen['overlays']]==[('boss-popover',['取消','确定']),('toast-wrap',[])]
+ assert '确定索取简历吗' in seen['overlays'][0]['text'] and seen['overlays'][1]['text']=='已发送'

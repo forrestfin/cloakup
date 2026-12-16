@@ -57,6 +57,55 @@ async def log_unverified(session,job,person,kind):
       tail=[{**t,'text':clean(t.get('text'))} for t in (seen.get('tail') or [])[:6]],dialogs=[{**d,'text':clean(d.get('text'))} for d in (seen.get('dialogs') or [])[:3]])
  except Exception:pass
 
+# 12-16 issue #9：BOSS 求简历 178 次，点击后的回执 0 次读到；点完约 3 秒的取样（PROBE_JS）也没有新卡片、没认出弹窗。一闪而过的提示和
+# 不在 requests.dialog 里的确认小框只在点击后一刻可见：每次申请点前、点后立刻、稍后、核验结束各读一次（只读，不算页面操作），
+# 记下类名像提示／弹层的可见最外层元素和消息条数、最后几条，按点前比对只记新出现的，文字隐去身份后只写本机日志。
+MARK_JS=inject(r"""(()=>{
+ const visible=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};
+ const cls=e=>String(e.getAttribute('class')||'').slice(0,120);
+ const word=/toast|tip|pop|layer|dialog|modal|confirm|notice|alert|message-box|tooltip|mask/i;
+ const floating=e=>{if(word.test(cls(e))||/dialog|alert|tooltip/.test(e.getAttribute('role')||''))return true;
+  const s=typeof window.getComputedStyle==='function'?window.getComputedStyle(e):null;return !!s&&s.position==='fixed'&&(parseInt(s.zIndex)||0)>=10};
+ const hits=Array.from(document.querySelectorAll('body *')).filter(e=>!e.closest('@@chat.message@@')&&floating(e)&&visible(e));
+ const set=new Set(hits);const outer=e=>{for(let n=e.parentElement;n;n=n.parentElement)if(set.has(n))return false;return true};
+ const overlays=hits.filter(outer).slice(0,12).map(e=>({tag:e.tagName.toLowerCase(),cls:cls(e),role:e.getAttribute('role')||'',text:(e.innerText||'').trim().slice(0,160),
+  buttons:Array.from(e.querySelectorAll('@@requests.button@@')).filter(visible).map(b=>(b.innerText||'').trim().slice(0,12)).filter(Boolean).slice(0,6)}));
+ const items=Array.from(document.querySelectorAll('@@chat.message@@')).filter(e=>!e.querySelector('@@chat.message@@'));
+ const tail=items.slice(-3).map(e=>{const plain=!!e.querySelector('@@requests.message_text@@')&&!e.querySelector('@@requests.card@@');const text=(e.innerText||'').trim();
+  return {cls:[cls(e)].concat(Array.from(e.querySelectorAll('*')).map(cls).filter(Boolean).slice(0,3)).join(' ').slice(0,160),out:e.matches('@@chat.message_out@@')||!!e.querySelector('@@chat.message_out@@'),plain,length:text.length,text:plain?'':text.slice(0,160)}});
+ return {messages:items.length,tail,overlays};
+})()""")
+
+class ClickSample:
+ """申请点击前后的页面样子（只读取样，读不出来就跳过，从不影响申请本身）。"""
+ def __init__(self,session):self.session=session;self.marks=[]
+ async def mark(self,stage):
+  try:
+   seen=await asyncio.wait_for(boss_chat.evaluate(self.session,MARK_JS),timeout=3)
+   if isinstance(seen,dict):self.marks.append((stage,seen));return True
+  except Exception:pass
+  return False
+ async def after_click(self,stage):
+  # 点后立刻读一次；读得出来再隔一小会儿读一次（提示常在点击后零点几秒才出现）。
+  if await self.mark(stage):
+   from .pacing import lognormal
+   await asyncio.sleep(lognormal(0.6,0.3,0.3,1.2));await self.mark(stage+'_late')
+ def log(self,job,person,kind,outcome,platform='boss'):
+  if len(self.marks)<2 or self.marks[0][0]!='before':return
+  try:
+   from .conversation_semantics import redact
+   from .logbook import log
+   clean=lambda t:redact(t,person,160) if t else ''
+   base=self.marks[0][1];known={(o.get('tag'),o.get('cls'),(o.get('text') or '')[:40]) for o in base.get('overlays') or []}
+   stages=[]
+   for stage,seen in self.marks[1:]:
+    added=max(0,(seen.get('messages') or 0)-(base.get('messages') or 0))
+    stages.append({'stage':stage,'messages_added':added,
+     'new_messages':[{**t,'text':clean(t.get('text'))} for t in (seen.get('tail') or [])[-min(added,3):]] if added else [],
+     'appeared':[{**o,'text':clean(o.get('text')),'buttons':[clean(b) for b in o.get('buttons') or []]} for o in seen.get('overlays') or [] if (o.get('tag'),o.get('cls'),(o.get('text') or '')[:40]) not in known][:6]})
+   log('state',type='platform_request_click_sample',platform=platform,run_id=(job or {}).get('id'),request_kind=kind,outcome=outcome,actor='system',reason='receipt_diagnosis',stages=stages)
+  except Exception:pass
+
 def receipt_kind(text):
  if re.search(r'(?:请求|申请|希望|想|邀请|交换|索要).{0,15}(?:电话|手机)|(?:电话|手机).{0,12}(?:请求|申请|交换)',text):return 'exchange_phone'
  if re.search(r'(?:请求|申请|希望|想|邀请|交换|索要).{0,15}微信|微信.{0,12}(?:请求|申请|交换)',text):return 'exchange_wechat'
@@ -148,7 +197,7 @@ async def execute(manager,job,session,case,person,kind):
  except ActionBlocked:return 'blocked'
  action={'id':uuid.uuid4().hex,'kind':kind,'status':'claimed','operation_id':op,'at':time.time()}
  person.setdefault('platform_actions',[]).append(action);manager.cases.audit(fresh,'platform_request_claimed',candidate_id=person['id'],action_id=action['id'],request_kind=kind)
- started=False;settled=False
+ started=False;settled=False;sample=ClickSample(session);outcome='awaiting_verification'
  async def click():
   nonlocal started
   current_snapshot=await boss_chat.read_conversation(session,**person['conversation'])
@@ -160,8 +209,10 @@ async def execute(manager,job,session,case,person,kind):
   if not button or not button['enabled']:raise SourcingError('申请按钮不可用')
   loc=session.page.locator(button['selector'])
   if await loc.count()!=1:raise SourcingError('申请按钮不唯一')
+  await sample.mark('before')
   ledger.transition(op,'executing');started=True
   await asyncio.wait_for(loc.click(timeout=5000),timeout=12)
+  await sample.after_click('click')
  try:
   await session._act('click',click)
   after=await inspect(session)
@@ -178,13 +229,15 @@ async def execute(manager,job,session,case,person,kind):
     loc=session.page.locator(now['selector'])
     if await loc.count()!=1:raise SourcingError('申请确认按钮不唯一')
     await asyncio.wait_for(loc.click(timeout=5000),timeout=12)
+    await sample.after_click('confirm')
    # 确认是收尾已经点出去的申请：照常计数，不被页面预算拦下（与发送后的回执滚动相同）。
    await (getattr(session,'act_exempt',None) or session._act)('click',confirm)
   for _ in range(3):
    await boss_chat.read_conversation(session,**person['conversation']);current=await inspect(session)
    latest=manager.cases.load(case['id']);p=manager.cases.candidate(latest,person['id']);reconcile(manager.cases,latest,p,current)
    a=next(a for a in p['platform_actions'] if a['id']==action['id'])
-   if a['status'] in ('pending','obtained'):return 'verified_request' if a['status']=='pending' else 'obtained'
+   if a['status'] in ('pending','obtained'):
+    outcome='verified_request' if a['status']=='pending' else 'obtained';return outcome
    await asyncio.sleep(1)
   settled=True  # 三次都没读到回执、正常走完（不是被暂停或出错打断）：下面才取样
  finally:
@@ -194,4 +247,6 @@ async def execute(manager,job,session,case,person,kind):
    ledger.transition(op,'unknown' if started else 'failed',reason='申请结果未核实，禁止重复' if started else '点击前校验未通过')
    manager.cases.audit(latest,'platform_request_unknown' if started else 'platform_request_blocked',candidate_id=p['id'],action_id=a['id'])
    if started and settled:await log_unverified(session,job,p,kind)
+  if started:
+   await sample.mark('settled');sample.log(job,p,kind,outcome if settled or outcome!='awaiting_verification' else 'interrupted')
  return 'awaiting_verification'

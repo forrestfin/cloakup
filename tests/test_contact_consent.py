@@ -118,3 +118,43 @@ def test_consent_expire_reloads_the_case_and_dates_actions_without_click_time():
  assert needs_sync(cases['d'],old,now=now+86400)
  assert expire(store,cases['d'],now=now+3*86400)==1 and old['platform_actions'][0]['receipt_unknown_at']==now+3*86400
  assert not needs_sync(cases['d'],old,now=now+3*86400+60)
+
+
+async def test_accept_click_logs_what_appeared_after_the_click_12_16(tmp_path,monkeypatch):
+ # 12-16 issue #9：BOSS 同意交换微信 6 次都等不到回执。与求简历一样，点前、点后、核验结束各取一次样，只记新出现的浮层和消息（隐去身份，只写本机）。
+ import cloakup.boss_contact_consent as cc
+ import cloakup.boss_requests as br
+ import cloakup.boss_resume as bres
+ from cloakup import logbook
+ from cloakup.sourcing import CaseStore
+ store=CaseStore(tmp_path);c=store.create('https://www.zhipin.com/web/chat/job/edit?encryptId=j')
+ store.bind_job(c,{'title':'岗位','requirements':'要求'});store.set_autonomy(c,True,source='test')
+ p=store.add_candidate(c,'person','https://www.zhipin.com/web/chat/index',{'summary':'招聘经历'})
+ p['conversation']={'chat_id':'12-0','receiver':'李四','job_title':'岗位'};store.receive(c,p['id'],'hi','你好');store.save(c)
+ request={'kind':'accept_wechat','text':'我想要和您交换微信，您是否同意','selector':'#agree','request_id':'r1','history':False}
+ calls=[]
+ async def permissions(session):return {'contact_requests':[] if calls else [request],'contact_accepted':[],'buttons':{},'cards':[]}
+ async def read(*a,**kw):return {'valid':True,'messages':[]}
+ async def evaluate(session,expression):
+  assert expression==br.MARK_JS
+  if not calls:return {'messages':3,'tail':[],'overlays':[]}
+  return {'messages':3,'tail':[],'overlays':[{'tag':'div','cls':'toast-wrap','role':'','text':'李四已同意交换','buttons':[]}]}
+ logs=[]
+ monkeypatch.setattr(bres,'inspect_permissions',permissions);monkeypatch.setattr(cc.boss_chat,'read_conversation',read);monkeypatch.setattr(br.boss_chat,'evaluate',evaluate)
+ monkeypatch.setattr(logbook,'log',lambda category,**kw:logs.append((category,kw)))
+ async def no_sleep(_):return None
+ monkeypatch.setattr(cc.asyncio,'sleep',no_sleep)
+ class Locator:
+  def __init__(self,sel):self.sel=sel
+  async def count(self):return 1
+  async def click(self,**kw):calls.append(self.sel)
+ class Session:
+  page=NS(locator=lambda sel:Locator(sel))
+  async def _act(self,kind,fn):return await fn()
+ async def checkpoint(*a):pass
+ assert await cc.execute(NS(cases=store,checkpoint=checkpoint),{'id':'run'},Session(),c,p,'accept_wechat')=='awaiting_verification'
+ assert calls==['#agree']
+ seen=[kw for cat,kw in logs if cat=='state' and kw.get('type')=='platform_request_click_sample']
+ assert len(seen)==1 and seen[0]['request_kind']=='accept_wechat' and seen[0]['outcome']=='awaiting_verification'
+ assert seen[0]['stages'][0]['stage']=='click' and seen[0]['stages'][0]['appeared'][0]['text']=='[已隐去身份]已同意交换'
+ assert '李四' not in str(seen)
