@@ -805,3 +805,54 @@ def test_reconcile_matches_the_adopted_text_not_the_draft_issue1_12_11():
     first = {'direction': 'out', 'text': G_OTHER}
     assert lc._failed_greeting({'text': G_BOUND, 'sent_text': G_OTHER}, first) is False
     assert lc._failed_greeting({'text': G_BOUND}, first) is True
+
+
+# 12-18 issue #17：真实下拉选项是“截断职位名...公司经验薪资城市”的拼接串，不带职位标识；全等与别名都认不出。按截断前缀认，仍要唯一。
+JOB_LONG = {'id': '12345678', 'title': '测试职位B高级研发工程师（示例城市甲）'}
+SHOWN_LONG = {'id': '12345678', 'title': '测试职位B高级研发...'}
+
+
+async def test_truncated_job_option_is_chosen_by_its_prefix_issue17_12_18():
+    page = Page(jobs=[JOB_A, SHOWN_LONG], greetings=[G_OTHER, G_BOUND])
+    out = await contact(page, job=JOB_LONG)
+    assert out['click_completed'] and page.clicked[:3] == ['立即沟通', '开聊职位', SHOWN_LONG['title']] and page.sent == (SHOWN_LONG['title'], G_BOUND)
+    # 省略号写成单个“…”也认（NFKC 规整后同样是省略号）。
+    page = Page(jobs=[JOB_A, {**SHOWN_LONG, 'title': '测试职位B高级研发…'}], greetings=[G_OTHER, G_BOUND])
+    assert (await contact(page, job=JOB_LONG))['click_completed'] and page.sent_job == JOB_LONG['id']
+
+
+async def test_two_options_truncated_to_the_same_prefix_send_nothing_issue17_12_18():
+    twin = {'id': '87654321', 'title': SHOWN_LONG['title']}
+    page = Page(jobs=[twin, SHOWN_LONG])
+    with pytest.raises(ContactSetupMismatch) as e:await contact(page, job=JOB_LONG)
+    assert e.value.kind == 'job' and page.clicked == ['立即沟通', '开聊职位', '弹窗×'] and page.sent is None
+
+
+@pytest.mark.parametrize('shown', ['测试职...', '测试职位B高...', '测试职位C高级研发...', JOB_LONG['title'] + '...', '测试职位B高级研发'])
+async def test_short_or_foreign_prefixes_are_not_the_bound_job_issue17_12_18(shown):
+    # 太短（不到 4 个字，或不到 8 个字且不到职位名的 40%）、不是职位名的前缀、不比职位名短、没有省略号：都不认。
+    page = Page(jobs=[JOB_A, {'id': '12345678', 'title': shown}])
+    with pytest.raises(ContactSetupMismatch) as e:await contact(page, job=JOB_LONG)
+    assert e.value.kind == 'job' and page.sent is None
+
+
+async def test_job_and_greeting_mismatches_are_logged_apart_issue17_12_18(page, monkeypatch):
+    seen = []
+    monkeypatch.setattr(lc, 'log', lambda _category, **kw: seen.append(kw))
+    page.dialog(jobs=[JOB_A])
+    with pytest.raises(ContactSetupMismatch):await contact(page)
+    assert {'type': 'liepin_contact', 'step': 'job_mismatch', 'options': 1, 'id': 0, 'title': 0, 'prefix': 0} in seen
+    seen.clear();page = Page(greetings=[G_OTHER, G_URL], checked=None)
+    with pytest.raises(ContactSetupMismatch):await contact(page)
+    hit = [s for s in seen if s.get('step') == 'greeting_mismatch']
+    assert hit == [{'type': 'liepin_contact', 'step': 'greeting_mismatch', 'options': 2, 'visible': 2, 'matched': 0, 'checked': 0, 'adoptable': True, 'checked_clean': None}]
+    assert not any(G_OTHER in str(s) for s in seen)  # 不记打招呼语原文
+
+
+async def test_checked_greeting_is_recognised_by_its_circle_mark_issue17_12_18():
+    # 选中只体现在圆点（select-circle-wrap-active）上、整项没有 li-select-active 时也算选中，照 issue #1 的规则照用这一句。
+    page = Page(greetings=[G_OTHER, G_BOUND + '！'], checked=0)
+    real = page.html
+    page.html = lambda: real().replace('li-item li-select-new li-select-active', 'li-item li-select-new')
+    out = await contact(page)
+    assert out['greeting_adopted'] == G_OTHER and page.sent == (JOB_B['title'], G_OTHER)
