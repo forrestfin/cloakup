@@ -830,7 +830,7 @@ async def test_two_options_truncated_to_the_same_prefix_send_nothing_issue17_12_
 
 @pytest.mark.parametrize('shown', ['测试职...', '测试职位B高...', '测试职位C高级研发...', JOB_LONG['title'] + '...', '测试职位B高级研发'])
 async def test_short_or_foreign_prefixes_are_not_the_bound_job_issue17_12_18(shown):
-    # 太短（不到 4 个字，或不到 8 个字且不到职位名的 40%）、不是职位名的前缀、不比职位名短、没有省略号：都不认。
+    # 太短（不到 6 个字，或不到 8 个字且不到职位名的 60%）、不是职位名的前缀、不比职位名短、没有省略号：都不认。
     page = Page(jobs=[JOB_A, {'id': '12345678', 'title': shown}])
     with pytest.raises(ContactSetupMismatch) as e:await contact(page, job=JOB_LONG)
     assert e.value.kind == 'job' and page.sent is None
@@ -880,3 +880,22 @@ async def test_short_or_foreign_truncated_bound_title_is_not_matched_issue13_12_
     page = Page(jobs=[JOB_A, JOB_LONG])
     with pytest.raises(ContactSetupMismatch) as e:await contact(page, job={'id': '12345678', 'title': bound})
     assert e.value.kind == 'job' and page.sent is None
+
+
+# 12-18 与线上口径一致：前缀不短于 6 个字，并且不短于 8 个字或职位名的 60%（原为 4 个字、40%）。正反两个方向都按这条线。
+@pytest.mark.parametrize('bound, shown, ok', [
+    ('示例职位甲乙丙', '示例职位甲乙...', True),                 # 6 个字，且 ≥ 7×60%
+    ('示例职位甲乙丙', '示例职位甲...', False),                  # 5 个字（原口径认）
+    ('示例职位甲乙丙丁戊己庚辛', '示例职位甲乙丙...', False),    # 7 个字，< 8 且 < 12×60%（原口径认）
+    ('示例职位甲乙丙丁戊己庚辛', '示例职位甲乙丙丁...', True),   # 8 个字
+    ('示例职位甲乙...', '示例职位甲乙丙', True),                 # 反向：绑定名截断前 6 个字
+    ('示例职位甲...', '示例职位甲乙丙', False),                  # 反向：只有 5 个字（原口径认）
+])
+async def test_prefix_thresholds_match_the_production_rule_12_18(bound, shown, ok):
+    page = Page(jobs=[JOB_A, {'id': '12345678', 'title': shown}], greetings=[G_OTHER, G_BOUND])
+    job = {'id': '12345678', 'title': bound}
+    if ok:
+        assert (await contact(page, job=job))['click_completed'] and page.sent == (shown, G_BOUND)
+    else:
+        with pytest.raises(ContactSetupMismatch) as e:await contact(page, job=job)
+        assert e.value.kind == 'job' and page.sent is None
