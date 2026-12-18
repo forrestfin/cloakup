@@ -478,10 +478,10 @@ class AttentionStore:
                 if (errand.get('platform') or 'boss')!='boss':
                     # 11-29 猎聘第 2 批 Task 9b 裁定 R3：没有该平台执行器时，再点刷新或绑定会直接起一次只读代办运行（过账号级闸）；被拦的原因记在 waiting 里。
                     name=errand_platform(errand);waiting=(errand.get('waiting') or {}).get('reason')
-                    add('browser_errand_stuck:'+errand['id'],'browser_errand_stuck',name+' 岗位读取或绑定等待超时',errand_label(errand)+'在执行时段内排队超过 30 分钟仍未执行'+('（最近一次没能开始：'+waiting+'）' if waiting else '')+'。已做：代办保持排队，'+name+'账号执行器在运行时会在安全点处理；没有执行器时，再点一次刷新或绑定会直接起一次只读操作（只读页面，不发送消息）。'
-                        '需要：在任务页的'+name+'岗位区再点一次刷新或绑定，或启动'+name+'账号任务，确认没有被管理员接管；执行后此待办自动解除。',errand_id=errand['id'],job_label=errand.get('title') or '')
+                    add('browser_errand_stuck:'+errand['id'],'browser_errand_stuck',name+' 岗位读取或绑定等待超时',errand_label(errand)+'在执行时段内排队超过 30 分钟仍未执行'+('（最近一次没能开始：'+waiting+'）' if waiting else '')+'。已做：代办保持排队，'+name+'账号执行器在运行时会在安全点处理；没有执行器时，在岗位区点“继续处理”会直接起一次只读操作（只读页面，不发送消息）。'
+                        '需要：在任务页的'+name+'岗位区点“继续处理”，或启动'+name+'账号任务，确认没有被管理员接管；执行后此待办自动解除。',errand_id=errand['id'],job_label=errand.get('title') or '')
                     continue
-                add('browser_errand_stuck:'+errand['id'],'browser_errand_stuck',errand_platform(errand)+' 岗位读取或绑定等待超时',errand_label(errand)+'在执行时段内排队超过 30 分钟仍未执行。已做：代办保持排队，执行时段内执行器会在安全点处理；没有执行器时，再点一次刷新或绑定会带起执行。需要：确认执行器在运行、没有被管理员接管，或在岗位导入页再点一次刷新；执行后此待办自动解除。',
+                add('browser_errand_stuck:'+errand['id'],'browser_errand_stuck',errand_platform(errand)+' 岗位读取或绑定等待超时',errand_label(errand)+'在执行时段内排队超过 30 分钟仍未执行。已做：代办保持排队，执行时段内执行器会在安全点处理；没有执行器时，点“继续处理”会带起执行。需要：确认执行器在运行、没有被管理员接管，或在岗位导入页点“继续处理”；执行后此待办自动解除。',
                     errand_id=errand['id'],job_label=errand.get('title') or '')
         # 运行中且绑定当前生效版本的任务：验收已失效的岗位只停发送。版本不一致属于 release_changed，不在这里重复提醒。
         from . import agent_workspace

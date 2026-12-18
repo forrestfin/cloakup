@@ -1096,13 +1096,13 @@ def test_liepin_errand_stuck_todo_says_a_refresh_starts_a_readonly_run(tmp_path,
     db.put(browser_errands.KIND,'f'*32,{'id':'f'*32,'kind':'job_list','status':'pending','at':time.time()-3600,'actor':'admin'})
     todos={t['errand_id']:t for t in s.reconcile([],[]) if t['kind']=='browser_errand_stuck'}
     lp,boss=todos['e'*32],todos['f'*32]
-    assert lp['title']=='【猎聘】岗位读取或绑定等待超时' and '再点一次刷新或绑定会带起执行' not in lp['detail'] and '猎聘账号任务' in lp['detail'] and 'BOSS' not in lp['detail']
+    assert lp['title']=='【猎聘】岗位读取或绑定等待超时' and '点“继续处理”会带起执行' not in lp['detail'] and '猎聘账号任务' in lp['detail'] and 'BOSS' not in lp['detail']
     # 11-29 Task 9b 裁定 R3：没有猎聘执行器时再点刷新会直接起一次只读操作；最近一次没能开始的原因写进待办
     assert '直接起一次只读操作' in lp['detail']
     db.put(browser_errands.KIND,'e'*32,{**db.get(browser_errands.KIND,'e'*32),'waiting':{'reason':'没有在 猎聘 上执行：当前不在系统允许的执行时段','at':time.time()}})
     lp={t['errand_id']:t for t in s.reconcile([],[]) if t['kind']=='browser_errand_stuck'}['e'*32]
     assert '最近一次没能开始：没有在 猎聘 上执行' in lp['detail']
-    assert boss['title']=='BOSS 岗位读取或绑定等待超时' and '没有执行器时，再点一次刷新或绑定会带起执行。' in boss['detail']
+    assert boss['title']=='BOSS 岗位读取或绑定等待超时' and '没有执行器时，点“继续处理”会带起执行。' in boss['detail']
 
 
 def test_rehearsal_errand_todos_name_the_rehearsal(tmp_path,monkeypatch):

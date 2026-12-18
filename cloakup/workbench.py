@@ -1399,6 +1399,11 @@ class Workbench:
             # 11-28 第三批 F：到点的规划自动重试各开一个任务，不在看护循环里等待。
             try:self.planning.resume_due()
             except Exception:logging.getLogger('cloakup').exception('规划自动重试调度出错')
+            # 12-18 管理员：只因本小时页面预算没开始的浏览器代办，到点由系统接着做（有上限，browser_errands.resume_due）。
+            try:
+                from .browser_errands import resume_due as errands_resume_due
+                await errands_resume_due(self)
+            except Exception:logging.getLogger('cloakup').exception('浏览器代办到点续做出错')
             try:
                 self.attention.reconcile(list(self.jobs.values()),self.cases.list())
                 from .task_notifications import tick
