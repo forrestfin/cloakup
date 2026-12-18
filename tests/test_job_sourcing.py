@@ -156,8 +156,10 @@ def test_greeting_alternates_are_checked_and_stay_local_12_09(jobs):
  lab,m,t,a,b=jobs
  case={'job':{'label':'研发岗位'},'desired_greeting':'您好，方便聊聊吗'}
  assert js.checked_alternates([' 看到您的经历，想和您聊聊 ','看到您的经历，想和您聊聊','您好，方便聊聊吗'],case)==['看到您的经历，想和您聊聊']
- for bad,match in [('x','列表'),(['a','b','c'],'最多 2 句'),([''],'1 至 100 字'),(['字'*101],'1 至 100 字'),([1],'文字'),(['加我微信 abc12345 聊'],'联系方式')]:
+ for bad,match in [('x','列表'),(['a','b','c'],'最多 2 句'),([''],'1 至 100 字'),(['字'*101],'1 至 100 字'),([1],'文字')]:
   with pytest.raises(ValueError,match=match):js.checked_alternates(bad,case)
+ # 12-18 与线上口径一致：首聊招呼语不做联系方式拦截，备用句可以带网址。
+ assert js.checked_alternates(['详情见 www.example-site.com 方便聊聊吗'],case)==['详情见 www.example-site.com 方便聊聊吗']
  assert js.ALTERNATES in js.LOCAL_KEYS and js.KEPT==(js.PRESET,js.ALTERNATES)
  assert js.greeting_choices({**case,'job_sourcing':{js.ALTERNATES:['甲','乙']},js.UNAVAILABLE:['乙']})==['您好，方便聊聊吗','甲']
  assert js.greeting_choices(case)==['您好，方便聊聊吗'] and js.greeting_choices({'job':{'label':'x'}})==[]

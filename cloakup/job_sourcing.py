@@ -40,8 +40,7 @@ def checked_must_haves(items):
  return result
 
 def checked_alternates(items,case):
- """备用招呼语：最多 ALTERNATES_MAX 句、每句 1 至 100 字、不含联系方式；去掉重复的和与主句相同的。"""
- from .contact_filter import find
+ """备用招呼语：最多 ALTERNATES_MAX 句、每句 1 至 100 字；去掉重复的和与主句相同的。12-18 与线上口径一致：首聊招呼语不做联系方式拦截（可以带网址）。"""
  if not isinstance(items,list):raise ValueError('备用招呼语需为列表')
  main=str(case.get('desired_greeting') or '').strip();result=[]
  for item in items:
@@ -49,7 +48,6 @@ def checked_alternates(items,case):
   text=item.strip()
   if not 1<=len(text)<=100:raise ValueError('每句备用招呼语为 1 至 100 字')
   text=render(text,case)  # 与主句同一套校验：只认 {{岗位名称}}，并代入岗位名
-  if find(text):raise ValueError('备用招呼语里不能有联系方式（网址、微信、微博、邮箱、电话）')
   if text!=main and text not in result:result.append(text)
  if len(result)>ALTERNATES_MAX:raise ValueError(f'备用招呼语最多 {ALTERNATES_MAX} 句')
  return result

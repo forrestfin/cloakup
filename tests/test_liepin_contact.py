@@ -784,10 +784,11 @@ async def test_adopts_checked_one_even_when_the_record_text_appears_twice_issue1
     assert out['greeting_adopted'] == G_OTHER and page.sent == (JOB_B['title'], G_OTHER)
 
 
-async def test_checked_greeting_with_contact_details_is_never_adopted_issue1_12_11(page):
+async def test_checked_greeting_with_a_url_is_adopted_like_production_12_18(page):
+    # 12-11 issue #1 起含联系方式的选中句不照用；12-18 与线上口径一致：平台预存的打招呼语照原文使用，带网址的照常发送。
     page.dialog(greetings=[G_URL, G_OTHER], checked=0)
-    with pytest.raises(ContactSetupMismatch) as e:await contact(page)
-    assert e.value.kind == 'greeting' and '立即开聊' not in page.clicked and page.sent is None and page.clicked[-1] == '弹窗×'
+    out = await contact(page)
+    assert lc._norm(out['greeting_adopted']) == lc._norm(G_URL) and page.sent == (JOB_B['title'], G_URL)  # 照用的原文按页面读到的记（去掉空白）
 
 
 async def test_an_alternate_greeting_is_never_replaced_by_the_checked_one_issue1_12_11(page):
