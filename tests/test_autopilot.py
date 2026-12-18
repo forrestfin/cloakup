@@ -214,26 +214,25 @@ async def test_manual_phase_hands_out_one_at_a_time_up_to_the_daily_count(liepin
     assert await env.contact() == 'handed_to_admin' and env.seen.profiles == ['res0000', 'res0001']
 
 
-async def test_greeting_with_contact_info_is_refused(liepin_env):
-    from cloakup import daily_report
+async def test_greeting_with_contact_info_is_not_refused_12_18(liepin_env):
+    # 12-18 与线上机器验证通过的口径一致：首聊招呼语按平台预存原文选用，不做联系方式拦截（带网址的岗位招呼语照常发送）。
     from cloakup.attention import AttentionStore
-    # 岗位的首聊话术存在寻访配置里（job_sourcing.greeting），读岗位时写到 desired_greeting。
     env = liepin_env;case = env.case();case['job_sourcing']['greeting'] = '您好，详情见 www.example-site.com 方便聊聊吗';env.store.save(case)
     assert 'example-site' in env.case()['desired_greeting']
-    job = env_job()
-    assert await ap.first_contact(env.m, job, env.session, env.case()) == 'blocked'
-    # 不进找人页、不建消息记录；这个岗位今天的首聊放下。
-    assert env.seen.lists == 0 and all(not p['outbox'] for p in env.case()['candidates'].values()) and env.seen.built == 0
-    assert job['outreach_exhausted'] == {ap.day_key(): [env.case_id]} and env.case()['first_contact_hold']['kind'] == 'greeting_contact'
-    [event] = [e for e in env.seen.events if '联系方式' in e]
-    assert 'example-site' not in event and '网址' in event and daily_report._classify({'kind': 'step', 'message': event}) == ('contact_blocked', 'manual')
-    s = AttentionStore(env.db)
-    [todo] = [t for t in s.reconcile([], [env.case()]) if t['kind'] == 'liepin_greeting_contact']
-    assert todo['status'] == 'pending' and 'example-site' not in todo['detail'] and 'example-site' not in todo['title'] and '网址' in todo['detail'] and '测试职位A' in todo['detail']
-    # 岗位记录改好：待办自动关闭；下一次核对通过后清掉记录，照常交给管理员。
-    case = env.case();case['job_sourcing']['greeting'] = GREETING;env.store.save(case)
-    assert [t['status'] for t in s.reconcile([], [env.case()]) if t['kind'] == 'liepin_greeting_contact'] == ['resolved']
     assert await env.contact() == 'handed_to_admin' and 'first_contact_hold' not in env.case()
+    assert not [e for e in env.seen.events if '联系方式' in e]
+    assert not [t for t in AttentionStore(env.db).reconcile([], [env.case()]) if t['kind'] == 'liepin_greeting_contact']
+
+
+async def test_an_old_greeting_contact_hold_is_cleared_12_18(liepin_env):
+    # 以前因话术含联系方式留下的记录：下一次首聊时清掉，岗位照常首聊，对应的待办随之关闭。
+    from cloakup.attention import AttentionStore
+    env = liepin_env;case = env.case();case['job_sourcing']['greeting'] = '您好，详情见 www.example-site.com 方便聊聊吗'
+    case['first_contact_hold'] = {'kind': 'greeting_contact', 'categories': ['url'], 'at': 1};env.store.save(case)
+    s = AttentionStore(env.db)
+    assert [t['status'] for t in s.reconcile([], [env.case()]) if t['kind'] == 'liepin_greeting_contact'] == ['pending']
+    assert await env.contact() == 'handed_to_admin' and 'first_contact_hold' not in env.case()
+    assert [t['status'] for t in s.reconcile([], [env.case()]) if t['kind'] == 'liepin_greeting_contact'] == ['resolved']
 
 
 @pytest.mark.parametrize('step,kind,word', [('contact_once', 'greeting', '打招呼语'), ('contact_once', 'job', '职位'), ('contact_once', 'verify', '复核'), ('prepare', 'job', '职位')])

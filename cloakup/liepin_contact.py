@@ -326,19 +326,19 @@ class LiepinContact:
     async def _select_greeting(self, page, index, proof):
         """选打招呼语：(1) 恰好一条与岗位记录全等：选它（已选中就不点），返回 'kept'／'clicked'；
         (2) 12-11 issue #1（管理员决定，按猎聘“按职位设置优先，否则用选中的通用打招呼语”）：找不到全等且唯一的一条、要发的是主招呼语、
-        弹窗里恰好一条被选中、可见、非空、不含联系方式：不点、照用这一句，原文记在 proof['adopted']，返回 'adopted'；(3) 其余抛 greeting。"""
+        弹窗里恰好一条被选中、可见、非空：不点、照用这一句，原文记在 proof['adopted']，返回 'adopted'；(3) 其余抛 greeting。
+        12-18 与线上口径一致：平台预存的打招呼语照原文使用，不再因含联系方式（如网址）而不用。"""
         radios = [r if isinstance(r, dict) else {} for r in (await self._dialog(page, index, proof)).get('radios') or []]
         hit = [i for i, r in enumerate(radios) if r.get('visible') and r.get('match')]
         if len(hit) != 1:
-            from .contact_filter import find
             checked = [r for r in radios if r.get('checked')];shown = [i for i, r in enumerate(radios) if r.get('visible')]
-            clean = lambda t: isinstance(t, str) and bool(_norm(t)) and not find(t)
+            clean = lambda t: isinstance(t, str) and bool(_norm(t))
             text = checked[0].get('text') if len(checked) == 1 and checked[0].get('visible') else None
             if self.adoptable and clean(text):
                 proof['adopted'] = text
                 log('action', type='liepin_contact', step='greeting_adopted', matched=len(hit))
                 return 'adopted'
-            # 12-18 issue #17：只记个数和是非（打招呼语原文可能带称呼等页面文字，不进日志），区分“没有全等的一条”“选中不止一条／没有选中”“是备用招呼语”“含联系方式”。
+            # 12-18 issue #17：只记个数和是非（打招呼语原文可能带称呼等页面文字，不进日志），区分“没有全等的一条”“选中不止一条／没有选中”“是备用招呼语”“选中的是空白”。
             log('state', type='liepin_contact', step='greeting_mismatch', options=len(radios), visible=len(shown), matched=len(hit), checked=len(checked),
                 adoptable=self.adoptable, checked_clean=clean(text) if text is not None else None)
             raise ContactSetupMismatch('greeting')

@@ -1684,16 +1684,11 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
         return render_greeting(case['desired_greeting'],case) if case.get('desired_greeting') else case.get('platform_greeting_text')
 
     def greeting_refused(text):
-        """设计 4.1 第 2 步：岗位的招呼语里有联系方式就不开聊。不建消息记录，放下这个岗位当天的首聊，待办只写类别、不写原文；之后核对通过就清掉记录。"""
-        from .contact_filter import find,LABELS
-        hits=find(text or '') if P.contact_filter else []
-        if not hits:
-            if (store.load(case['id']).get('first_contact_hold') or {}).get('kind')=='greeting_contact':hold(None)
-            return False
-        hold({'kind':'greeting_contact','categories':hits});park('greeting_contact')
-        log('state',type='first_contact_refused',case_id=case['id'],actor='executor',reason='greeting_contact',categories=hits,platform=P.platform)
-        manager.event(job,'step',f'岗位「{case["job"]["label"]}」的{GREETING_CONTACT}（{"、".join(LABELS[k] for k in hits)}）：{P.label}首聊没有开聊、没有建发送记录；今天放下这个岗位的首聊，已生成待办，岗位话术改好后自动继续')
-        return True
+        """设计 4.1 第 2 步原为“岗位的招呼语里有联系方式就不开聊”。12-18 与线上机器验证通过的口径一致：首聊招呼语按平台预存原文核对、选用，
+        不做联系方式拦截（带网址的岗位招呼语照常发送）。这里只清掉以前留下的 greeting_contact 记录（它对应的待办随之关闭），不再拦。
+        候选人对话里模型写的回复仍照 P.contact_filter 拦联系方式（send_reply），不在此列。"""
+        if (store.load(case['id']).get('first_contact_hold') or {}).get('kind')=='greeting_contact':hold(None)
+        return False
 
     async def not_sent(exc,mid,cid):
         """猎聘开聊页面动作确定没发出的三种结果（已沟通过、弹窗与岗位记录对不上、点击前详情页变了）：占过发送就释放占位，不记回执不明。
