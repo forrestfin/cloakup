@@ -153,6 +153,17 @@ def _cover_is(info, name):
     return all(c in classes for c in selector(name).replace('.', ' ').split())
 
 
+# 12-18 issue #19：盖住目标的是 antd 的加载转圈遮罩（ant-spin、ant-spin-spinning、ant-spin-blur、ant-spin-dot…，类名前缀可换）：Esc 收不掉，要等加载完。
+_LOADING_CLASS = re.compile(r'(^|-)spin(-[\w-]+)?$')
+# 等加载遮罩消失最多读几次（每次之间随机停 1–2.5 秒，只读不点，不计页面操作）；还盖着就照旧按 Esc、跳过或报出。
+LOADING_COVER_READS = 8
+
+
+def _cover_is_loading(info):
+    """盖住目标的元素是不是结果区的加载转圈遮罩（只比界面类名）。"""
+    return any(_LOADING_CLASS.search(c) for c in str(info.get('cover') or '').split())
+
+
 class _Covered(SourcingError):
     """12-01 现场：要点的条件被页面上别的浮层（联想下拉、历史搜索条件、帮助面板）盖住。按一次 Esc 仍盖住就跳过这一项条件，不在遮挡下硬点。"""
     error_level = 'item';error_code = 'covered'
@@ -221,6 +232,14 @@ async def _click(session, page, path, chain, *, kind='click', expect_row=None, r
         # 12-01 第九批现场：页面往下滚过后，吸顶的搜索栏压在结果工具栏上；往上滚一点再看（滚动照常计数）。
         await session._act('scroll', lambda: page.mouse.wheel(0, -STICKY_SCROLL));await _pause(.6, .3, 1.8)
         loc, info = await _resolve(page, path, chain, expect_row, **kw)
+    if info.get('covered') and _cover_is_loading(info):
+        # 12-18 issue #19：点“搜索”时结果区还在转圈，加载遮罩盖住按钮；按 Esc 收不掉，原来每批都在这里放弃。只读等它消失，有上限。
+        log('state', type='liepin_search', step='loading_cover_wait', target=chain[-1][0])
+        for _ in range(LOADING_COVER_READS):
+            await _pause(1.0, .5, 2.5)
+            loc, info = await _resolve(page, path, chain, expect_row, **kw)
+            if not (info.get('covered') and _cover_is_loading(info)):break
+        log('state', type='liepin_search', step='loading_cover_done', target=chain[-1][0], cleared=not info.get('covered'))
     if info.get('covered'):
         # 12-01 第七批现场：关键词下方的帮助面板盖住了职位名称的范围下拉，点击 15 秒超时、整批失败。先按 Esc 收一次再看。
         await session._act('key', lambda: page.keyboard.press('Escape'));await _pause(.5, .2, 1.5)

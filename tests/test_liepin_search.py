@@ -939,3 +939,45 @@ async def test_unreadable_side_tab_keeps_the_pause_and_is_not_swept_12_13(plans,
         return None
     monkeypatch.setattr(ls, '_guard_state', closing)
     assert await ap._chat_guard(s) is None and await ls.sweep(s) == 0 and s.context.pages == [chat]
+
+
+# 12-18 issue #19：点“搜索”时结果区的加载转圈遮罩（ant-spin ant-spin-spinning）盖住按钮。Esc 收不掉，原来每批都在这里放弃。
+# 现在盖住的是加载遮罩时只读等它消失（有上限）再点；等不到就照旧按 Esc、报出，不在遮挡下硬点。
+def _loading_over_submit(s, reads):
+    real = s.navigate
+    async def navigate(url):
+        await real(url)
+        if url != ls.SEARCH_URL:return
+        page = s.page;page.cover, page.cover_escapes, page.cover_by = {'search-btn'}, False, 'ant-spin ant-spin-spinning'
+        left = {'n': reads};inner = page._stealth_world.evaluate
+        async def evaluate(expr):
+            value = await inner(expr)
+            if page.cover and isinstance(value, dict) and value.get('covered') and left['n'] is not None:
+                left['n'] -= 1
+                if left['n'] <= 0:page.cover = set()  # 加载完，遮罩消失
+            return value
+        page._stealth_world.evaluate = evaluate
+    s.navigate = navigate
+
+
+async def test_loading_spinner_over_search_is_waited_out_issue19_12_18(plans, monkeypatch):
+    seen = []
+    monkeypatch.setattr(ls, 'log', lambda _category, **kw: seen.append(kw))
+    s = Session();_loading_over_submit(s, 3)
+    await ls.open_list(s, CASE)
+    assert '搜索' in clicked_texts(s) and s._liepin_search['searches'][0]['total'] == 128
+    steps = [k.get('step') for k in seen if k.get('type') == 'liepin_search']
+    assert 'loading_cover_wait' in steps and 'target_covered' not in steps
+    assert {'type': 'liepin_search', 'step': 'loading_cover_done', 'target': 'search.submit', 'cleared': True} in seen
+
+
+async def test_loading_spinner_that_never_clears_is_not_clicked_through_issue19_12_18(plans):
+    s = Session();_loading_over_submit(s, None)
+    with pytest.raises(SourcingError) as e:await ls.open_list(s, CASE)
+    assert e.value.error_code == 'covered' and '搜索' not in clicked_texts(s) and 'Escape' in s.context.keys
+
+
+@pytest.mark.parametrize('cover, loading', [('ant-spin ant-spin-spinning', True), ('ant-spin-container ant-spin-blur', True), ('ant-teno-spin-dot-item', True),
+                                            ('help-child', False), ('suck-top-box', False), ('spinner-like-name', False), (None, False)])
+def test_loading_cover_is_told_by_class_name_issue19_12_18(cover, loading):
+    assert ls._cover_is_loading({'cover': cover}) is loading
