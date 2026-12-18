@@ -99,10 +99,19 @@ _BASE_JS = inject(r'''const norm=s=>String(s||'').replace(/[\s​-‏⁠-⁤﻿�
  const kindOf=e=>{const t=titleOf(e);return t===T?'contact':(t.startsWith(HEAD)&&t.indexOf(PART,HEAD.length+1)>0?'recommend':'other')};''').replace('__TITLE__', json.dumps(DIALOG_TITLE, ensure_ascii=False)).replace(
     '__PART__', json.dumps(RECOMMEND_TITLE_PART, ensure_ascii=False)).replace('__HEAD__', json.dumps(RECOMMEND_TITLE_HEAD, ensure_ascii=False)).replace('__MAX__', str(TITLE_MAX))
 # 职位是不是岗位绑定的那个：id——元素或其后代的某个属性值里带着绑定的职位标识（整段，不是更长一串的一部分）；title——第一段文字、title 属性或整段文字与绑定的职位名全等。
+# 12-18 issue #17：真实下拉选项是“截断职位名...公司经验薪资城市”的拼接串，且不带职位标识（span.job-comp 的 title 属性也是截断名加省略号）。
+# 职位名全等认不出时，再认“截断前缀”：某段文字（叶子文字、title 属性或整段文字，NFKC 规整后）在第一个省略号（...／…／⋯）前的部分是绑定职位名的真前缀，
+# 且不短于 4 个字、并且不短于 8 个字或职位名的 40%。前缀同样要在下拉里唯一（_pick_job），两个职位截断成同一前缀时不选、不发。
 _JOB_JS = r'''const ID=id?new RegExp('(^|[^0-9A-Za-z_-])'+id+'($|[^0-9A-Za-z_-])'):null;
  const attrs=n=>[n].concat(Array.from(n.querySelectorAll('*'))).flatMap(x=>x.getAttributeNames().map(a=>{const v=String(x.getAttribute(a)||'');try{return decodeURIComponent(v)}catch(_){return v}}));
- const leaf=n=>{const k=Array.from(n.querySelectorAll('*')).filter(x=>!Array.from(x.children).some(c=>c.nodeType===1)&&norm(x.innerText));return norm(k.length?k[0].innerText:n.innerText)};
- const jobOf=n=>({id:!!ID&&attrs(n).some(v=>ID.test(v)),title:leaf(n)===title||norm(n.getAttribute('title'))===title||norm(n.innerText)===title});'''
+ const isLeaf=x=>!Array.from(x.children).some(c=>c.nodeType===1);
+ const leaf=n=>{const k=Array.from(n.querySelectorAll('*')).filter(x=>isLeaf(x)&&norm(x.innerText));return norm(k.length?k[0].innerText:n.innerText)};
+ const wide=s=>norm(s).normalize('NFKC');const T2=wide(title);
+ const cut=s=>{const m=s.match(/\.{2,}|…|⋯/);return m&&m.index>0?s.slice(0,m.index):''};
+ const near=p=>!!p&&!!T2&&p.length<T2.length&&p.length>=4&&(p.length>=8||p.length>=T2.length*0.4)&&T2.startsWith(p);
+ const texts=n=>[n].concat(Array.from(n.querySelectorAll('*'))).flatMap(x=>[x.getAttribute('title'),x===n||isLeaf(x)?x.innerText:null]).filter(v=>v!=null).map(wide).filter(Boolean);
+ const jobOf=n=>{const exact=leaf(n)===title||norm(n.getAttribute('title'))===title||norm(n.innerText)===title;const prefix=!exact&&texts(n).some(s=>near(cut(s)));
+  return {id:!!ID&&attrs(n).some(v=>ID.test(v)),title:exact||prefix,prefix}};'''
 # 详情页当前的样子：最外层可见弹窗各是哪一种（只回种类，不回标题文字）、里面有几个可见的 ×；开聊按钮的文字；有没有已发送提示。
 _SHAPE = inject(r'''(()=>{''' + _BASE_JS + r'''
  const dialogs=top().map(([e,i])=>({index:i,kind:kindOf(e),closes:Array.from(e.querySelectorAll('@@contact.close@@')).filter(vis).length}));
@@ -116,7 +125,8 @@ STATE_JS = _SHAPE.replace('__GUARD__', ',guard:' + liepin_chat.RECOVERY_GUARD_JS
 # 12-03 按真实弹窗：选中看 li-select-active（旧的 antd 单选写法一并认），文字取 p.lang-text（没有就取整项）。
 DIALOG_JS = inject(r'''((i,id,title,greet)=>{''' + _BASE_JS + _JOB_JS + r'''
  const e=document.querySelectorAll(DLG)[i];if(!e||!vis(e)||kindOf(e)!=='contact')return {open:false};
- const on=x=>/(^|\s)(li-select-active|[\w-]*radio-wrapper-checked)(\s|$)/.test(x.getAttribute('class')||'')||Array.from(x.querySelectorAll('input[type="radio"]')).some(r=>r.checked===true);
+ const on=x=>/(^|\s)(li-select-active|[\w-]*radio-wrapper-checked)(\s|$)/.test(x.getAttribute('class')||'')||Array.from(x.querySelectorAll('input[type="radio"]')).some(r=>r.checked===true)
+  ||['aria-checked','aria-selected'].some(a=>x.getAttribute(a)==='true')||!!x.querySelector('.select-circle-wrap-active');
  const said=x=>norm((x.querySelector('.lang-text')||x).innerText);
  const sel=Array.from(e.querySelectorAll('@@contact.job_select@@')).filter(vis);const cur=sel.length===1?Array.from(sel[0].querySelectorAll('@@contact.job_value@@')).filter(vis):[];
  return {open:true,selects:sel.length,job:cur.length===1?jobOf(cur[0]):null,
@@ -287,7 +297,9 @@ class LiepinContact:
 
     async def _select_job(self, page, index, proof):
         info = await self._dialog(page, index, proof)
-        if not info.get('open') or info.get('selects') != 1:raise ContactSetupMismatch('job')
+        if not info.get('open') or info.get('selects') != 1:
+            log('state', type='liepin_contact', step='job_mismatch', open=bool(info.get('open')), selects=info.get('selects'))
+            raise ContactSetupMismatch('job')
         # fix round 1：弹窗打开时已经填着职位（视频里默认是空的，但那是别的账号）：只有当前显示的职位带着绑定的职位标识才不动它；
         # 只是职位名全等不算数（平台上可以有两个同名职位），照样打开下拉、按 _pick_job 的规则选一次。
         if (info.get('job') or {}).get('id') is True:return 'kept', False
@@ -297,7 +309,9 @@ class LiepinContact:
         read = _call(OPTIONS_JS, proof['job_id'], _norm(proof['job_title']))
         options = await _until(page, RESUME_PATH, read, lambda v: isinstance(v, list) and any(isinstance(o, dict) and o.get('visible') for o in v), reads=OPTION_READS)
         pick, by, unique = _pick_job(options)
-        if pick is None:raise ContactSetupMismatch('job')
+        if pick is None:
+            log('state', type='liepin_contact', step='job_mismatch', **_job_counts(options))
+            raise ContactSetupMismatch('job')
         async def same():
             await self._still_dialog(page, index)
             if _pick_job(await _read(page, RESUME_PATH, read)) != (pick, by, unique):raise _item('开聊职位的下拉选项已经变了，未点击')
@@ -313,12 +327,17 @@ class LiepinContact:
         hit = [i for i, r in enumerate(radios) if r.get('visible') and r.get('match')]
         if len(hit) != 1:
             from .contact_filter import find
-            checked = [r for r in radios if r.get('checked')]
+            checked = [r for r in radios if r.get('checked')];shown = [i for i, r in enumerate(radios) if r.get('visible')]
+            clean = lambda t: isinstance(t, str) and bool(_norm(t)) and not find(t)
             text = checked[0].get('text') if len(checked) == 1 and checked[0].get('visible') else None
-            if not (self.adoptable and isinstance(text, str) and _norm(text) and not find(text)):raise ContactSetupMismatch('greeting')
-            proof['adopted'] = text
-            log('action', type='liepin_contact', step='greeting_adopted', matched=len(hit))
-            return 'adopted'
+            if self.adoptable and clean(text):
+                proof['adopted'] = text
+                log('action', type='liepin_contact', step='greeting_adopted', matched=len(hit))
+                return 'adopted'
+            # 12-18 issue #17：只记个数和是非（打招呼语原文可能带称呼等页面文字，不进日志），区分“没有全等的一条”“选中不止一条／没有选中”“是备用招呼语”“含联系方式”。
+            log('state', type='liepin_contact', step='greeting_mismatch', options=len(radios), visible=len(shown), matched=len(hit), checked=len(checked),
+                adoptable=self.adoptable, checked_clean=clean(text) if text is not None else None)
+            raise ContactSetupMismatch('greeting')
         if [i for i, r in enumerate(radios) if r.get('checked')] == hit:return 'kept'
         await _click(self.s, page, RESUME_PATH, [('areas.dialogs', index), ('contact.greeting', hit[0])], rules=GREETING_RULES, expect_text=_norm(proof['greeting']),
                      confirm=lambda: self._still_dialog(page, index))
@@ -419,8 +438,15 @@ def _pick_job(options):
     ids = [i for i, o in enumerate(items) if o.get('visible') and o.get('id') is True]
     titles = [i for i, o in enumerate(items) if o.get('visible') and o.get('title') is True]
     if len(ids) == 1 and (not titles or ids[0] in titles):return ids[0], 'id', titles == ids
-    if not ids and len(titles) == 1:return titles[0], 'title', True
+    if not ids and len(titles) == 1:return titles[0], 'prefix' if items[titles[0]].get('prefix') is True else 'title', True
     return None, None, False
+
+
+def _job_counts(options):
+    """只记个数（不记页面文字）：可见选项、带标识的、职位名全等的、只按截断前缀认出的。区分“职位对不上”的具体原因用。"""
+    items = [o for o in options if isinstance(o, dict) and o.get('visible')] if isinstance(options, list) else []
+    return {'options': len(items), 'id': sum(1 for o in items if o.get('id') is True), 'title': sum(1 for o in items if o.get('title') is True and o.get('prefix') is not True),
+            'prefix': sum(1 for o in items if o.get('prefix') is True)}
 
 
 def todo_key(case_id, candidate_id, message_id):return 'liepin_first_contact:' + case_id + ':' + candidate_id + ':' + message_id
