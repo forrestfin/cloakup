@@ -856,3 +856,27 @@ async def test_checked_greeting_is_recognised_by_its_circle_mark_issue17_12_18()
     page.html = lambda: real().replace('li-item li-select-new li-select-active', 'li-item li-select-new')
     out = await contact(page)
     assert out['greeting_adopted'] == G_OTHER and page.sent == (JOB_B['title'], G_OTHER)
+
+
+# 12-18 issue #13：绑定时存下的职位名本身是截断名（带省略号），下拉显示完整名，或也被截断（长短不一）。反过来按截断前缀认，仍要唯一。
+BOUND_CUT = {'id': '12345678', 'title': '测试职位B高级研发...'}
+
+
+@pytest.mark.parametrize('shown', [JOB_LONG['title'], '测试职位B高级研发工程...', '测试职位B高级研发…'])
+async def test_truncated_bound_title_matches_the_full_or_truncated_option_issue13_12_18(shown):
+    page = Page(jobs=[JOB_A, {'id': '12345678', 'title': shown}], greetings=[G_OTHER, G_BOUND])
+    out = await contact(page, job=BOUND_CUT)
+    assert out['click_completed'] and page.clicked[:3] == ['立即沟通', '开聊职位', shown] and page.sent == (shown, G_BOUND)
+
+
+async def test_truncated_bound_title_with_two_options_sharing_it_sends_nothing_issue13_12_18():
+    page = Page(jobs=[JOB_LONG, {'id': '87654321', 'title': '测试职位B高级研发主管'}])
+    with pytest.raises(ContactSetupMismatch) as e:await contact(page, job=BOUND_CUT)
+    assert e.value.kind == 'job' and page.clicked == ['立即沟通', '开聊职位', '弹窗×'] and page.sent is None
+
+
+@pytest.mark.parametrize('bound', ['测试...', '测试职位C高级研发...'])
+async def test_short_or_foreign_truncated_bound_title_is_not_matched_issue13_12_18(bound):
+    page = Page(jobs=[JOB_A, JOB_LONG])
+    with pytest.raises(ContactSetupMismatch) as e:await contact(page, job={'id': '12345678', 'title': bound})
+    assert e.value.kind == 'job' and page.sent is None

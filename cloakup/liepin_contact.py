@@ -102,15 +102,19 @@ _BASE_JS = inject(r'''const norm=s=>String(s||'').replace(/[\s​-‏⁠-⁤﻿�
 # 12-18 issue #17：真实下拉选项是“截断职位名...公司经验薪资城市”的拼接串，且不带职位标识（span.job-comp 的 title 属性也是截断名加省略号）。
 # 职位名全等认不出时，再认“截断前缀”：某段文字（叶子文字、title 属性或整段文字，NFKC 规整后）在第一个省略号（...／…／⋯）前的部分是绑定职位名的真前缀，
 # 且不短于 4 个字、并且不短于 8 个字或职位名的 40%。前缀同样要在下拉里唯一（_pick_job），两个职位截断成同一前缀时不选、不发。
+# 12-18 issue #13：反过来也认——绑定时从职位列表读到的职位名本身就带省略号（存的是截断名），下拉显示完整名：
+# 绑定名省略号前的部分（不短于 4 个字）是某段文字的真前缀就算这一项。同样要求唯一。
 _JOB_JS = r'''const ID=id?new RegExp('(^|[^0-9A-Za-z_-])'+id+'($|[^0-9A-Za-z_-])'):null;
  const attrs=n=>[n].concat(Array.from(n.querySelectorAll('*'))).flatMap(x=>x.getAttributeNames().map(a=>{const v=String(x.getAttribute(a)||'');try{return decodeURIComponent(v)}catch(_){return v}}));
  const isLeaf=x=>!Array.from(x.children).some(c=>c.nodeType===1);
  const leaf=n=>{const k=Array.from(n.querySelectorAll('*')).filter(x=>isLeaf(x)&&norm(x.innerText));return norm(k.length?k[0].innerText:n.innerText)};
  const wide=s=>norm(s).normalize('NFKC');const T2=wide(title);
  const cut=s=>{const m=s.match(/\.{2,}|…|⋯/);return m&&m.index>0?s.slice(0,m.index):''};
- const near=p=>!!p&&!!T2&&p.length<T2.length&&p.length>=4&&(p.length>=8||p.length>=T2.length*0.4)&&T2.startsWith(p);
+ const B=cut(T2),L=B||T2;
+ const near=p=>!!p&&!!L&&p.length<L.length&&p.length>=4&&(p.length>=8||p.length>=L.length*0.4)&&L.startsWith(p);
+ const back=s=>!!B&&B.length>=4&&s.length>B.length&&s.startsWith(B);
  const texts=n=>[n].concat(Array.from(n.querySelectorAll('*'))).flatMap(x=>[x.getAttribute('title'),x===n||isLeaf(x)?x.innerText:null]).filter(v=>v!=null).map(wide).filter(Boolean);
- const jobOf=n=>{const exact=leaf(n)===title||norm(n.getAttribute('title'))===title||norm(n.innerText)===title;const prefix=!exact&&texts(n).some(s=>near(cut(s)));
+ const jobOf=n=>{const exact=leaf(n)===title||norm(n.getAttribute('title'))===title||norm(n.innerText)===title;const prefix=!exact&&texts(n).some(s=>near(cut(s))||back(s));
   return {id:!!ID&&attrs(n).some(v=>ID.test(v)),title:exact||prefix,prefix}};'''
 # 详情页当前的样子：最外层可见弹窗各是哪一种（只回种类，不回标题文字）、里面有几个可见的 ×；开聊按钮的文字；有没有已发送提示。
 _SHAPE = inject(r'''(()=>{''' + _BASE_JS + r'''
