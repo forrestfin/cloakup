@@ -24,7 +24,8 @@ from . import boss_jobs
 from .boss_recommend import JOB_ID
 from .logbook import log
 from .sourcing import SourcingError
-from .account_execution import ACTION_HEADROOM, NAVIGATE_HEADROOM, ActionBudgetExhausted, _env_kw
+from .account_execution import ACTION_HEADROOM, NAVIGATE_HEADROOM, ActionBudgetExhausted, _budget_clock, _env_kw
+from .pacing import jitter
 
 KIND = 'browser_errand'
 LIST = 'boss_job_list'
@@ -66,6 +67,11 @@ def direct_binds(platform):
 RUN_ACTIVE = {'queued', 'running', 'pausing', 'paused', 'waiting', 'compiling', 'cancelling', 'closing'}
 DRAFT = '沟通页有未发送的草稿，未离开页面；请管理员在执行浏览器处理草稿后重试'
 INTERRUPTED = '上次执行被中断（服务重启或运行已结束），未完成；可在岗位导入页重试'
+# 12-18 管理员：只因本小时页面预算（含整页跳转余量）没开始的代办，到预算恢复时刻再随机晚一点（jitter，不准点），本平台空闲时由系统接着做；
+# 每条最多 AUTO_RESUME_MAX 次，用完交还管理员（排队提示写明）。今天的预算用完不自动接着做（第二天零点打开网站不像人），只写明几点后可以处理。
+AUTO_RESUME_DELAY = 180
+AUTO_RESUME_MAX = 3
+AUTO_RESUME_GAVE_UP = '已到点自动接着做 {n} 次，页面预算仍不够，未操作网站；请在岗位导入页点“继续处理”'
 
 
 def latest(db, platform='boss'):
@@ -162,7 +168,8 @@ def view(manager, task_id=None, platform='boss'):
                      'in_task': bool(task_id) and task_id in tasks, 'other_task': any(t != task_id for t in tasks), 'binding': bool(eid) and eid in binding,
                      'bindable': bool(eid and item.get('recommendable') and not case and eid not in binding)})
     recent = sorted((r for r in db.list(KIND) if platform_of(r) == platform), key=lambda r: r['at'], reverse=True)[:10]
-    brief = lambda r: {**{k: r.get(k) for k in ('id', 'kind', 'title', 'encrypt_id', 'status', 'error', 'at', 'finished_at')}, **({'waiting': r['waiting']['reason']} if r.get('waiting') and r['status'] == 'pending' else {})}
+    brief = lambda r: {**{k: r.get(k) for k in ('id', 'kind', 'title', 'encrypt_id', 'status', 'error', 'at', 'finished_at')},
+                       **({'waiting': r['waiting']['reason'], 'next_at': r['waiting'].get('next_at'), 'auto': bool(r['waiting'].get('auto'))} if r.get('waiting') and r['status'] == 'pending' else {})}
     result = {'read_at': doc.get('read_at'), 'truncated': bool(doc.get('truncated')), 'jobs': jobs, 'pending': [brief(r) for r in errands],
               'recent': [brief(r) for r in recent]}
     if platform != 'boss':
@@ -220,7 +227,7 @@ def _platform_hold(manager, platform):
     return None
 
 
-def _platform_blocker(manager, platform, session=None):
+def _platform_blocker(manager, platform, session=None, budget=True):
     """BOSS 以外平台直接起代办前（和运行开始后）的账号级闸：冷静期、执行时段上限、执行器休息（run_blocker，按平台），
     未确认的风险提示与页面问题暂停（_platform_hold），再看页面操作预算（含整页跳转余量）。返回给管理员看的原因，放行返回 None。"""
     gate = getattr(manager, 'run_blocker', None)
@@ -228,6 +235,7 @@ def _platform_blocker(manager, platform, session=None):
     if blocked:return blocked[1]
     held = _platform_hold(manager, platform)
     if held:return held
+    if not budget:return None
     short = budget_exhausted(manager, session, platform=platform)
     if not short:return None
     from .sourcing_platform import adapter_for
@@ -236,24 +244,103 @@ def _platform_blocker(manager, platform, session=None):
             ('今天' if short == 'day' else '本小时') + '的页面操作已达上限或剩下不到 ' + str(ACTION_HEADROOM) + ' 次'))
 
 
-def _wait(manager, records, reason, actor='admin'):
-    """代办没能开始：保持排队，记下原因与时间（界面显示）；开始执行时清掉。"""
+def _wait(manager, records, reason, actor='admin', next_at=None, auto=False):
+    """代办没能开始：保持排队，记下原因与时间（界面显示）；开始执行时清掉。
+    12-18：next_at 为最早能开始的时刻（界面显示），auto 表示到点由系统自动接着做（resume_due）。"""
     for record in records:
         current = manager.db.get(KIND, record['id'])
         if current['status'] != 'pending':continue
-        current['waiting'] = {'reason': reason[:300], 'at': time.time()}
+        current['waiting'] = {'reason': reason[:300], 'at': time.time(), 'next_at': next_at, 'auto': bool(auto)}
         manager.db.put(KIND, current['id'], current)
         log('state', type='browser_errand', step='waiting', errand_id=current['id'], kind=current['kind'], platform=platform_of(current), actor=actor, reason=reason[:200])
+
+
+def _clock(at, now=None):
+    """给管理员看的时刻（上海时间）：今天的只写时分，其他日子带日期。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    zone = ZoneInfo('Asia/Shanghai');when = datetime.fromtimestamp(at, zone);today = datetime.fromtimestamp(time.time() if now is None else now, zone)
+    return when.strftime('%H:%M') if when.date() == today.date() else f'{when.month}月{when.day}日 {when.strftime("%H:%M")}'
+
+
+def _shortfall_text(short):
+    return ('本小时的整页跳转（打开、刷新页面）已达上限或剩下不到 ' + str(NAVIGATE_HEADROOM) + ' 次' if short == 'navigate' else
+            ('今天' if short == 'day' else '本小时') + '的页面操作已达上限或剩下不到 ' + str(ACTION_HEADROOM) + ' 次')
+
+
+def _budget_wait(manager, platform, session=None, now=None, keep=()):
+    """12-18：页面预算不够做代办时返回 (原因, 最早开始时刻, 到点是否自动接着做)；够则 None。原因里写明几点、要不要再点。
+    keep 为已记下的续做时刻：落在这个整点之后的随机区间里就沿用，免得每点一次界面上的时刻就变一次。"""
+    short = budget_exhausted(manager, session, platform=platform) if session is None else budget_exhausted(manager, session)
+    if not short:return None
+    now = time.time() if now is None else now;_, _, hour_end, day_end = _budget_clock(now)
+    auto = short != 'day';kept = [k for k in keep if k and hour_end <= k <= hour_end + AUTO_RESUME_DELAY * 1.8]
+    at = (min(kept) if kept else hour_end + jitter(AUTO_RESUME_DELAY)) if auto else day_end
+    return _shortfall_text(short) + '，未操作网站；' + ('约 ' + _clock(at, now) + ' 系统自动接着做，不用再点' if auto else _clock(at, now) + ' 后可以处理，到时在岗位导入页点“继续处理”'), at, auto
+
+
+def _hold_for_budget(manager, platform, session=None, actor='admin'):
+    """预算不够：本平台排队中的代办都记下等待原因与时刻（不起运行、不碰页面），返回原因；够则 None。"""
+    queued = _queue(manager.db, platform)
+    wait = _budget_wait(manager, platform, session, keep=[(r.get('waiting') or {}).get('next_at') for r in queued if (r.get('waiting') or {}).get('auto')])
+    if not wait:return None
+    reason, at, auto = wait
+    _wait(manager, queued, reason, actor=actor, next_at=at, auto=auto)
+    return reason
+
+
+async def resume_due(manager, now=None):
+    """12-18 管理员：到点自动接着做。只看因本小时页面预算没开始（waiting.auto）、到了 next_at 的代办；本平台有浏览器运行时
+    （执行器在安全点做、代办运行在做）不另起；冷静期、其他浏览器操作照旧拦（_route）。到点预算仍不够就重新排到下一个整点；
+    每条最多 AUTO_RESUME_MAX 次，用完交还管理员。返回起了运行的平台。"""
+    now = time.time() if now is None else now;started = []
+    from .sourcing_platform import busy_on
+    platforms = []
+    for record in _queue(manager.db):
+        if platform_of(record) not in platforms:platforms.append(platform_of(record))
+    for platform in platforms:
+        records = _queue(manager.db, platform)
+        due = [r for r in records if (r.get('waiting') or {}).get('auto') and (r['waiting'].get('next_at') or 0) <= now]
+        if not due or busy_on(manager, platform):continue
+        spent = [r for r in due if r.get('auto_resumes', 0) >= AUTO_RESUME_MAX]
+        if spent:
+            n = max(r.get('auto_resumes', 0) for r in spent)
+            _wait(manager, records, AUTO_RESUME_GAVE_UP.format(n=n), actor='system')
+            log('state', type='browser_errand', step='auto_resume_exhausted', platform=platform, actor='system', reason='auto_resume_max', count=len(records))
+            continue
+        try:route = _route(manager, platform)
+        except ValueError as exc:
+            log('state', type='browser_errand', step='auto_resume_skipped', platform=platform, actor='system', reason=str(exc)[:200]);continue
+        if route != 'direct':continue
+        for record in due:
+            current = manager.db.get(KIND, record['id']);current['auto_resumes'] = current.get('auto_resumes', 0) + 1;manager.db.put(KIND, current['id'], current)
+        log('state', type='browser_errand', step='auto_resume', platform=platform, actor='system', reason='page_budget_recovered', count=len(records))
+        if _hold_for_budget(manager, platform, actor='system'):
+            if max(manager.db.get(KIND, r['id']).get('auto_resumes', 0) for r in due) >= AUTO_RESUME_MAX:
+                _wait(manager, records, AUTO_RESUME_GAVE_UP.format(n=AUTO_RESUME_MAX), actor='system')
+                log('state', type='browser_errand', step='auto_resume_exhausted', platform=platform, actor='system', reason='auto_resume_max', count=len(records))
+            continue
+        for record in records:
+            current = manager.db.get(KIND, record['id'])
+            if current['status'] == 'pending' and current.pop('waiting', None) is not None:manager.db.put(KIND, current['id'], current)
+        try:await _dispatch(manager, 'direct', records, platform)
+        except ValueError as exc:
+            log('state', type='browser_errand', step='auto_resume_skipped', platform=platform, actor='system', reason=str(exc)[:200]);continue
+        if any(manager.db.get(KIND, r['id']).get('waiting') for r in records):continue  # 被平台闸拦下（_dispatch 已写明原因）
+        started.append(platform)
+    return started
 
 
 async def _dispatch(manager, route, records, platform='boss'):
     if route != 'direct':return
     if platform != 'boss':
-        reason = _platform_blocker(manager, platform)
-        if reason:return _wait(manager, records, reason + '；代办保持排队，条件满足后再点一次刷新或绑定，或由运行中的账号执行器在安全点处理')
+        reason = _platform_blocker(manager, platform, budget=False)
+        if reason:return _wait(manager, records, reason + '；代办保持排队，条件满足后在岗位导入页点“继续处理”，或由运行中的账号执行器在安全点处理')
+        if _hold_for_budget(manager, platform):return  # 12-18：预算不够不起运行，写明原因与时刻
         try:await manager.create({'mode': _errand_mode(platform), 'params': {}})
         except ValueError as exc:_wait(manager, records, '未能开始浏览器操作：' + str(exc)[:200] + '；代办保持排队')
         return
+    if _hold_for_budget(manager, 'boss'):return  # 12-18 现场：被整页跳转余量挡住仍每次空起一次运行，界面也不说原因
     try:await manager.create({'mode': 'boss_errand', 'params': {}})
     except ValueError as exc:
         for record in records:
@@ -276,11 +363,17 @@ def _platform(body):
 
 
 async def request_refresh(manager, body=None):
-    """登记一次岗位列表读取；已有排队的读取就复用。没有浏览器操作在跑时立即开始。body['platform'] 选平台（默认 BOSS）。"""
+    """登记一次岗位列表读取。没有浏览器操作在跑时立即开始。body['platform'] 选平台（默认 BOSS）。
+    12-18 管理员：本平台已有代办在排队或执行时不再登记新的读取，只推进现有队列（没有执行器、条件满足时起一次运行），
+    返回最早的那条，带 reused=True 和排队中各条的名称（queue），界面据此提醒“前面还有几条”。只看读取类代办（READ_KINDS）：首聊演练、写入类只由执行器做，不算。"""
     platform = _platform(body)
     route = _route(manager, platform)
+    queued = [r for r in _open(manager.db) if platform_of(r) == platform and r['kind'] in READ_KINDS]
+    if queued:
+        if not any(r['status'] == 'running' for r in queued):await _dispatch(manager, route, [r for r in queued if r['status'] == 'pending'], platform)
+        return {**manager.db.get(KIND, queued[0]['id']), 'reused': True, 'queue': [label(r) for r in queued]}
     fields = {} if platform == 'boss' else {'platform': platform}
-    record = next((r for r in _open(manager.db) if r['kind'] == 'job_list' and platform_of(r) == platform), None) or _new(manager, 'job_list', **fields)
+    record = _new(manager, 'job_list', **fields)
     await _dispatch(manager, route, [record], platform)
     return manager.db.get(KIND, record['id'])
 
@@ -773,11 +866,13 @@ async def run_direct(manager, job, session):
     if not maintenance and not window_open(manager):
         return {'status': 'succeeded', 'summary': closed_text(manager) + '，未操作网站；' + str(len(snapshot)) + ' 条代办保持排队。', 'errand_ids': []}
     if budget_exhausted(manager, session):
-        return {'status': 'succeeded', 'summary': ('本小时的整页跳转（打开、刷新页面）已达上限或剩下不到 ' + str(NAVIGATE_HEADROOM) + ' 次' if budget_exhausted(manager, session) == 'navigate' else ('今天' if budget_exhausted(manager, session) == 'day' else '本小时') + '的页面操作已达上限或剩下不到 ' + str(ACTION_HEADROOM) + ' 次') + '，未操作网站；' + str(len(snapshot)) + ' 条代办保持排队，预算恢复后执行器在安全点处理。', 'errand_ids': []}
+        # 12-18：本小时的整页跳转或页面操作不够；原因与时刻写在代办上（界面显示），本小时的到点由系统接着做。
+        reason = _hold_for_budget(manager, 'boss', session)
+        return {'status': 'succeeded', 'summary': (reason or _shortfall_text(budget_exhausted(manager, session)) + '，未操作网站') + '；' + str(len(snapshot)) + ' 条代办保持排队。', 'errand_ids': []}
     done = await run_pending(manager, job, session, actor='admin', ids=set(snapshot), binds=DIRECT_BINDS)
     failed = [r for r in done if r['status'] == 'failed'];left = [r for r in _queue(manager.db) if r['id'] in snapshot]
     summary = '已处理 ' + str(len(done)) + ' 条浏览器代办' + ('，' + str(len(failed)) + ' 条未完成：' + '；'.join(label(r) + '（' + (r.get('error') or '')[:60] + '）' for r in failed) if failed else '，全部完成' if done else '')
-    if left:summary += '；还有 ' + str(len(left)) + ' 条在排队，执行器运行时在安全点处理，或再点一次刷新继续'
+    if left:summary += '；还有 ' + str(len(left)) + ' 条在排队，执行器运行时在安全点处理，或在岗位导入页点“继续处理”'
     return {'status': 'failed' if failed else 'succeeded', 'summary': summary + '；平台内容未修改。', 'errand_ids': [r['id'] for r in done]}
 
 
@@ -785,14 +880,16 @@ async def _run_direct_platform(manager, job, session, platform):
     """BOSS 以外平台的直接代办（liepin_errand，裁定 R3）：只做开始时已排队的本平台读取类代办（READ_KINDS），被账号级闸拦下就不碰页面、留着排队。
     一次最多做 direct_binds(platform) 个绑定（11-29 审阅修复 A5；猎聘每个绑定要重读职位列表并读职位详情，共 4 次整页跳转，只做 1 个）。"""
     snapshot = [r['id'] for r in _queue(manager.db, platform) if r['kind'] in READ_KINDS];job['errand_snapshot'] = snapshot
-    reason = _platform_blocker(manager, platform, session)
+    reason = _platform_blocker(manager, platform, session, budget=False)
     if reason:
         _wait(manager, [r for r in _queue(manager.db, platform) if r['id'] in snapshot], reason + '；代办保持排队', actor='system')
         return {'status': 'succeeded', 'summary': reason + '，未操作网站；' + str(len(snapshot)) + ' 条代办保持排队。', 'errand_ids': []}
+    reason = _hold_for_budget(manager, platform, session, actor='system')
+    if reason:return {'status': 'succeeded', 'summary': '没有在 ' + (PLATFORM_NAMES.get(platform) or platform) + ' 上执行：' + reason + '；' + str(len(snapshot)) + ' 条代办保持排队。', 'errand_ids': []}
     done = await run_pending(manager, job, session, actor='admin', ids=set(snapshot), binds=direct_binds(platform), kinds=READ_KINDS)
     failed = [r for r in done if r['status'] == 'failed'];left = [r for r in _queue(manager.db, platform) if r['id'] in snapshot]
     summary = '已处理 ' + str(len(done)) + ' 条浏览器代办' + ('，' + str(len(failed)) + ' 条未完成：' + '；'.join(label(r) + '（' + (r.get('error') or '')[:60] + '）' for r in failed) if failed else '，全部完成' if done else '')
-    if left:summary += '；还有 ' + str(len(left)) + ' 条在排队（一次直接运行最多做 ' + str(direct_binds(platform)) + ' 个绑定，整页跳转有上限），再点一次刷新继续，或由运行中的账号执行器在安全点处理'
+    if left:summary += '；还有 ' + str(len(left)) + ' 条在排队（一次直接运行最多做 ' + str(direct_binds(platform)) + ' 个绑定，整页跳转有上限），在岗位导入页点“继续处理”，或由运行中的账号执行器在安全点处理'
     return {'status': 'failed' if failed else 'succeeded', 'summary': summary + '；只读页面，平台内容未修改。', 'errand_ids': [r['id'] for r in done]}
 
 
@@ -808,10 +905,11 @@ async def after_run(manager, job):
         from .sourcing_platform import busy_on
         late = [r for r in _queue(manager.db, platform) if r['kind'] in READ_KINDS and r['id'] not in job['errand_snapshot']]
         if not late or busy_on(manager, platform):return None
-        return await _dispatch(manager, 'direct', late, platform)
+        return await _dispatch(manager, 'direct', late, platform)  # 预算不够时 _dispatch 写明原因与时刻、不起运行
     late = [r for r in _queue(manager.db, 'boss') if r['id'] not in job['errand_snapshot']]  # 其他平台的代办由该平台执行器做，不为它起 BOSS 运行
     from .sourcing_platform import busy_on
     if not late or busy_on(manager, 'boss') or not ((_maintenance({r['kind'] for r in late}) and not _cooling(manager, 'boss')) or window_open(manager)):return None  # 终审 Minor 8：只看 BOSS 的运行，猎聘执行器在跑不挡；12-06 岗位维护不受时段限制
+    if _hold_for_budget(manager, 'boss', actor='system'):return None  # 12-18：预算不够不起空转的运行，到点由 resume_due 接着做
     try:return await manager.create({'mode': 'boss_errand', 'params': {}})
     except ValueError as exc:
         log('state', type='browser_errand', step='follow_up_skipped', actor='system', reason=str(exc)[:200]);return None

@@ -180,7 +180,7 @@ async def test_failure_marks_only_that_errand_and_opens_a_todo_that_retry_closes
     await be.request_refresh(env.m)
     done=await be.at_safe_point(env.m,env.state['busy'],Session())
     assert done[0]['status']=='failed' and 'JD 未读到' in done[0]['error']
-    assert [r['status'] for r in env.db.list(be.KIND) if r['kind']=='job_list' and r['status']!='done']==['pending']
+    assert [r['status'] for r in env.db.list(be.KIND) if r['kind']=='job_list' and r['status']!='done']==[]  # 12-18：绑定排着时刷新不再多排一条读取
     assert any('浏览器代办未完成' in e for e in env.state['events'])
     todos=[t for t in AttentionStore(env.db).reconcile([],env.m.cases.list()) if t['kind']=='browser_errand']
     assert len(todos)==1 and '数据顾问' in todos[0]['detail'] and 'JD 未读到' in todos[0]['detail'] and todos[0]['status']=='pending'
@@ -1070,3 +1070,92 @@ async def test_liepin_rebind_after_handover_clears_needs_rebind_and_asks_for_the
 async def test_liepin_ordinary_bind_does_not_ask_for_a_handover_release_12_12(env,liepin):
     asked=[];env.m.maybe_handover_release=lambda platform:asked.append(platform)
     assert (await _bind_liepin(env,liepin))['status']=='done' and asked==[]
+
+
+# ---- 12-18 管理员（现场：22:09 读完岗位列表后排了两个绑定，被本小时整页跳转余量挡住；排队提示让“再点一次刷新”，点了 5 次：
+# 每次都空起一次运行、界面不说原因，其中一次又多排了一条读取岗位列表）。前面有代办在排队或执行时，刷新不再登记新的读取，只推进现有队列；
+# 被页面预算挡住时不起运行，写明原因和最早开始时间；只因本小时预算不够的，到点由系统自动接着做（有上限）。 ----
+def _short_navigate(env):env.m.account_execution.navigation_room=lambda need,**kw:False
+
+
+async def test_refresh_with_queued_binds_adds_no_new_read_12_18(env):
+    await _read(env)
+    [bind]=await be.request_bind(env.m,{'encrypt_ids':[ID_A]})
+    env.state['busy']=None
+    record=await be.request_refresh(env.m)
+    assert record['id']==bind['id'] and record['reused'] is True and record['queue']==['绑定岗位「数据顾问」']
+    assert sorted(r['kind'] for r in env.db.list(be.KIND) if r['status']=='pending')==['job_bind'] and len(env.db.list(be.KIND))==2
+    assert env.state['created']==[{'mode':'boss_errand','params':{}}]  # 没有执行器、预算够：照常推进现有队列
+
+
+async def test_refresh_while_a_queued_errand_runs_only_reports_it_12_18(env):
+    await _read(env)
+    env.state['busy']={'id':'r'*32,'mode':'boss_errand','status':'running'}
+    [bind]=await be.request_bind(env.m,{'encrypt_ids':[ID_A]})
+    current=env.db.get(be.KIND,bind['id']);current['status']='running';env.db.put(be.KIND,bind['id'],current)
+    record=await be.request_refresh(env.m)
+    assert record['reused'] is True and record['status']=='running' and env.state['created']==[] and len(env.db.list(be.KIND))==2
+
+
+async def test_navigate_shortfall_queues_without_starting_a_run_and_says_when_12_18(env):
+    env.state['busy']=None;_short_navigate(env)
+    from cloakup.account_execution import _budget_clock
+    record=await be.request_refresh(env.m)
+    w=record['waiting']
+    assert env.state['created']==[] and record['status']=='pending'
+    assert '整页跳转' in w['reason'] and '自动接着做' in w['reason'] and '再点一次刷新' not in w['reason']
+    assert w['auto'] is True and _budget_clock(time.time())[2]<=w['next_at']<=_budget_clock(time.time())[2]+be.AUTO_RESUME_DELAY*1.8
+    again=await be.request_refresh(env.m)
+    assert again['reused'] is True and again['id']==record['id'] and env.state['created']==[] and len(env.db.list(be.KIND))==1
+    brief=be.view(env.m)['pending'][0]
+    assert brief['waiting']==w['reason'] and brief['next_at']==w['next_at'] and brief['auto'] is True
+
+
+async def test_day_budget_shortfall_waits_for_the_admin_not_auto_12_18(env):
+    env.state['busy']=None
+    env.m.account_execution.budget_shortfall=lambda need,**kw:('day',9e9)
+    record=await be.request_refresh(env.m)
+    assert env.state['created']==[] and record['waiting']['auto'] is False and '今天' in record['waiting']['reason']
+    assert await be.resume_due(env.m,now=time.time()+86400*2)==[] and env.state['created']==[]
+
+
+async def test_resume_due_continues_the_queue_once_the_hour_turns_12_18(env):
+    env.state['busy']=None;_short_navigate(env)
+    record=await be.request_refresh(env.m);due=record['waiting']['next_at']
+    assert await be.resume_due(env.m,now=due-1)==[] and env.state['created']==[]
+    env.m.account_execution.navigation_room=lambda need,**kw:True
+    env.state['busy']=executor()  # 执行器在跑：由它在安全点做，不另起运行
+    assert await be.resume_due(env.m,now=due+1)==[] and env.state['created']==[]
+    env.state['busy']=None
+    assert await be.resume_due(env.m,now=due+1)==['boss'] and env.state['created']==[{'mode':'boss_errand','params':{}}]
+    saved=env.db.get(be.KIND,record['id'])
+    assert saved['auto_resumes']==1 and not saved.get('waiting')
+
+
+async def test_resume_due_is_bounded_and_then_hands_back_to_the_admin_12_18(env):
+    env.state['busy']=None;_short_navigate(env)
+    record=await be.request_refresh(env.m)
+    for _ in range(be.AUTO_RESUME_MAX):
+        now=env.db.get(be.KIND,record['id'])['waiting']['next_at']+1
+        assert await be.resume_due(env.m,now=now)==[]  # 到点仍不够：不起运行，重新排到下一个整点
+    saved=env.db.get(be.KIND,record['id'])
+    assert env.state['created']==[] and saved['auto_resumes']==be.AUTO_RESUME_MAX and saved['waiting']['auto'] is False
+    assert '继续处理' in saved['waiting']['reason']
+    assert await be.resume_due(env.m,now=time.time()+86400)==[]
+
+
+async def test_resume_due_respects_the_cooldown_12_18(env,monkeypatch):
+    env.state['busy']=None;_short_navigate(env)
+    record=await be.request_refresh(env.m)
+    env.m.account_execution.navigation_room=lambda need,**kw:True
+    from cloakup import access
+    monkeypatch.setattr(access,'cooldown_end',lambda db,now=None,platform='boss':9e9)
+    assert await be.resume_due(env.m,now=record['waiting']['next_at']+1)==[] and env.state['created']==[]
+
+
+async def test_boss_follow_up_run_is_not_started_while_the_budget_is_short_12_18(env):
+    await _read(env);env.state['busy']=None
+    [bind]=await be.request_bind(env.m,{'encrypt_ids':[ID_A]})
+    _short_navigate(env)
+    assert await be.after_run(env.m,{'id':'d'*32,'mode':'boss_errand','errand_snapshot':[]}) is None
+    assert env.state['created']==[{'mode':'boss_errand','params':{}}] and env.db.get(be.KIND,bind['id'])['waiting']['auto'] is True
