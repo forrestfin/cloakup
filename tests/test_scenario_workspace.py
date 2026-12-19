@@ -366,3 +366,37 @@ async def test_failed_merge_puts_tasks_back(scene,monkeypatch):
  assert s.db.get('scheme_merge',source['id'])['status']=='failed',s.db.get('scheme_merge',source['id'])
  assert m.definitions.get(t['id'])['config']['scenario']==t['config']['scenario'],json.dumps(s.db.get('scheme_merge',source['id']),ensure_ascii=False)
  assert {x['id'] for x in s.db.list('scenario_template')}=={source['id'],target['id']}
+
+
+def test_adding_a_job_without_anonymous_job_keeps_the_snapshot_field_12_19():
+ # 12-19 issue #28 现场：刚绑定的「高端猎聘交付达人」还没有脱敏岗位要求（状态里没有 anonymous_job），在任务参数里加入任务保存时，
+ # 页面拼的快照 anonymous_job 是 undefined，JSON 把字段丢掉，后台按“岗位快照字段不完整”拒绝。空值要以 null 带上（12-11 issue #2：空状态合法）。
+ import json,shutil,subprocess
+ from pathlib import Path
+ node=shutil.which('node')
+ if not node:pytest.skip('node unavailable')
+ source=Path('cloakup/web/agents.js').read_text()
+ harness=r'''
+const handlers=[];const document={addEventListener(t,f){handlers.push([t,f]);}};const ui={};const sent=[];
+const esc=v=>String(v??'');const stamp=()=>'';const pageHead=()=>'';const empty=()=>'';function render(){}function notify(){}
+const store={};const localStorage={getItem:k=>store[k]??null,setItem:(k,v)=>{store[k]=v;}};
+let done;const finished=new Promise(r=>done=r);
+async function guarded(fn){try{await fn();}finally{done();}}
+async function api(url,body){sent.push([url,JSON.parse(JSON.stringify(body))]);return {id:'d2',revision:2,bundle:body.bundle};}
+class FormData{constructor(form){this.v=form.values;}get(k){return (this.v[k]||[])[0]??null;}getAll(k){return this.v[k]||[];}}
+const old={case_id:'c-old',config_revision:1,job_revision:1,job:{label:'qe工程师'},anonymous_job:null,facts:[],faq:[],sourcing:{}};
+const fresh={id:'c-new',job:{label:'新绑定岗位',revision:1},anonymous_draft:{facts:[]}};
+const state={definitions:[{id:'t1',config:{case_ids:['c-old']}}],cases:[{id:'c-old',job:{label:'qe工程师'},anonymous_job:null},fresh],scenario_workspace:{templates:[],sessions:[],test_contexts:[],versions:[],applications:[],bindings:[]}};
+'''+source+r'''
+taskScheduleDraft=()=>({id:'d1',revision:1,bundle:{config:{case_ids:['c-old']},sources:[old]}});readTaskPolicy=()=>({});jobSourcingView=()=>({});
+const form={id:'task-parameters-form',dataset:{task:'t1'},values:{name:['任务'],goal:['目标'],case_ids:['c-old','c-new']}};
+for(const [t,f] of handlers)if(t==='submit')f({target:form,preventDefault(){}});
+finished.then(()=>{const draft=sent.find(([u])=>u.endsWith('/draft'));if(!draft)throw Error('draft not saved');
+ console.log(JSON.stringify(draft[1].bundle.sources));});
+'''
+ run=subprocess.run([node,'-e',harness],capture_output=True,text=True,timeout=30)
+ assert run.returncode==0,run.stderr
+ sources=json.loads(run.stdout.strip().splitlines()[-1])
+ keys={'case_id','config_revision','job_revision','job','anonymous_job','facts','faq','sourcing'}
+ assert [s['case_id'] for s in sources]==['c-old','c-new'] and all(set(s)==keys for s in sources),sources
+ assert sources[1]['anonymous_job'] is None
