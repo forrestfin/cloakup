@@ -610,3 +610,24 @@ state.account_handovers={};ui.handoverPreviews={'liepin:default':{data:{refusals
 calls.length=0;await click(el(environmentsView(),'data-account-handover-confirm'));
 assert(calls.find(x=>x[1]&&x[1].confirm)[1].abandon_resumes===false,'stale abandon sent');
 ''')
+
+
+def test_boss_task_job_rows_toggle_automation_12_19():
+    # 12-19 管理员：BOSS 岗位加入任务后，岗位页“执行策略”页签被隐藏（sourcing.js jobDetail 的 owner 过滤），页面上再没有启用／停用自动化的入口。
+    # 任务概览“岗位与首聊额度”每个 BOSS 岗位行带开关（与岗位页同一个 data-autonomy-case，调 /api/cases/<id>/autonomy）；
+    # 猎聘任务的开关仍在“岗位与职位绑定”里，这里不重复。
+    run_js(r'''
+state.platforms.liepin={label:'猎聘',writes_enabled:true,outreach_enabled:true,daily_limit_max:50};
+state.agent_workspace={releases:[{id:'tl',validation:'passed'},{id:'tb',validation:'passed'}],tests:[]};
+globalThis.agentData=()=>state.agent_workspace;
+const quota={limit:8,target:5,used:0,account_used:0,account_cap:5};
+state.job_overview={tb:{jobs:[{case_id:'cb',label:'BOSS 岗位',weight:1,outreach:'active',used:0,share:5,validated:true}],changes:[],quota,validation:'passed',shared:true},
+                    tl:{jobs:[{case_id:'cl',label:'数据工程师',weight:1,outreach:'active',used:0,share:5,validated:true}],changes:[],quota,validation:'passed',shared:true}};
+const def=id=>state.definitions.find(d=>d.id===id);
+let bs=taskJobsPanel(def('tb'));
+assert(bs.includes('data-autonomy-case="cb" data-enabled="true"')&&bs.includes('启用自动化'),'boss row has no enable toggle: '+bs);
+assert(bs.includes('自动化未启用'),'boss row does not say automation is off');
+state.cases[0].autonomy={enabled:true,revision:2};bs=taskJobsPanel(def('tb'));
+assert(bs.includes('data-autonomy-case="cb" data-enabled="false"')&&bs.includes('停用自动化')&&bs.includes('自动化已启用'),'boss row has no disable toggle');
+assert(!taskJobsPanel(def('tl')).includes('data-autonomy-case'),'liepin overview duplicates the toggle');
+''')
