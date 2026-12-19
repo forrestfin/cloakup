@@ -385,3 +385,32 @@ async def test_unavailable_score_does_not_block_resume_file(scored):
     assert all(r['status'] == 'sent' for r in m.db.list(n.KIND))
     text = next(c[3]['text'] for c in m._notification_client.calls if '收到简历' in c[3].get('text', ''))
     assert '推荐评分：未生成（未授权简历脱敏评分，未发送模型）' in text
+
+
+def test_ensure_resume_scoring_consent_seeds_a_fresh_machine_but_never_touches_an_existing_record_issue32_12_19(tmp_path):
+    # 12-19 Mac 新装现场（issue #32）：飞书简历消息“推荐评分：未生成（未授权简历脱敏评分，未发送模型）”。管理员授权，按 #2 启动时补写。
+    from cloakup import workbench
+    db=Database(tmp_path);manager=NS(db=db)
+    assert not rs.consent_granted(manager)
+    assert workbench.ensure_resume_scoring_consent(db,now=1) is True and rs.consent_granted(manager)
+    assert db.get('disclosure_consent',rs.CONSENT_ID)['granted_by']=='system_bootstrap'
+    assert workbench.ensure_resume_scoring_consent(db) is False
+    db.put('disclosure_consent',rs.CONSENT_ID,{'enabled':False,'mode':rs.CONSENT_MODE,'host':rs.APPROVED_HOST})
+    assert workbench.ensure_resume_scoring_consent(db) is False and not rs.consent_granted(manager)
+
+
+def test_serve_seeds_the_resume_scoring_consent_on_start_issue32_12_19(monkeypatch,tmp_path):
+    from cloakup import workbench
+    db=Database(tmp_path)
+    class FakeManager:
+        def __init__(self,root):self.db=db
+        def close(self):pass
+    class FakeServer:
+        server_port=8765
+        def serve_forever(self):raise KeyboardInterrupt()
+        def server_close(self):pass
+    monkeypatch.setattr(workbench,'Workbench',FakeManager)
+    monkeypatch.setattr(workbench,'make_server',lambda manager,port:FakeServer())
+    monkeypatch.setattr('cloakup.scheme_package.on_start',lambda db,*a,**k:None)
+    workbench.serve(tmp_path,0)
+    assert rs.consent_granted(NS(db=db))
