@@ -46,7 +46,7 @@ charset-normalizer==3.5.2
     # via
     #   -c requirements.lock
     #   requests
-cloakbrowser==0.7.3
+cloakbrowser==0.8.1
     # via
     #   -c requirements.lock
     #   cloakup (pyproject.toml)
