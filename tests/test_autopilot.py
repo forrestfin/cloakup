@@ -1036,3 +1036,25 @@ def test_handed_over_first_contact_is_never_confirmed_against_the_new_chat_12_12
     fresh = {**copy.deepcopy(old)}; fresh.pop('handed_over'); person['outbox'] = [fresh]
     ap.reconcile_delivery(store, case, person, snapshot, person['conversation'])
     assert len(confirmed) == 1
+
+
+async def test_auto_phase_not_submitted_releases_claim_and_cools_the_candidate_issue42_12_20(liepin_env, monkeypatch):
+    # 12-20 issue #42：开聊弹窗里没能完成选择、没点“立即开聊”（liepin_contact.NotSubmitted）：一定没发出。释放占位，不记回执不明，
+    # 不生成“送达未确认”待办；这一位冷却一段时间，结束本批（下一批再试，不连着打开下一位）。
+    from cloakup import daily_report, liepin_contact
+    from cloakup.action_gateway import ActionLedger
+    from cloakup.attention import AttentionStore
+    from cloakup.liepin_search import _item
+    env = liepin_env;_auto(monkeypatch)
+    env.seen.fail[('contact_once', 'res0000')] = liepin_contact.NotSubmitted(_item('猎聘页面目标不唯一或不在（contact.job_option），未点击'))
+    job = env_job()
+    assert await ap.first_contact(env.m, job, env.session, env.case()) == 'blocked'
+    [(person, msg)] = _first_contacts(env)
+    assert msg['status'] == 'stale' and msg['abort_reason'] == 'contact_not_submitted' and person['status'] == 'profile_collected'
+    assert ActionLedger(env.db).get(msg['operation_id'])['state'] == 'failed' and person['decision_wait_until'] > time.time()
+    assert not any(a['kind'] == 'delivery_unknown' for a in env.store.audit_entries(env.case())) and ap.daily_attempts(env.store, 'first_contact', platform='liepin') == 0
+    assert 'first_contact_hold' not in env.case() and not job.get('outreach_exhausted')
+    assert env.seen.detail_closes == 1 and env.session._boss_recommend_detail is None
+    [event] = [e for e in env.seen.events if '没有发出消息' in e]
+    assert daily_report._classify({'kind': 'step', 'message': event}) == ('contact_not_submitted', 'retry')
+    assert not [t for t in AttentionStore(env.db).reconcile([], [env.case()]) if t['kind'] in ('delivery_unconfirmed', 'liepin_contact_setup')]

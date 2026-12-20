@@ -900,3 +900,21 @@ async def test_prefix_thresholds_match_the_production_rule_12_18(bound, shown, o
     else:
         with pytest.raises(ContactSetupMismatch) as e:await contact(page, job=job)
         assert e.value.kind == 'job' and page.sent is None
+
+
+async def test_job_option_unresolvable_is_certainly_not_sent_issue42_12_20(page, monkeypatch):
+    # 12-20 issue #42：开聊弹窗里“开聊职位”选项点不到（目标不唯一或不在 contact.job_option）发生在点“立即开聊”之前，一定没发出。
+    # 原来抛普通单条错误，调用方分不清有没有点出去，记成回执不明，24 小时后变成“送达未确认”待办（8 条在猎聘里都找不到）。
+    seen = []
+    monkeypatch.setattr(lc, 'log', lambda _category, **kw: seen.append(kw))
+    real = lc._click
+    async def click(session, page_, path, chain, **kw):
+        if chain[-1][0] == 'contact.job_option':raise ls._item('猎聘页面目标不唯一或不在（contact.job_option），未点击')
+        return await real(session, page_, path, chain, **kw)
+    monkeypatch.setattr(lc, '_click', click)
+    with pytest.raises(lc.NotSubmitted) as e:await contact(page)
+    assert (e.value.error_level, e.value.error_code, e.value.cause_code) == ('item', 'contact_not_submitted', 'read_timeout')
+    assert not isinstance(e.value, ContactSetupMismatch) and page.sent is None and '立即开聊' not in page.clicked
+    [diag] = [s for s in seen if s.get('step') == 'job_option_unresolved']
+    assert diag == {'type': 'liepin_contact', 'step': 'job_option_unresolved', 'pick': 1, 'by': 'title', 'total': 2, 'options': 2, 'id': 0, 'title': 1, 'prefix': 0}
+    assert any(s.get('step') == 'abandoned' for s in seen)
