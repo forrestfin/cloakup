@@ -62,3 +62,29 @@ def test_web_command_starts_pruning_before_serving(tmp_path, monkeypatch):
     monkeypatch.setattr(workbench, 'serve', lambda root, port: calls.append(('serve', root)))
     cli.main(['web', '--root', str(tmp_path), '--port', '0'])
     assert calls == [('prune', tmp_path), ('serve', tmp_path)]
+
+
+def _guarded_rmtree(*a, **k):
+    # 12-20 issue #39 现场：运行环境的沙箱 shim 劫持 shutil.rmtree，一次删超过 50 项就抛 SystemExit(1)；ignore_errors 吞不掉。
+    raise SystemExit(1)
+
+
+def test_a_guarded_rmtree_does_not_kill_the_prune_thread_issue39_12_20(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(P.shutil, 'rmtree', _guarded_rmtree)
+    monkeypatch.setattr('cloakup.logbook.log', lambda category, **kw: seen.append((category, kw)))
+    old = _dir(tmp_path, f'{P.KINDS[0]}/old', 9)
+    report = P.prune(tmp_path, now=NOW, started_at=NOW - DAY)
+    assert old.exists() and report['removed'] == 0 and report['failed'] == 1
+    assert ('error', {'type': 'cleanup_blocked', 'actor': 'system', 'where': 'process_dirs', 'error': 'SystemExit'}) in seen
+
+
+def test_remove_tree_reports_instead_of_raising_issue39_12_20(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr('cloakup.logbook.log', lambda category, **kw: seen.append((category, kw)))
+    gone = _dir(tmp_path, 'a', 1)
+    assert P.remove_tree(gone, where='test') is True and not gone.exists()
+    stuck = _dir(tmp_path, 'b', 1)
+    monkeypatch.setattr(P.shutil, 'rmtree', _guarded_rmtree)
+    assert P.remove_tree(stuck, where='test') is False and stuck.exists()
+    assert seen == [('error', {'type': 'cleanup_blocked', 'actor': 'system', 'where': 'test', 'error': 'SystemExit'})]

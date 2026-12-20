@@ -410,3 +410,34 @@ def test_import_cases_joins_the_liepin_task_whatever_its_host(tmp_path):
     task=store.save({'config':dict(name='猎聘寻访',website='https://www.liepin.com/',scenario='候选人寻访与跟进',goal='持续取得简历',engine='liepin_sourcing',case_ids=['a'*32])})
     case={'id':'c'*32,'platform':'liepin','job':{'url':'https://h.liepin.com/job/showlistpage','label':'寻访顾问','snapshot':{'title':'寻访顾问'}}}
     assert store.import_cases([case])==[] and store.get(task['id'])['config']['case_ids']==['a'*32,'c'*32] and len(db.list('task'))==1
+
+
+def test_preflight_survives_a_guarded_rmtree_on_the_probe_profile_issue39_12_20(tmp_path,monkeypatch):
+    # 12-20 issue #39 现场 10:11：清理 preflight 浏览器资料目录时沙箱 shim 抛 SystemExit(1)，在事件循环线程里打断 run_forever，服务退出重启。
+    from cloakup.platform import preflight
+    monkeypatch.setenv('ANTHROPIC_API_KEY','test');monkeypatch.setenv('CLOAKBROWSER_LICENSE_KEY','test')
+    def guarded(*a,**k):raise SystemExit(1)
+    m=Workbench(tmp_path)
+    class Client:
+        async def create(self,**kw):return SimpleNamespace(content=[SimpleNamespace(type='text',text='CLOAKUP_OK')])
+    class Browser:
+        def __init__(self,cfg,*a):self.page=self
+        async def start(self):pass
+        async def goto(self,url):pass
+        async def observe(self,*a):return SimpleNamespace(title='Cloakup readiness',elements=[1])
+        async def close(self):pass
+    monkeypatch.setattr('cloakup.platform.BrowserSession',Browser)
+    async def executor_probe(session):return {'contract':'executor-v1','status':'passed','steps':[],'business_writes':0}
+    monkeypatch.setattr('cloakup.executor_check.verify',executor_probe)
+    monkeypatch.setattr(m,'model_client',lambda:Client())
+    class Harness:
+        def __init__(self,*a):pass
+        async def json(self,**kw):return {'ready':True}
+    monkeypatch.setattr('cloakup.harness_runtime.HarnessPlanner',Harness)
+    monkeypatch.setattr('shutil.rmtree',guarded)
+    report={'id':'d'*32,'status':'running','started_at':time.time(),'signature':environment_signature(),'checks':[]}
+    try:
+        m.call(preflight(m,report))
+        assert report['status']=='passed' and m.thread.is_alive()
+        assert m.call(asyncio.sleep(0,result='alive'))=='alive'
+    finally:m.close()

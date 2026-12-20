@@ -7,7 +7,6 @@ import json
 import os
 import re
 import tempfile
-import shutil
 import time
 import uuid
 from dataclasses import asdict
@@ -357,7 +356,9 @@ async def preflight(manager, report, *, reuse=None):
                 else: await session.close()
             finally:
                 if locked:lock.release()
-                shutil.rmtree(probe_profile,ignore_errors=True)
+                # 12-20 issue #39：删目录放到线程里（不卡事件循环），删除被环境拦下（SystemExit）也只记日志、不打断事件循环。
+                from .process_dirs import remove_tree
+                await asyncio.to_thread(remove_tree,probe_profile,where='preflight_profile')
     async def executor():
         result=report.get('executor',{})
         if result.get('status')!='passed':raise ValueError(result.get('reason','浏览器未就绪，执行器链路未核验'))
