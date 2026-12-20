@@ -981,3 +981,44 @@ async def test_loading_spinner_that_never_clears_is_not_clicked_through_issue19_
                                             ('help-child', False), ('suck-top-box', False), ('spinner-like-name', False), (None, False)])
 def test_loading_cover_is_told_by_class_name_issue19_12_18(cover, loading):
     assert ls._cover_is_loading({'cover': cover}) is loading
+
+
+# 12-20 issue #42：开聊弹窗里的目标（“开聊职位”下拉里的选项、打招呼语、立即开聊）被盖住时原来按一次 Esc，
+# Esc 会收起下拉或关掉开聊弹窗，再找就“猎聘页面目标不唯一或不在（contact.job_option）”。现在不按 Esc，只把目标滚进可见区域再看一次。
+class _ClickSpy:
+    def __init__(self, infos):
+        self.infos, self.acts, self.keys, self.scrolled, self.clicked = list(infos), [], [], 0, 0
+        spy = self
+        class Loc:
+            async def scroll_into_view_if_needed(self, timeout=None):spy.scrolled += 1
+            async def click(self, timeout=None):spy.clicked += 1
+        self.loc = Loc()
+        async def press(key):spy.keys.append(key)
+        self.page = NS(keyboard=NS(press=press))
+    async def _act(self, kind, fn):
+        self.acts.append(kind);return await fn()
+    async def resolve(self, page, path, chain, expect_row=None, **kw):
+        return self.loc, dict(self.infos.pop(0) if len(self.infos) > 1 else self.infos[0])
+
+
+@pytest.mark.parametrize('target', ['contact.job_option', 'contact.greeting', 'contact.submit'])
+async def test_covered_target_in_the_contact_dialog_is_scrolled_not_escaped_issue42_12_20(monkeypatch, target):
+    seen = []
+    async def still(*a, **k):pass
+    monkeypatch.setattr(ls, 'log', lambda _category, **kw: seen.append(kw));monkeypatch.setattr(ls, '_pause', still)
+    spy = _ClickSpy([{'count': 1, 'covered': True, 'cover': 'rc-virtual-list-holder'}, {'count': 1, 'covered': False}])
+    monkeypatch.setattr(ls, '_resolve', spy.resolve)
+    await ls._click(spy, spy.page, ls.RESUME_PATH, [('contact.dropdown', None), (target, 1)])
+    assert spy.keys == [] and spy.scrolled == 1 and spy.clicked == 1 and spy.acts == ['scroll', 'click']
+    assert {'type': 'liepin_search', 'step': 'target_covered_seen', 'target': target, 'cover': 'rc-virtual-list-holder', 'escape': False} in seen
+
+
+async def test_contact_target_still_covered_after_scrolling_is_not_clicked_issue42_12_20(monkeypatch):
+    seen = []
+    async def still(*a, **k):pass
+    monkeypatch.setattr(ls, 'log', lambda _category, **kw: seen.append(kw));monkeypatch.setattr(ls, '_pause', still)
+    spy = _ClickSpy([{'count': 1, 'covered': True, 'cover': 'ant-modal-wrap'}])
+    monkeypatch.setattr(ls, '_resolve', spy.resolve)
+    with pytest.raises(SourcingError) as e:await ls._click(spy, spy.page, ls.RESUME_PATH, [('contact.dropdown', None), ('contact.job_option', 0)])
+    assert e.value.error_code == 'covered' and spy.keys == [] and spy.clicked == 0 and spy.scrolled == 1
+    assert {'type': 'liepin_search', 'step': 'target_covered', 'target': 'contact.job_option', 'cover': 'ant-modal-wrap'} in seen
