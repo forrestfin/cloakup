@@ -31,7 +31,7 @@
 - `cloakup/case_audit.py`：岗位审计记录的统一入口（12-12 起审计记录在自己的表 `storage.case_audit` 里，岗位文档不带 `audit`）：读用 `entries`／`count`（或 `CaseStore.audit_entries`），写只走 `CaseStore.audit`，不要再读写 `case['audit']`
 - `cloakup/workbench.py`：HTTP 服务、任务管理、重启恢复；`boss_*.py`：BOSS 页面适配；`logbook.py`：结构化日志
 - `cloakup/browser_isolation.py`：平台浏览器隔离校验（资料目录不共用、指纹种子不相同，新目录预写种子；不通过拒绝启动并生成待办，2026-12-09）
-- `cloakup/process_dirs.py`：模型调用和隔离验收留下的过程目录（`harness/runtimes`、`harness/calls`、`agent-lab`、`scenario-simulation`）只留 7 天，`cloakup web` 启动时一次、之后约每天一次（2026-12-09，之前从不清理，7 天涨约 15GB）
+- `cloakup/process_dirs.py`：模型调用和隔离验收留下的过程目录（`harness/runtimes`、`harness/calls`、`agent-lab`、`scenario-simulation`）只留 7 天，`cloakup web` 启动时一次、之后约每天一次（2026-12-09，之前从不清理，7 天涨约 15GB）；Windows 上部署目录不在系统盘时 `harness/runtimes` 放在 `%LOCALAPPDATA%\cloakup\harness`（`harness_runtime.runtime_root`，可用 `CLOAKUP_HARNESS_RUNTIME_ROOT` 覆盖；12-20 issue #52，D: 盘上 koffi.node 加载失败）
 - `tests/test_<模块>.py`：与模块一一对应
 - 菜单 → 页面 → 代码对照：docs/workbench-map.md
 

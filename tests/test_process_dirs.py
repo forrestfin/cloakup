@@ -88,3 +88,12 @@ def test_remove_tree_reports_instead_of_raising_issue39_12_20(tmp_path, monkeypa
     monkeypatch.setattr(P.shutil, 'rmtree', _guarded_rmtree)
     assert P.remove_tree(stuck, where='test') is False and stuck.exists()
     assert seen == [('error', {'type': 'cleanup_blocked', 'actor': 'system', 'where': 'test', 'error': 'SystemExit'})]
+
+
+def test_prunes_runtime_directories_moved_off_the_data_drive(tmp_path, monkeypatch):
+    # 12-20 issue #52：Windows 上 harness 运行目录挪到 %LOCALAPPDATA%（或 CLOAKUP_HARNESS_RUNTIME_ROOT），清理也要跟过去。
+    from cloakup.harness_runtime import RUNTIME_ROOT_ENV
+    monkeypatch.setenv(RUNTIME_ROOT_ENV, str(tmp_path / 'rt'))
+    old = _dir(tmp_path, 'rt/runtimes/old', 9);fresh = _dir(tmp_path, 'rt/runtimes/new', 2)
+    report = P.prune(tmp_path / 'root', now=NOW, started_at=NOW - DAY)
+    assert not old.exists() and fresh.exists() and report['removed'] == 1

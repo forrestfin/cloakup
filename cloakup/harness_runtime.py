@@ -1,5 +1,5 @@
 """Official SDK runtime: pooled process, isolated logical sessions, text bridge."""
-import asyncio,json,secrets,threading,time,uuid
+import asyncio,json,ntpath,os,secrets,threading,time,uuid
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import jsonschema
@@ -7,6 +7,20 @@ from .client import default_model
 from .llm import _first_json
 SDK_VERSION='0.2.2rc2'
 PATCH=Path(__file__).with_name('harness')/'planner.patch.yml'
+RUNTIME_ROOT_ENV='CLOAKUP_HARNESS_RUNTIME_ROOT'
+
+def runtime_root(root,*,environ=None,windows=None):
+ """harness 运行目录（dsh_home／cwd）的上一级，运行目录在它下面的 runtimes/ 里；调用记录照旧在 root/harness/calls。
+ 12-20 issue #52：Windows 上打包的 harness 运行时按 <盘符>:\\snapshot 解析内置的 koffi.node，部署在 D: 盘、运行目录也在 D: 盘时加载失败，
+ 每次调用一轮就失败、网关请求 0 次。运行目录不在系统盘时改放 %LOCALAPPDATA%\\cloakup\\harness；系统盘和非 Windows 不变；
+ 环境变量 CLOAKUP_HARNESS_RUNTIME_ROOT 可覆盖。"""
+ environ=os.environ if environ is None else environ;windows=os.name=='nt' if windows is None else windows
+ if environ.get(RUNTIME_ROOT_ENV):return Path(environ[RUNTIME_ROOT_ENV])
+ root=Path(root)
+ if windows and environ.get('LOCALAPPDATA'):
+  drive=ntpath.splitdrive(os.path.abspath(root) if os.name=='nt' else str(root))[0]
+  if drive.upper()!=environ.get('SystemDrive','C:').upper():return Path(environ['LOCALAPPDATA'])/'cloakup'/'harness'
+ return root/'harness'
 
 class HarnessPlanner:
  def __init__(self,llm,root,persistent=False):
@@ -20,7 +34,7 @@ class HarnessPlanner:
   if len(self._runtimes)>=2:
    old=self._runtimes.pop(next(iter(self._runtimes)));await self._close(old)
   token=secrets.token_urlsafe(32);wire=[];errors=[];pending=set();upstream=self.client;model=self.model
-  home=self.root/'harness'/'runtimes'/uuid.uuid4().hex;workspace=home/'workspace';workspace.mkdir(parents=True,exist_ok=True)
+  home=runtime_root(self.root)/'runtimes'/uuid.uuid4().hex;workspace=home/'workspace';workspace.mkdir(parents=True,exist_ok=True)
   class Handler(BaseHTTPRequestHandler):
    def log_message(self,*a):pass
    def do_POST(self):

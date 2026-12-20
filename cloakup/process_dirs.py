@@ -52,8 +52,9 @@ def prune(root, *, now: float | None = None, started_at: float, keep_days: int =
     """删掉 root 下过程目录里超过 keep_days 天没有动静的子目录，返回 {removed, bytes, failed, dry_run}。"""
     root = Path(root);now = time.time() if now is None else now;cutoff = now - keep_days * 86400
     removed = failed = size = 0
+    from .harness_runtime import runtime_root
     for kind in KINDS:
-        base = root / kind
+        base = runtime_root(root) / 'runtimes' if kind == 'harness/runtimes' else root / kind  # 12-20 issue #52：Windows 上可能挪出了数据盘
         if not base.is_dir():continue
         for path in base.iterdir():
             if not path.is_dir():continue
