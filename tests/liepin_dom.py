@@ -140,10 +140,11 @@ def contact_dialog(greetings, checked=0, job=None, title='请选择职位开聊'
     return _modal(title, body, None, prefix, header)
 
 
-def job_dropdown(jobs, prefix='ant', ids=False):
+def job_dropdown(jobs, prefix='ant', ids=False, holder=False):
     """展开的开聊职位下拉（antd 弹出层挂在 body 下，不在弹窗里）：每项是职位名、公司、年限、薪资、城市，末尾有“去发职位”链接。ids=True 时选项带职位标识属性（属性名是猜的）。"""
     p = prefix
     items = ''.join('<div class="%s-select-item %s-select-item-option"%s><div class="%s-select-item-option-content">%s</div></div>' % (p, p, ' data-value="%s"' % job['id'] if ids else '', p, _job_label(job)) for job in jobs)
+    if holder:items = '<div class="rc-virtual-list-holder"><div class="rc-virtual-list-holder-inner">%s</div></div>' % items  # 12-20 issue #46：虚拟列表的滚动层
     return '<div class="%s-select-dropdown"><div class="rc-virtual-list">%s</div><div class="dropdown-foot">没有合适职位<a class="post-job">去发职位</a></div></div>' % (p, items)
 
 

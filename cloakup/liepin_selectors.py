@@ -177,6 +177,8 @@ REGISTRY = {
     'contact.job_select': {'selector': _ant('.{p}-select-selector'), 'page': 'resume', 'use': 'send', 'click': True, 'label': '开聊弹窗里的“开聊职位”下拉', 'invariants': {'max': 1}},
     'contact.job_value': {'selector': _ant('.{p}-select-selection-item'), 'page': 'resume', 'use': 'send', 'label': '“开聊职位”下拉当前显示的职位（发送前核对）', 'invariants': {'max': 1}},
     'contact.dropdown': {'selector': _ant('.{p}-select-dropdown:not(.{p}-select-dropdown-hidden)'), 'page': 'resume', 'use': 'read', 'label': '展开的“开聊职位”下拉弹出层', 'invariants': {}},
+    # 12-20 issue #46：下拉是 antd 虚拟列表，只渲染可视区域里的约 7 项；滚动它才渲染后面的。只悬停后用滚轮滚，不点。
+    'contact.job_list': {'selector': _ant('.{p}-select-dropdown:not(.{p}-select-dropdown-hidden) .rc-virtual-list-holder'), 'page': 'resume', 'use': 'read', 'label': '展开的“开聊职位”下拉里可滚动的选项列表', 'invariants': {'max': 1}},
     'contact.job_option': {'selector': _ant('.{p}-select-item-option'), 'page': 'resume', 'use': 'send', 'click': True, 'label': '“开聊职位”下拉里的职位选项（只点与岗位绑定职位一致的那一项）', 'invariants': {}},
     # 12-03 按 12-02 采到的真实开聊弹窗改写（原来是按 antd 惯例合成的单选框与底部栏）：打招呼语是 .hpublic-message-select-box-new 里的 div.li-item，
     # 选中的带 li-select-active、文字在 p.lang-text；“立即开聊”在弹窗正文的 .btn-bar 里（button.btn-ok），没有 modal-footer。
