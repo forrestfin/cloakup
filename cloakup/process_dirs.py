@@ -27,6 +27,18 @@ def _last_activity(path: Path) -> float:
     return max(stamps)
 
 
+def remove_tree(path, *, where: str) -> bool:
+    """删掉一个目录，返回删干净了没有；任何情况都不往外抛。
+    12-20 issue #39：Windows 专用机的运行环境里有沙箱 shim 劫持 shutil.rmtree，一次删超过 50 项就抛 SystemExit(1)。
+    ignore_errors 只吞 OSError，SystemExit 打断了清理线程，preflight 在事件循环线程里清理时还打断了事件循环、服务退出重启。
+    这里接住它（不绕开那个守卫：不逐个删来凑数），只记一条 error 日志（不含路径），目录留着下次再试；KeyboardInterrupt 照常抛。"""
+    try:shutil.rmtree(path, ignore_errors=True)
+    except (Exception, SystemExit) as exc:
+        from .logbook import log
+        log('error', type='cleanup_blocked', actor='system', where=where, error=type(exc).__name__)
+    return not os.path.exists(path)
+
+
 def _size(path: Path) -> int:
     total = 0
     for folder, _dirs, files in os.walk(path):
@@ -50,8 +62,7 @@ def prune(root, *, now: float | None = None, started_at: float, keep_days: int =
             if last >= cutoff or (kind in LIVE_KINDS and last >= started_at):continue
             bytes_ = _size(path)
             if not dry_run:
-                shutil.rmtree(path, ignore_errors=True)
-                if path.exists():failed += 1;continue  # Windows 上被占用的文件删不掉：下次再试
+                if not remove_tree(path, where='process_dirs'):failed += 1;continue  # Windows 上被占用的文件删不掉、或删除被环境拦下：下次再试
             removed += 1;size += bytes_
     report = {'removed': removed, 'bytes': size, 'failed': failed, 'dry_run': dry_run}
     if (removed or failed) and not dry_run:
