@@ -46,8 +46,9 @@ class Page:
         self._stealth_world = NS(evaluate=self._eval)
         self.keyboard = NS(press=self._press);self.mouse = NS(wheel=self._wheel)
         self.dialog(**spec)
-    def dialog(self, jobs=(JOB_A, JOB_B), greetings=(G_OTHER, G_URL, G_BOUND), checked=0, job=None, title='请选择职位开聊', prefix='ant', header=True, ids=False):
-        self.spec = {'jobs': list(jobs), 'greetings': list(greetings), 'checked': checked, 'job': job, 'title': title, 'prefix': prefix, 'header': header, 'ids': ids, 'open': False}
+    def dialog(self, jobs=(JOB_A, JOB_B), greetings=(G_OTHER, G_URL, G_BOUND), checked=0, job=None, title='请选择职位开聊', prefix='ant', header=True, ids=False, window=None):
+        # window：12-20 issue #46，下拉是虚拟列表，只渲染从第 top 项起的 window 项；滚轮每次挪 3 项。
+        self.spec = {'jobs': list(jobs), 'greetings': list(greetings), 'checked': checked, 'job': job, 'title': title, 'prefix': prefix, 'header': header, 'ids': ids, 'open': False, 'window': window, 'top': 0}
     @property
     def prefix(self):return self.spec['prefix']
     def html(self):
@@ -55,7 +56,9 @@ class Page:
         if self.dlg:
             d = self.dlg
             parts.append(contact_dialog(d['greetings'], d['checked'], d['job'], d['title'], d['prefix'], d['header'], ids=d['ids'] and d.get('value_ids', True)))
-            if d['open']:parts.append(job_dropdown(d['jobs'], d['prefix'], d['ids']))
+            if d['open']:
+                w = d.get('window')
+                parts.append(job_dropdown(d['jobs'][d['top']:d['top'] + w] if w else d['jobs'], d['prefix'], d['ids'], holder=bool(w)))
         if self.recommend:parts.append(recommend_popup(prefix=self.prefix, header=self.spec['header'], close=self.recommend_close))
         if self.toast:parts.append(SENT_TOAST)
         base = fixture('resume.html').replace('<span>立即沟通</span>', '<span>' + self.button + '</span>')
@@ -65,7 +68,11 @@ class Page:
     async def _press(self, key):
         self.clicked.append('key:' + key)
         if key == 'Escape' and self.recommend and self.escape_closes:self.recommend = False
-    async def _wheel(self, dx, dy):pass
+    async def _wheel(self, dx, dy):
+        d = self.dlg
+        if d and d['open'] and d.get('window'):
+            self.clicked.append('滚轮' + ('↓' if dy > 0 else '↑'))
+            d['top'] = max(0, min(len(d['jobs']) - d['window'], d['top'] + (3 if dy > 0 else -3)))
     async def _eval(self, expr):
         if expr == '1':return 1
         if self._popup_in is not None:
@@ -87,8 +94,8 @@ class Page:
         elif p + '-select-selector' in cls:
             self.clicked.append('开聊职位');self.dlg['open'] = True
         elif info['option'] >= 0:
-            job = self.dlg['jobs'][info['option']];self.clicked.append(job['title'] if not self.dlg['ids'] else job['title'] + '#' + job['id'])
-            self.dlg['open'] = False;self.dlg['job'] = self.dlg['jobs'][0] if self.stick == 'job' else job
+            job = self.dlg['jobs'][info['option'] + (self.dlg['top'] if self.dlg.get('window') else 0)];self.clicked.append(job['title'] if not self.dlg['ids'] else job['title'] + '#' + job['id'])
+            self.dlg['open'] = False;self.dlg['top'] = 0;self.dlg['job'] = self.dlg['jobs'][0] if self.stick == 'job' else job
         elif info['radio'] >= 0 and self.dlg and title == '请选择职位开聊':
             self.clicked.append(self.dlg['greetings'][info['radio']])
             if self.stick != 'greeting':self.dlg['checked'] = info['radio']
@@ -105,6 +112,9 @@ class Loc:
     def __init__(self, page, chain):self.page, self.chain = page, chain
     def nth(self, i):return Loc(self.page, self.chain[:-1] + [[self.chain[-1][0], i]])
     def locator(self, css):return Loc(self.page, self.chain + [[css, None]])
+    async def hover(self, **_kw):
+        info = run('setup(V.html,V.url);return document.querySelectorAll(V.css).length', html=self.page.html(), url=self.page.url, css=self.chain[-1][0])
+        assert info == 1, (self.chain, info)
     async def click(self, **_kw):
         p = self.page.prefix
         info = run(TARGET_JS, html=self.page.html(), url=self.page.url, chain=self.chain, title='.' + p + '-modal-title, .pop-head', footer='.' + p + '-modal-footer, .btn-bar',
@@ -529,7 +539,7 @@ def test_contact_module_only_clicks_through_the_checked_click_path():
     text = Path(lc.__file__).read_text(encoding='utf-8')
     assert 'guard' not in lc.SHAPE_JS and liepin_chat.RECOVERY_GUARD_JS in lc.STATE_JS  # 点击前的当场重认不取走一闪而过的风险提示记录
     assert not re.search(r'\.(click|dblclick|tap|fill|type|type_text|press|press_sequentially|check|select_option|set_input_files|dispatch_event|focus)\(|dispatchEvent|\.value\s*=|_act\(', text)
-    for js in (lc.STATE_JS, lc.SHAPE_JS, lc.DIALOG_JS, lc.OPTIONS_JS):
+    for js in (lc.STATE_JS, lc.SHAPE_JS, lc.DIALOG_JS, lc.OPTIONS_JS, lc.LIST_JS):
         for word in ('click(', 'dispatchEvent', 'focus(', '.value=', 'innerHTML=', 'setAttribute', 'createElement', 'location.href=', 'reload(', 'fetch('):assert word not in js, word
 
 
@@ -918,3 +928,47 @@ async def test_job_option_unresolvable_is_certainly_not_sent_issue42_12_20(page,
     [diag] = [s for s in seen if s.get('step') == 'job_option_unresolved']
     assert diag == {'type': 'liepin_contact', 'step': 'job_option_unresolved', 'pick': 1, 'by': 'title', 'total': 2, 'options': 2, 'id': 0, 'title': 1, 'prefix': 0}
     assert any(s.get('step') == 'abandoned' for s in seen)
+
+
+# 12-20 issue #46：猎聘账号有 10 个在招职位，开聊弹窗的“开聊职位”下拉是虚拟列表、首屏只渲染 7 项；HRVP/CHO 排第 8 位，原来只读首屏，永远对不上，
+# 报 contact_setup_mismatch 并生成“职位可能不在招聘”的待办。现在滚动下拉读全所有选项，全部读完再按原规则（标识优先、职位名全等或前缀且唯一）选。
+TEN = [{'id': str(83000000 + i), 'title': '示例职位%02d' % i} for i in range(10)]
+HRVP = TEN[7]
+
+
+async def test_bound_job_below_the_first_screen_is_found_by_scrolling_issue46_12_20():
+    page = Page(jobs=TEN, greetings=[G_OTHER, G_BOUND], window=7)
+    out = await contact(page, job=HRVP)
+    assert out['click_completed'] and page.sent == (HRVP['title'], G_BOUND)
+    assert '滚轮↓' in page.clicked and page.clicked.index('滚轮↓') < page.clicked.index(HRVP['title'])
+
+
+async def test_bound_job_on_the_first_screen_still_checks_the_rest_for_a_twin_issue46_12_20():
+    # 首屏里认出的职位要在整个下拉里唯一：下面还有一个同名的就不选、不发。
+    jobs = [*TEN[:9], {'id': '89999999', 'title': TEN[2]['title']}]
+    page = Page(jobs=jobs, window=7)
+    with pytest.raises(ContactSetupMismatch) as e:await contact(page, job=TEN[2])
+    assert e.value.kind == 'job' and page.sent is None and '立即开聊' not in page.clicked and '滚轮↓' in page.clicked
+
+
+async def test_bound_job_absent_from_the_whole_list_is_a_setup_mismatch_issue46_12_20(monkeypatch):
+    seen = []
+    monkeypatch.setattr(lc, 'log', lambda _category, **kw: seen.append(kw))
+    page = Page(jobs=TEN, window=7)
+    with pytest.raises(ContactSetupMismatch) as e:await contact(page, job={'id': '81111111', 'title': '另一个职位'})
+    assert e.value.kind == 'job' and page.sent is None and '立即开聊' not in page.clicked
+    [diag] = [s for s in seen if s.get('step') == 'job_mismatch']
+    assert diag['options'] == 10 and diag['complete'] is True and diag['scrolls'] >= 1
+
+
+async def test_list_too_long_to_read_through_is_retried_not_a_setup_mismatch_issue46_12_20(monkeypatch):
+    # 滚到上限还没读完就找不到：不是职位不在，不生成设置待办；按“没能完成选择”放下这一位，稍后再试。
+    monkeypatch.setattr(lc, 'JOB_SCROLLS', 1)
+    page = Page(jobs=TEN, window=4)
+    with pytest.raises(lc.NotSubmitted) as e:await contact(page, job=TEN[9])
+    assert not isinstance(e.value, ContactSetupMismatch) and page.sent is None and '立即开聊' not in page.clicked
+
+
+async def test_short_list_is_not_scrolled_issue46_12_20():
+    page = Page(greetings=[G_OTHER, G_BOUND])
+    assert (await contact(page))['click_completed'] and not any(c.startswith('滚轮') for c in page.clicked)

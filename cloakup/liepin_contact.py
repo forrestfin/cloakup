@@ -26,10 +26,10 @@ import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from . import liepin_chat, liepin_jobs, liepin_readonly
+from . import liepin_chat, liepin_jobs, liepin_readonly, pacing
 from .account_execution import ActionBudgetExhausted
 from .account_handover import handed_over
-from .liepin_search import RESUME_PATH, WAIT_READS, _click, _escape, _item, _on, _pause, _read, _res_id, _until
+from .liepin_search import RESUME_PATH, WAIT_READS, _click, _escape, _item, _on, _pause, _read, _res_id, _until, _wheel_over
 from .liepin_selectors import (CONTACT_CONTINUE, CONTACT_DIALOG_TITLE, CONTACT_FORBIDDEN, CONTACT_NEVER_CLICK_WORDS, CONTACT_RECOMMEND_TITLE_HEAD, CONTACT_RECOMMEND_TITLE_PART, CONTACT_SENT_TOAST,
                                CONTACT_START, CONTACT_SUBMIT, REGISTRY, inject)
 from .logbook import log
@@ -44,6 +44,9 @@ KNOWN = ('contact', 'recommend')
 # 没有 antd 标题元素时，取弹窗里第一段不超过这么多字的文字当标题。
 TITLE_MAX = 40
 OPTION_READS = 4
+# 12-20 issue #46：“开聊职位”下拉是虚拟列表，首屏只渲染约 7 项。往下滚最多这么多次把选项读全（每次约 3–5 项），读全了再选；滚到上限还没读完就不选、稍后再试。
+JOB_SCROLLS = 12
+JOB_WHEEL = (160, .25, 110, 240)  # 每次滚轮的像素：lognormal 的中位数、sigma、上下限
 CLICKABLE = frozenset(name for name, entry in REGISTRY.items() if entry.get('click') and name.startswith('contact.'))
 # (可点的登记名, 禁区, 不点的用词)：给 liepin_search._click 的 rules。
 RULES = (CLICKABLE, CONTACT_FORBIDDEN, CONTACT_NEVER_CLICK_WORDS)
@@ -147,7 +150,11 @@ DIALOG_JS = inject(r'''((i,id,title,greet)=>{''' + _BASE_JS + _JOB_JS + r'''
 # 展开的下拉里的职位选项（顺序与点击时的定位一致）：各自是否可见、是否带绑定的职位标识、职位名是否全等。
 OPTIONS_JS = inject(r'''((id,title)=>{''' + _BASE_JS + _JOB_JS + r'''
  const out=[];for(const d of Array.from(document.querySelectorAll('@@contact.dropdown@@')))for(const o of Array.from(d.querySelectorAll('@@contact.job_option@@')))if(!out.includes(o))out.push(o);
- return out.map(o=>Object.assign({visible:vis(o)},jobOf(o)))})''')
+ const key=s=>{let h=5381;for(const c of s)h=((h*33)^c.codePointAt(0))>>>0;return h.toString(36)+'.'+s.length};
+ return out.map(o=>Object.assign({visible:vis(o),key:key(norm(o.innerText))},jobOf(o)))})''')
+# 12-20 issue #46：可滚动的选项列表有几个、还能不能往下滚（读不出滚动位置时为 null）。
+LIST_JS = inject(r'''(()=>{const l=Array.from(document.querySelectorAll('@@contact.job_list@@'));const e=l.length===1?l[0]:null;
+ const n=v=>typeof v==='number'&&isFinite(v);return {lists:l.length,more:e&&n(e.scrollTop)&&n(e.clientHeight)&&n(e.scrollHeight)?e.scrollTop+e.clientHeight<e.scrollHeight-2:null}})()''')
 
 
 def _changed(message):
@@ -321,12 +328,27 @@ class LiepinContact:
         read = _call(OPTIONS_JS, proof['job_id'], _norm(proof['job_title']))
         options = await _until(page, RESUME_PATH, read, lambda v: isinstance(v, list) and any(isinstance(o, dict) and o.get('visible') for o in v), reads=OPTION_READS)
         pick, by, unique = _pick_job(options)
+        scan = None
+        if by != 'id' and ((await _read(page, RESUME_PATH, LIST_JS)) or {}).get('lists') == 1:
+            # 12-20 issue #46：下拉能滚：往下滚读全所有选项，在全部选项里按同一规则选（首屏认出的也要在整个下拉里唯一），再把选中的那一项滚回来点。
+            scan = await self._scan_jobs(page, read, options)
+            pick, by, unique = _pick_job(scan['all'])
+            if pick is None and not scan['complete']:
+                log('state', type='liepin_contact', step='job_list_incomplete', scrolls=scan['scrolls'], **_job_counts(scan['all']))
+                raise _item('开聊职位下拉滚到上限还没读全，没找到岗位绑定的职位，未点击')
+            if pick is not None:
+                options, pick = await self._bring_job(page, read, scan['all'][pick])
         if pick is None:
-            log('state', type='liepin_contact', step='job_mismatch', **_job_counts(options))
+            log('state', type='liepin_contact', step='job_mismatch', **_job_counts(scan['all'] if scan else options), **({'scrolls': scan['scrolls'], 'complete': True} if scan else {}))
             raise ContactSetupMismatch('job')
+        want = options[pick]
         async def same():
             await self._still_dialog(page, index)
-            if _pick_job(await _read(page, RESUME_PATH, read)) != (pick, by, unique):raise _item('开聊职位的下拉选项已经变了，未点击')
+            now = await _read(page, RESUME_PATH, read)
+            if scan is not None:
+                ok = isinstance(now, list) and pick < len(now) and isinstance(now[pick], dict) and now[pick].get('visible') and all(now[pick].get(f) == want.get(f) for f in ('key', 'id', 'title', 'prefix'))
+                if not ok:raise _item('开聊职位的下拉选项已经变了，未点击')
+            elif _pick_job(now) != (pick, by, unique):raise _item('开聊职位的下拉选项已经变了，未点击')
         try:await _click(self.s, page, RESUME_PATH, [('contact.dropdown', None), ('contact.job_option', pick)], rules=RULES, confirm=same)
         except SourcingError as exc:
             # 12-20 issue #42：读到了要选的那一项、却点不到（目标不唯一或不在）。只记个数和第几项（不记页面文字），分清是选项下标对不上还是弹窗结构变了。
@@ -335,6 +357,42 @@ class LiepinContact:
             raise
         await _pause(.8, .4, 2.2)
         return by, unique
+
+    async def _wheel(self, page, down):
+        """把鼠标移到展开的选项列表上滚一次（liepin_search._wheel_over，计入页面操作预算）。只悬停、滚动，不点。"""
+        await _wheel_over(self.s, page, RESUME_PATH, 'contact.job_list', int(pacing.lognormal(*JOB_WHEEL)) * (1 if down else -1))
+        await _pause(.6, .3, 1.6)
+
+    async def _scan_jobs(self, page, read, first):
+        """12-20 issue #46：从首屏往下滚，直到再滚也没有新选项（读得出滚动位置时还要已到底）或滚满 JOB_SCROLLS 次。
+        虚拟列表每屏是全表里连续的一段：新一屏按与已读部分的最长重叠接上（同名职位因此仍各算一项）；接不上（一下滚过了一整屏）就算没读全。
+        返回 all（全部选项，自上而下）、complete、scrolls。"""
+        seen = lambda opts:[o for o in opts if isinstance(o, dict) and o.get('visible')] if isinstance(opts, list) else []
+        sig = lambda o:(o.get('key'), o.get('id'), o.get('title'), o.get('prefix'))
+        rows = seen(first)
+        complete, scrolls = False, 0
+        for _ in range(JOB_SCROLLS):
+            await self._wheel(page, True);scrolls += 1
+            now = seen(await _read(page, RESUME_PATH, read))
+            k = next((k for k in range(min(len(rows), len(now)), 0, -1) if [sig(o) for o in rows[-k:]] == [sig(o) for o in now[:k]]), 0)
+            if not now or (k == 0 and rows):break
+            if k == len(now):
+                complete = ((await _read(page, RESUME_PATH, LIST_JS)) or {}).get('more') is not True
+                break
+            rows += now[k:]
+        return {'all': rows, 'complete': complete, 'scrolls': scrolls}
+
+    async def _bring_job(self, page, read, want):
+        """把选中的那一项（按 key、标识、职位名几样一起认）滚回可见（扫完停在列表底部），返回 (当前选项, 它是第几项)；当前画面里不是恰好一个就不点。"""
+        sig = lambda o:(o.get('key'), o.get('id'), o.get('title'), o.get('prefix'))
+        for step in range(JOB_SCROLLS + 1):
+            options = await _read(page, RESUME_PATH, read)
+            at = [i for i, o in enumerate(options if isinstance(options, list) else []) if isinstance(o, dict) and o.get('visible') and sig(o) == sig(want)]
+            if len(at) == 1:return options, at[0]
+            if len(at) > 1 or step == JOB_SCROLLS:break
+            await self._wheel(page, False)
+        log('state', type='liepin_contact', step='job_option_lost')
+        raise _item('开聊职位下拉里选中的那一项滚回来后没有恰好出现一次，未点击')
 
     async def _select_greeting(self, page, index, proof):
         """选打招呼语：(1) 恰好一条与岗位记录全等：选它（已选中就不点），返回 'kept'／'clicked'；

@@ -262,6 +262,16 @@ async def _click(session, page, path, chain, *, kind='click', expect_row=None, r
     await session._act(kind, go)
 
 
+async def _wheel_over(session, page, path, name, dy):
+    """12-20 issue #46：把鼠标移到登记名 name 的元素上（必须恰好一个）用滚轮滚 dy 像素，计入页面操作预算的 scroll。只悬停、滚动，不点。"""
+    if not _on(page, path):raise SourcingError('猎聘页面已变化，未滚动', error_level='page', error_code='page_changed')
+    loc = page.locator(REGISTRY[name]['selector'])
+    async def go():
+        await loc.hover(timeout=5000)
+        await page.mouse.wheel(0, dy)
+    await session._act('scroll', go)
+
+
 async def _escape(session, page):
     """按一次 Esc（计入页面操作预算）：只收起浮层或弹窗，不点任何按钮。12-03 起开聊后的推荐窗认不出 × 时也用它。"""
     await session._act('key', lambda: page.keyboard.press('Escape'))
