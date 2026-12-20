@@ -241,8 +241,16 @@ async def _click(session, page, path, chain, *, kind='click', expect_row=None, r
             if not (info.get('covered') and _cover_is_loading(info)):break
         log('state', type='liepin_search', step='loading_cover_done', target=chain[-1][0], cleared=not info.get('covered'))
     if info.get('covered'):
-        # 12-01 第七批现场：关键词下方的帮助面板盖住了职位名称的范围下拉，点击 15 秒超时、整批失败。先按 Esc 收一次再看。
-        await session._act('key', lambda: page.keyboard.press('Escape'));await _pause(.5, .2, 1.5)
+        # 12-20 issue #42：开聊弹窗里的目标（下拉里的职位选项、打招呼语、立即开聊）不按 Esc——Esc 会收起下拉或关掉开聊弹窗，
+        # 再找就“目标不唯一或不在”。只把它滚进可见区域（照常计数）再看一次。先记一笔盖住它的元素类名（界面结构，不含页面文字）。
+        escape = not chain[-1][0].startswith('contact.')
+        log('state', type='liepin_search', step='target_covered_seen', target=chain[-1][0], cover=info.get('cover'), escape=escape)
+        if escape:
+            # 12-01 第七批现场：关键词下方的帮助面板盖住了职位名称的范围下拉，点击 15 秒超时、整批失败。先按 Esc 收一次再看。
+            await session._act('key', lambda: page.keyboard.press('Escape'))
+        else:
+            await session._act('scroll', lambda: loc.scroll_into_view_if_needed(timeout=5000))
+        await _pause(.5, .2, 1.5)
         loc, info = await _resolve(page, path, chain, expect_row, **kw)
         if info.get('covered'):
             log('state', type='liepin_search', step='target_covered', target=chain[-1][0], cover=info.get('cover'))  # 盖住它的元素类名（界面结构，不含页面文字）
