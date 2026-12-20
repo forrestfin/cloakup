@@ -82,6 +82,14 @@ class ContactSetupMismatch(SourcingError):
         self.kind = kind
 
 
+class NotSubmitted(SourcingError):
+    """12-20 issue #42：点 SUBMIT 之前出了单条问题（弹窗里的目标不唯一或不在、读取超时等，不是设置对不上）：一定没发出，开聊弹窗已点 × 关掉。
+    原来照原样抛普通单条错误，调用方分不清有没有点出去，记成回执不明。cause_code 是原错误的 error_code。单条问题。"""
+    def __init__(self, cause):
+        super().__init__('开聊弹窗里没能完成选择（' + str(cause)[:80] + '）；未点“立即开聊”，没有发出消息', error_level='item', error_code='contact_not_submitted')
+        self.cause_code = getattr(cause, 'error_code', None) or type(cause).__name__
+
+
 def _norm(value):
     """文字比较前的规整：去掉空白与不可见字符（与页面脚本里的 norm 相同）。"""
     return liepin_chat._HIDDEN.sub('', str(value or ''))
@@ -319,7 +327,12 @@ class LiepinContact:
         async def same():
             await self._still_dialog(page, index)
             if _pick_job(await _read(page, RESUME_PATH, read)) != (pick, by, unique):raise _item('开聊职位的下拉选项已经变了，未点击')
-        await _click(self.s, page, RESUME_PATH, [('contact.dropdown', None), ('contact.job_option', pick)], rules=RULES, confirm=same)
+        try:await _click(self.s, page, RESUME_PATH, [('contact.dropdown', None), ('contact.job_option', pick)], rules=RULES, confirm=same)
+        except SourcingError as exc:
+            # 12-20 issue #42：读到了要选的那一项、却点不到（目标不唯一或不在）。只记个数和第几项（不记页面文字），分清是选项下标对不上还是弹窗结构变了。
+            if not isinstance(exc, ActionBudgetExhausted) and not liepin_jobs._page_level(exc):
+                log('state', type='liepin_contact', step='job_option_unresolved', pick=pick, by=by, total=len(options) if isinstance(options, list) else None, **_job_counts(options))
+            raise
         await _pause(.8, .4, 2.2)
         return by, unique
 
@@ -394,7 +407,7 @@ class LiepinContact:
 
     async def contact_once(self, proof):
         """设计 4.1 第 3–10 步。只在调用方占位（claim_send）之后调用。返回 {'click_completed','button_after','recommend_closed'}（没点成另带 'error'）。
-        抛 AlreadyContacted、ProfileChanged、ContactSetupMismatch、ActionBudgetExhausted 时一定没有发出；抛页面级错误或风险提示时可能已发出，由调用方按回执不明处理。"""
+        抛 AlreadyContacted、ProfileChanged、ContactSetupMismatch、NotSubmitted、ActionBudgetExhausted 时一定没有发出；抛页面级错误或风险提示时可能已发出，由调用方按回执不明处理。"""
         if not LIEPIN_FIRST_CONTACT_AUTO:raise liepin_readonly.PlatformWriteDisabled(MANUAL_PHASE)  # 人工阶段：不读页面、不点任何按钮
         session = self.s;page = _detail(session, proof.get('geek_id'))
         if self.configured is not None and _norm(self.configured[1]) != _norm(proof.get('greeting')):raise ContactSetupMismatch('greeting')
@@ -426,7 +439,9 @@ class LiepinContact:
         except SourcingError as exc:
             if liepin_jobs._page_level(exc):raise
             await self._abandon(page, getattr(exc, 'kind', None) or type(exc).__name__)
-            raise
+            from .sourcing_platform import ProfileChanged
+            if isinstance(exc, (ContactSetupMismatch, AlreadyContacted, ProfileChanged)):raise
+            raise NotSubmitted(exc) from exc  # issue #42：都在点 SUBMIT 之前（点击本身的错误在上面单独接住），一定没发出
         log('action', type='liepin_contact', step='submit_clicked', completed=completed)
         button, closed = await self._settle(page)
         log('action', type='liepin_contact', step='settled', receipt=button == CONTINUE, recommend_closed=closed)

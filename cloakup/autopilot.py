@@ -1694,7 +1694,8 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
         """猎聘开聊页面动作确定没发出的三种结果（已沟通过、弹窗与岗位记录对不上、点击前详情页变了）：占过发送就释放占位，不记回执不明。
         返回 True：只放下这一位，接着看下一位；False：结束本批。"""
         current=store.load(case['id']);person=store.candidate(current,cid);m=store._message(person,mid)
-        reason='already_contacted' if isinstance(exc,LC.AlreadyContacted) else 'contact_setup_mismatch' if isinstance(exc,LC.ContactSetupMismatch) else 'profile_changed'
+        reason=('already_contacted' if isinstance(exc,LC.AlreadyContacted) else 'contact_setup_mismatch' if isinstance(exc,LC.ContactSetupMismatch)
+                else 'contact_not_submitted' if isinstance(exc,LC.NotSubmitted) else 'profile_changed')
         if m['status']=='sending':store.abort_send(current,cid,mid,reason)
         elif m['status'] in ('draft','approved'):m.update(status='stale',abort_reason=reason,approved_fingerprint=None)
         if isinstance(exc,LC.AlreadyContacted):
@@ -1702,6 +1703,18 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
             store.audit(current,'first_contact_contacted_elsewhere',candidate_id=cid,message_id=mid,reason='详情页的开聊按钮已是“继续沟通”，未点击、未发出')
             say(person['profile'].get('display_name','候选人')+' 在'+P.label+'上已沟通过，没有点击、没有发出消息；继续查看下一位')
             return True
+        if isinstance(exc,LC.NotSubmitted):
+            # 12-20 issue #42：开聊弹窗里没能完成选择（如“开聊职位”点不到），没点“立即开聊”：一定没发出，不记回执不明、不生成“送达未确认”待办。
+            # 不是设置对不上，不放下岗位；这一位冷却一段时间，结束本批，下一批再试（不连着打开下一位的详情）。
+            until=time.time()+jitter(1800);person['decision_wait_until']=until;person['decision_wait_revision']=current.get('config_revision',0)
+            if not isinstance(getattr(session,'_outreach_set_aside',None),dict):session._outreach_set_aside={}
+            session._outreach_set_aside[cid.removeprefix(P.candidate_prefix)]=until
+            store.audit(current,'first_contact_not_submitted',candidate_id=cid,message_id=mid,cause=exc.cause_code,reason='开聊弹窗里没能完成选择，未点“立即开聊”、未发出')
+            store.save(current)
+            log('state',type='first_contact_refused',case_id=case['id'],candidate_id=cid,actor='executor',reason='contact_not_submitted',cause=exc.cause_code,platform=P.platform)
+            manager.event(job,'step',f'{P.label}开聊弹窗里没能完成选择（{exc.cause_code}）：未点“立即开聊”，没有发出消息，发送占位已释放；这一位稍后再试，结束本批')
+            await P.recommend.close_detail(session)
+            return False
         store.save(current)
         from .job_sourcing import ALTERNATES,UNAVAILABLE
         if isinstance(exc,LC.ContactSetupMismatch) and exc.kind=='greeting' and m.get('text') in ((current.get('job_sourcing') or {}).get(ALTERNATES) or []):
@@ -1942,7 +1955,7 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
         adapter=P.recommend.BossRecommendContact(session,require_greeting_proof=False)
         # 猎聘开聊页面动作确定没发出的结果（BOSS 没有，空元组什么都不接）：已沟通过、弹窗与岗位记录对不上；占位之后再加上点击前发现详情页变了。
         refused=(LC.AlreadyContacted,LC.ContactSetupMismatch) if LC is not None else ()
-        refused_after_claim=refused+(ProfileChanged,) if LC is not None else ()
+        refused_after_claim=refused+(ProfileChanged,LC.NotSubmitted) if LC is not None else ()  # 12-20 issue #42：点“立即开聊”之前出的单条问题
         try:
             proof=await adapter.prepare(case,c,message)
             await adapter.configure(case['job']['label'],text)
