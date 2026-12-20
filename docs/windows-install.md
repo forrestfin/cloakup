@@ -523,6 +523,7 @@ cd /d D:\cloakup
 - 工作台控制台输出 `data\logs\workbench-console-<日期>.log`（启动阶段的报错在这里；保留 14 天）
 - 日报 `data\reports\<日期>.md`；平台日报 `data\reports\<日期>-<boss|liepin>.md|html`（§9.6）；分析结论 `data\analysis\`
 - 模型调用和隔离验收的过程目录（`data\harness\runtimes`、`data\harness\calls`、`data\agent-lab`、`data\scenario-simulation`）由工作台自动只留 7 天，清理记在 `state` 日志 `process_dirs_pruned`；不用手动删
+- 部署目录不在系统盘（如 `D:\cloakup`）时，harness 运行目录（`harness\runtimes`）放在 `%LOCALAPPDATA%\cloakup\harness\runtimes`，不在 `data\` 下（12-20 issue #52）；调用记录仍在 `data\harness\calls`；清理同样覆盖。要换位置设环境变量 `CLOAKUP_HARNESS_RUNTIME_ROOT`
 
 ### 10.4 待办“工作台多次意外退出，启动器已停止自动重启”
 
@@ -567,6 +568,7 @@ BOSS、猎聘的执行浏览器各用自己的资料目录（登录状态、缓�
 | 启动后马上又停了 | `data\launcher\stop` 残留：`del data\launcher\stop` 后再启动（§10.1）。 |
 | 导入配置提示库不空 | （附录 A）工作台在导入前启动过。按附录 A 清空数据库后重新导入。 |
 | 隔离验收全部失败，`data\agent-lab\<验收>\harness\calls\*\cloakup-trace.json` 里是 `TransportClosedError: DeepSeek Harness runtime stdout closed`、`gateway_requests=0` | Harness SDK（`deepseek-harness` 0.2.2rc2）的 Windows 运行程序找不到原生模块 `koffi.node`（它按打包机器上的绝对路径找，wheel 里也没带）。12-11 现场：手动从 npm 取 `@koromix/koffi-win32-x64@3.1.1`，把 `win32_x64\koffi.node` 放进 `.venv` 里 `deepseek_harness_runtime\runtime\win-x64\` 下对应位置，**重启一次工作台**后通过。同一文件里有 `gateway_errors` 时，那是本机桥接口记下的上游失败原因（12-11 起），按原因处理。 |
+| 部署在 D: 盘，隔离验收全部失败（0／N），`cloakup-trace.json` 里 `RuntimeError: Harness未正常完成`、`gateway_requests=0`，运行事件里是 `The specified module could not be found. \\?\D:\snapshot\...\koffi.node` | 打包的 harness 运行时按运行目录所在盘的 `\snapshot` 解析 `koffi.node`，运行目录在 D: 盘就加载失败。12-20 起（issue #52）运行目录不在系统盘时自动放到 `%LOCALAPPDATA%\cloakup\harness`；仍失败就设 `CLOAKUP_HARNESS_RUNTIME_ROOT` 指到 C: 盘上的目录，重启工作台。 |
 | 备份 `backup.log` 最后一行是 FAILED | 看同一行的退出码；常见是备份盘没接上或 `pgpass.conf` 没生成（§7）。 |
 
 仍解决不了：把 `data\logs\error-<日期>.jsonl`、`workbench-console-<日期>.log` 和现象描述交给维护方。

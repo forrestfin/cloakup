@@ -85,3 +85,33 @@ async def test_bridge_accepts_string_content_but_still_rejects_other_blocks_issu
   assert await asyncio.to_thread(post,{'messages':[{'role':'user','content':[{'type':'image','source':{}}]}]})==502
   assert any('text blocks only' in e['error'] for e in rt['errors'])
  finally:await engine.aclose()
+
+
+# 12-20 issue #52 现场：Windows 专用机部署在 D:\cloakup，harness 运行时（打包的 node 单文件）按 D:\snapshot 解析内置 koffi.node，
+# 运行目录也在 D: 盘时加载失败，一轮就 finish_reason=error、网关请求 0 次，隔离验收 0/9。运行目录不在系统盘时改放 %LOCALAPPDATA%。
+from cloakup.harness_runtime import runtime_root,RUNTIME_ROOT_ENV
+from pathlib import Path
+
+def test_runtime_root_moves_off_data_drive_on_windows():
+ env={'SystemDrive':'C:','LOCALAPPDATA':r'C:\Users\cloakup\AppData\Local'}
+ assert runtime_root(r'D:\cloakup\data',environ=env,windows=True)==Path(r'C:\Users\cloakup\AppData\Local')/'cloakup'/'harness'
+
+def test_runtime_root_unchanged_on_system_drive_and_off_windows(tmp_path):
+ env={'SystemDrive':'C:','LOCALAPPDATA':r'C:\Users\cloakup\AppData\Local'}
+ assert runtime_root(r'c:\cloakup\data',environ=env,windows=True)==Path(r'c:\cloakup\data')/'harness'
+ assert runtime_root(r'D:\cloakup\data',environ={'SystemDrive':'C:'},windows=True)==Path(r'D:\cloakup\data')/'harness'  # 没有 LOCALAPPDATA 就不动
+ assert runtime_root(tmp_path,environ={},windows=False)==tmp_path/'harness'
+
+def test_runtime_root_env_override(tmp_path):
+ assert runtime_root(r'C:\cloakup',environ={RUNTIME_ROOT_ENV:str(tmp_path/'rt')},windows=True)==tmp_path/'rt'
+ assert runtime_root(tmp_path,environ={RUNTIME_ROOT_ENV:str(tmp_path/'rt')},windows=False)==tmp_path/'rt'
+
+async def test_runtime_lives_under_runtime_root_and_trace_stays_under_root(tmp_path,monkeypatch):
+ monkeypatch.setenv(RUNTIME_ROOT_ENV,str(tmp_path/'elsewhere'))
+ class Client:
+  async def create(self,**kw):return NS(content=[NS(type='text',text='{"ok":true}')],stop_reason='end_turn',usage=NS(input_tokens=1,output_tokens=2))
+ engine=HarnessPlanner(NS(client=Client()),tmp_path/'root')
+ assert await engine.json(system='只输出JSON',content='返回ok',schema={'type':'object','required':['ok'],'properties':{'ok':{'type':'boolean'}}})=={'ok':True}
+ trace=engine.last_trace
+ assert Path(trace['runtime_home']).parent==tmp_path/'elsewhere'/'runtimes' and trace['gateway_requests']==1
+ assert (tmp_path/'root'/'harness'/'calls'/trace['session_id']/'cloakup-trace.json').is_file() and not (tmp_path/'root'/'harness'/'runtimes').exists()
