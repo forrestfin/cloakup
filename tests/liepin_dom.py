@@ -92,7 +92,8 @@ def fixture(name):
 def run(program, **values):
     """在假 DOM 环境里跑一段 JS（program 是函数体，用 return 返回可 JSON 化的结果）；values 以 V.<名字> 传入。"""
     script = DOM_JS.replace('VALUES', json.dumps(json.dumps(values, ensure_ascii=False))).replace('PROGRAM', program)
-    done = subprocess.run([node(), '-e', script], capture_output=True, text=True, timeout=30)
+    # 12-20 issue #51：脚本从 stdin 传（`node -`），不进命令行；Windows 命令行约 32767 字符上限，大夹具会 WinError 206。
+    done = subprocess.run([node(), '-'], input=script, capture_output=True, text=True, encoding='utf-8', timeout=30)
     if done.returncode: raise AssertionError(done.stderr[-3000:])
     return json.loads(done.stdout)
 

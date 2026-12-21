@@ -87,3 +87,21 @@ def test_contact_selectors_match_the_synthetic_dialogs(prefix):
     assert count(fixture('resume.html').replace('<!--PROMO-->', job_dropdown([job, job], prefix, holder=True)), ls.selector('contact.job_list')) == 1
     # 详情页本身（没有弹窗时）不在开聊弹窗的禁区里，禁区只管弹窗和下拉里的东西。
     assert count(fixture('resume.html'), ls.CONTACT_FORBIDDEN) == 0
+
+
+def test_dom_helper_sends_script_on_stdin_not_command_line_12_20(monkeypatch):
+    # 12-20 issue #51 现场：Windows 上夹具 HTML 连同页面脚本拼进 `node -e`，超过命令行约 32767 字符上限，
+    # 抛 FileNotFoundError [WinError 206]，猎聘测试整批跑不了。脚本改从 stdin 传，命令行只留 `-`；输出按 UTF-8 读。
+    import subprocess
+    from tests import liepin_dom
+    big = '猎聘' * 20000  # 40000 字，超过 Windows 命令行上限
+    seen = []
+    real = subprocess.run
+    def spy(argv, **kw):
+        seen.append((argv, kw));return real(argv, **kw)
+    monkeypatch.setattr(liepin_dom.subprocess, 'run', spy)
+    assert liepin_dom.run('return V.big.length;', big=big) == len(big)
+    assert liepin_dom.run('return V.big.slice(0,2);', big=big) == '猎聘'
+    argv, kw = seen[0]
+    assert sum(len(a) for a in argv[1:]) < 100 and big[:10] not in ' '.join(argv)
+    assert kw.get('encoding') == 'utf-8' and len(kw['input']) > len(big)
