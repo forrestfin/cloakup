@@ -215,3 +215,14 @@ async def test_boss_greeting_rotates_by_day_through_the_settings_write_12_09(env
  assert await gp.ensure(m,j,s,c) and wrote==[today]
  state=m.db.list('greeting_readiness')[0]
  assert state['status']=='verified' and state['expected_text']==today and m.cases.load(c['id'])['platform_greeting_text']==today
+
+
+async def test_missing_edit_control_logs_the_row_control_shapes_12_20(monkeypatch):
+ # 12-20 本机现场：BOSS 新版招呼语页（set_v2）行右侧的编辑入口是无文字的图标，认不出；不点任何控件，记下控件结构（不含文字）供对照。
+ shapes=[{'tag':'i','classes':'icon-x','in_row':False,'w':16,'h':16,'text_len':0,'attrs':[],'children':0}]
+ before={'enabled':True,'open_editor':False,'rows':[{'title':'招聘顾问','text':'旧','edit_path':None,'control_labels':[],'control_shapes':shapes}]}
+ logged=[];monkeypatch.setattr('cloakup.logbook.log',lambda _category,**kw:logged.append(kw))
+ click=AsyncMock();monkeypatch.setattr(gp,'_click',click)
+ with pytest.raises(gp.GreetingUnavailable,match='唯一的编辑控件'):await gp.synchronize(NS(page=NS(frames=[])),'招聘顾问','新话术',before,AsyncMock(),lambda:None)
+ click.assert_not_awaited()
+ assert logged==[{'type':'greeting_controls','step':'edit_missing','actor':'executor','platform':'boss','labels':0,'shapes':shapes}]
