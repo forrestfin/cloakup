@@ -199,7 +199,7 @@ def _account_docs(db,platform:str)->list[tuple[str,str]]:
     from .greeting_policy import key as greeting_key
     A=sp.adapter_for(platform);env=A.environment_id
     want=[('action_budget',env),('executor_duty',env),('platform_quota',platform),('outreach_level',platform),(LIST,LIST_ID if platform=='boss' else platform),
-          ('page_health',A.state_key),('page_recovery',page_problem_key(platform)),('system_draft',A.state_key)]
+          ('page_health',A.state_key),('page_recovery',page_problem_key(platform)),('system_draft',A.state_key),('inbox_catchup',platform)]
     found=[(k,i) for k,i in want if db.revision(k,i)]
     for kind in ('chat_import_job_'+platform,'chat_reload_day' if platform=='boss' else 'chat_reload_day_'+platform):found+=[(kind,i) for i,_ in db.revisions(kind)]
     cases={c['id'] for c in _platform_cases(db,platform)}

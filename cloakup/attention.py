@@ -985,6 +985,18 @@ class AttentionStore:
                 '已做：这几条没有接手、没有回复，今天不再点开；其他来信、回复和首聊照常，任务没有暂停。'
                 '需要：请在 '+adapter.label+' 沟通页看一下带未读的新会话，属于在招岗位的由顾问直接回复；系统明天还会再试，接手成功后此待办自动关闭，也可以写一句说明后关闭。',
                 count=unreadable,platform=adapter.platform)
+        # 12-22 issue #39：中断后补读仍没找到、或点开后认不出岗位的新来信。只写条数和中断时段；接手成功（记录清掉）或一周没再看到后自动关闭。
+        from . import inbox_catchup
+        for adapter in registered():
+            missed=inbox_catchup.stuck(self.db,adapter.platform)
+            if not missed:continue
+            stamp=lambda at:datetime.fromtimestamp(at,report_timezone()).strftime('%m-%d %H:%M')
+            gap=missed['gap'];span='（最近一次中断：'+stamp(gap['from'])+' 到 '+stamp(gap['to'])+'）' if gap.get('from') and gap.get('to') else ''
+            add('inbox_missed:'+adapter.platform+':'+str(int(missed['latest'])),'inbox_missed',adapter.label+' 上有新来信没能接手',
+                '发生了什么：'+adapter.label+' 上有 '+str(missed['count'])+' 条新来信，系统往下翻沟通列表没找到，或点开后认不出属于哪个岗位'+span+'。'
+                '已做：这几条没有接手、没有回复；其他来信、回复和首聊照常，任务没有暂停。'
+                '需要：请在 '+adapter.label+' 沟通页'+('的“新招呼”里' if adapter.platform=='liepin' else '')+'查看还没回的新会话，属于在招岗位的由顾问直接回复。系统还会有限次再找，接手成功后此待办自动关闭，也可以写一句说明后关闭。',
+                count=missed['count'],platform=adapter.platform)
         # 12-07 管理员：平台日报用飞书发给管理员；重试用完仍没发出就生成待办，之后发出或关掉自动发送即自动关闭。
         from .platform_report import KIND as PR_KIND, settings as pr_settings
         if pr_settings(self.db)['enabled']:

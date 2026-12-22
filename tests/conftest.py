@@ -27,6 +27,7 @@ def _pinned_limits(request, monkeypatch):
     monkeypatch.setattr('cloakup.account_execution.POLL_DAY_SPREAD', None)
     monkeypatch.setattr('cloakup.account_execution.DUTY_WORK_SPREAD', None)
     monkeypatch.setattr('cloakup.job_quota.DAILY_VOLUME_SPREAD', None)   # 12-09：每天首聊上限取 85%–100% 另有用例
+    monkeypatch.setattr('cloakup.inbox_catchup.GAP_SECONDS', None)   # 12-22：中断后往下多读几屏另有用例（tests/test_inbox_catchup.py）
     # 12-11：状态快照没变化就沿用上一份、两次重算至少隔约 10 秒（workbench.SNAPSHOT_REUSE）另有用例；默认关掉，用例改完数据马上能读到新状态。
     monkeypatch.setattr('cloakup.workbench.SNAPSHOT_REUSE', False, raising=False)
     if request.node.get_closest_marker('real_limits'):return

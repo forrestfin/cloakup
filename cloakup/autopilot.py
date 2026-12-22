@@ -1261,6 +1261,65 @@ async def _flush_release(P,session):
     log('action',type='release_selection',platform=P.platform,chat_id=chat_id,released=bool(released),actor='executor')
 
 
+MISSED_SCROLL_ROOM=30  # 为漏掉的新会话滚列表前，本小时至少还剩这么多次页面操作（一段最多 20 屏，余下的留给打开和回复）
+
+
+def _noted_job(P,db,chat_id):
+    """导入闸以前（不论哪天）看到的这条会话的沟通职位；认不出返回空字符串，没看过返回 None。"""
+    kind=getattr(P.chat,'IMPORT_SKIP_KIND',None)
+    try:return (db.get(kind,chat_id).get('job') or '') if kind else None
+    except FileNotFoundError:return None
+
+
+def missed_chats(manager,case,P,listed):
+    """12-22 issue #39：本岗位这一轮要从列表里滚出来的、还没接手的新会话（inbox_catchup.wanted）。已在列表里的、别的岗位已接手的、
+    已放下的、以前看过是别的职位的不找；今天还能不能为本岗位点开照旧由导入闸决定。"""
+    from . import inbox_catchup
+    db=manager.cases.db;gate=getattr(P.chat,'import_gate',None);gate=gate(db) if gate else None
+    titles=getattr(P.chat,'import_titles',None);titles=titles(case) if titles else case['job']['label']
+    # 与导入闸同一口径的规整：平台自己的 _norm_job。
+    norm=getattr(P.chat,'_norm_job',lambda v:re.sub(r'\s+','',str(v or '')));names={norm(t) for t in ((titles,) if isinstance(titles,str) else titles)}
+    def allowed(chat_id):
+        if chat_id in listed or chat_id in case.get('deferred_chat_ids',[]) or bind_chat(case,{'chat_id':chat_id,'text':''}):return False
+        shown=_noted_job(P,db,chat_id)
+        if shown and shown not in names or gate and not gate(chat_id,titles):return False
+        return not claimed_elsewhere(manager,case,chat_id)
+    return inbox_catchup.wanted(db,P.platform,case['id'],allowed)
+
+
+def _round_strays(session):
+    """本轮为补读、为漏掉的会话往下滚时带回来的会话。各岗位共用本轮的列表缓存（_chat_list_round），别的岗位从缓存里拿到它们时不能当成新来信接手。"""
+    snap=getattr(session,'_chat_list_round',None)
+    return snap.setdefault('strays',set()) if isinstance(snap,dict) else set()
+
+
+def _platform_job_names(manager,case,P):
+    """本岗位和同平台未停止任务里各岗位的职位名（规整后）：会话属于其中之一就还是我们的，不算“别的职位”。"""
+    execution=getattr(manager,'account_execution',None);cases=[case]
+    for cid in {cid for m in (execution.members() if execution else []) if m.get('status') not in ('stopped','completed') for cid in m.get('case_ids',[]) if cid!=case['id']}:
+        try:cases.append(manager.cases.load(cid))
+        except (FileNotFoundError,KeyError,ValueError):continue
+    titles=getattr(P.chat,'import_titles',None);norm=getattr(P.chat,'_norm_job',lambda v:re.sub(r'\s+','',str(v or '')));names=set()
+    for c in cases:
+        if (c.get('platform') or 'boss')!=P.platform or not (c.get('job') or {}).get('label'):continue
+        found=titles(c) if titles else c['job']['label'];names|={norm(t) for t in ((found,) if isinstance(found,str) else found)}
+    return names
+
+
+def review_missed_chats(manager,case,P):
+    """收件做完后过一遍记录：本岗位或同任务其他岗位接手了的清掉，认出是别的职位的不用人看，找过几次仍没着落的留给待办（attention 的 inbox_missed）。"""
+    from . import inbox_catchup
+    db=manager.cases.db;names=None
+    def outcome(chat_id):
+        nonlocal names
+        if bind_chat(case,{'chat_id':chat_id,'text':''}) or claimed_elsewhere(manager,case,chat_id):return 'taken'
+        shown=_noted_job(P,db,chat_id)
+        if not shown:return None if shown is None else 'unreadable'
+        if names is None:names=_platform_job_names(manager,case,P)
+        return None if shown in names else 'other_job'  # 是我们另一个岗位的、那个岗位还没接手：照常计次，找不到要有待办
+    inbox_catchup.review(db,P.platform,outcome)
+
+
 async def sync_and_follow(manager,job,session,case):
     store=manager.cases
     verified=set();P=adapter_of(session)
@@ -1274,7 +1333,14 @@ async def sync_and_follow(manager,job,session,case):
     # 12-02 第 3b 批 Task 6：猎聘岗位里有未对上的首聊记录（或已放开自动首聊）时同一趟再读“我发起的”标签；预筛通过的行才标 pending_first_contact、才会被打开。
     FM=_first_contact_matcher(P) if P.writes_enabled else None
     list_read_at=time.time()  # 12-11：存摘要时一并记下读列表的时刻（own_send_row 用）；列表可能是本轮更早读的，这个时刻只会偏晚、判断偏保守
-    rows=await P.chat.open_menu(session,initiated=True) if FM and FM.wants_initiated(store.list(),P.outreach_enabled) else await P.chat.open_menu(session)
+    # 12-22 issue #39：距上次正常收件超过 1 小时（停机、暂停、隔夜），这一轮多往下读几屏；恢复／重启后的只读轮、已撤下的岗位不做。
+    from . import inbox_catchup
+    db=getattr(store,'db',None)
+    catching=db is not None and P.writes_enabled and not withdrawn and not job['params'].get('recovery_round')
+    gap=catching and hasattr(P.chat,'read_further') and inbox_catchup.due(db,P.platform,case['id'])
+    menu={'further':inbox_catchup.GREETING_PAGES} if gap and hasattr(P.chat,'greetings_offscreen') and not inbox_catchup.reusable(P,session) else {}
+    if FM and FM.wants_initiated(store.list(),P.outreach_enabled):menu['initiated']=True
+    rows=await P.chat.open_menu(session,**menu)
     if FM:
         # 12-07：以前判 ambiguous 的记录重新打开核对一次（之后分不清时还比会话头部）。
         if FM.reopen_ambiguous(case,store.db):store.save(case);case=store.load(case['id'])
@@ -1292,13 +1358,47 @@ async def sync_and_follow(manager,job,session,case):
         for _mid,chat_id in gone:
             from .logbook import log
             log('state',type='first_contact_check',case_id=case['id'],chat_id=chat_id,actor='executor',reason='gone')
-    rows=await P.chat.include_chat_rows(session,rows,reveal)
+    caught_up=False;catch_counted=frozenset();look=[]
+    # opened_from：没绑定候选人也照常处理的行：第一屏的、已放下和曾经找不到的（照旧按各自的退避复核）；其余滚动时路过的见下面的过滤。
+    opened_from={r['chat_id'] for r in rows}|set(case.get('deferred_chat_ids',[]))|set(case.get('missing_chat_ids',[]))
+    strays=_round_strays(session)
+    if gap:
+        extra,caught_up=await inbox_catchup.read_further(P,session,db,case['id'],rows)
+        # 往下读到的、本机没接手的会话只留漏掉的新来信：猎聘在“新招呼”里，BOSS 未读角标带数字；其余多是管理员以前手动聊过的，不接手。
+        fresh=[r for r in extra if not bind_chat(case,r) and P.chat.importable(case,r) and (P.platform!='boss' or r.get('counted'))]
+        inbox_catchup.note_seen(db,P.platform,[{'chat_id':r['chat_id'],'at':inbox_catchup.row_time(r)} for r in fresh],case['id'] if P.platform=='boss' else None)
+        known=inbox_catchup.load(db,P.platform)['chats']  # 超过 7 天的没有记下，也不打开
+        opened_from|={r['chat_id'] for r in fresh if r['chat_id'] in known}
+        strays|={r['chat_id'] for r in extra}
+        rows=[*rows,*extra];catch_counted=frozenset(r['chat_id'] for r in extra if r.get('counted'))
+    rows=await P.chat.include_chat_rows(session,rows,reveal);opened_from|=set(reveal)
+    if catching:
+        listed={r['chat_id'] for r in rows}
+        # 猎聘滚出来的行没有“新招呼”标记，路过的不接手（以前也不接手）；BOSS 往下补读时看过没有未读数字的也不接手，其余照旧。
+        if P.platform=='boss':opened_from|={r['chat_id'] for r in rows if r.get('counted') is not False and r['chat_id'] not in strays}
+        offscreen=getattr(P.chat,'greetings_offscreen',None)
+        if offscreen:inbox_catchup.note_seen(db,P.platform,offscreen(session,rows))
+        look=missed_chats(manager,case,P,listed&opened_from)
+        # 单独滚一次：本小时余量不够整段滚动时先不找；滚到一半预算用完也不影响已经读到的会话。每找一次都计次数。
+        room=getattr(session,'page_budget_headroom',None)
+        if look and (room is None or room(MISSED_SCROLL_ROOM)):
+            from .account_execution import ActionBudgetExhausted
+            inbox_catchup.note_tried(db,P.platform,look,f"{job.get('id')}:{job['autopilot_cycle']}" if job.get('autopilot_cycle') else None)
+            try:rows=await P.chat.include_chat_rows(session,rows,look)
+            except ActionBudgetExhausted:pass
+            strays|={r['chat_id'] for r in rows}-listed
+            opened_from|=set(look)
+            # 记录里的猎聘会话都来自“新招呼”标签（且不在“我发起的”里）；是不是候选人发起，打开后照旧由会话来源闸门核实。
+            if offscreen:rows=[dict(r,new_greeting=True) if r['chat_id'] in look and 'initiated' not in r else r for r in rows]
+        rows=[r for r in rows if r['chat_id'] in opened_from or bind_chat(case,r)]
+    elif strays:rows=[r for r in rows if r['chat_id'] in opened_from or r['chat_id'] not in strays or bind_chat(case,r)]
     case=note_deferred_not_listed(store,case,rows,reveal)  # 12-14：滚过仍没出现的到期放下会话记一次失败并退避，不每轮重滚
     probe=None;counted=None
     if hasattr(P.chat,'unread_probe'):
         # 诊断读取不能影响这一轮：会话对象不完整等读不出的情况直接跳过；风险提示、页面级问题照常抛出。
         try:raw=await P.chat.unread_probe(session);probe=unread_probe(raw);counted=counted_unread(raw)
         except (AttributeError,TypeError,ValueError):probe=None;counted=None
+    if counted is not None:counted|=catch_counted
     if probe:
         from .logbook import log
         log('state',type='row_unread_probe',platform=P.platform,case_id=case['id'],actor='executor',**probe)
@@ -1542,6 +1642,9 @@ async def sync_and_follow(manager,job,session,case):
             log('state',type='idle_open_backoff',platform=P.platform,case_id=case['id'],candidate_id=fresh['id'],actor='executor',reason=sorted(reasons),count=idle,next_at=fresh['idle_open']['next_at'])
         await _release_selection(P,session,row['chat_id'])
     await _flush_release(P,session)
+    if catching:
+        review_missed_chats(manager,store.load(case['id']),P)
+        if caught_up or not gap:inbox_catchup.finish(db,P.platform,case['id'],caught_up=caught_up)  # 预算用完没读完的，下一轮再补读
     if FM:settle_first_contacts(manager,job,case['id'],rows,FM,P.platform)
     if deferred_row:
         raise deferred_row

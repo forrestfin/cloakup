@@ -31,7 +31,7 @@ from . import liepin_access
 from .access import stop_for_risk_notice
 from .liepin_access import state_risk  # 同 access.state_risk，另把弹窗标题里的可疑词算作风险提示（11-29 审阅修复 A1b）
 from .boss_chat import (ChatSelectionUnavailable, SendAborted, _chat_round, _fill_round, _fresh_round, _known_position, _known_row, _note_header_jobs, _note_position,
-                        _paced_scroll, _reveal, _selection_timeout, _spend_scroll, begin_list_round, end_list_round, list_changed, verify_after_click_timeout)
+                        _paced_scroll, _read_further, _reveal, _selection_timeout, _spend_scroll, begin_list_round, end_list_round, list_changed, verify_after_click_timeout)
 from .boss_chat import daily_reload_gate as _daily_reload_gate
 from .liepin_selectors import CHAT_FORBIDDEN, CHAT_ID_PATTERN, CHAT_NEVER_CLICK_WORDS, REGISTRY, inject, selector
 from .sourcing import SourcingError
@@ -157,6 +157,10 @@ RECOVERY_GUARD_JS = inject(r'''(()=>{
 
 # 滚动会话列表（与 boss_chat.LIST_SCROLL_JS 同一写法，行定位换成猎聘的）：top 回顶部，next 下移约一屏，数值回到记下的位置。
 LIST_SCROLL_JS = inject(r'''((mode)=>{const items=document.querySelectorAll('@@chat.row@@');if(!items.length)return null;const at=typeof mode==='number';for(let e=items[0].parentElement;e&&e!==document.body&&e!==document.documentElement;e=e.parentElement){if(e.scrollHeight<=e.clientHeight+1)continue;const before=e.scrollTop;e.scrollTop=at?mode:mode==='top'?0:before+Math.max(1,Math.floor(e.clientHeight*0.8));if(e.scrollTop!==before||before>0||mode==='top'||at)return {moved:e.scrollTop!==before,end:e.scrollTop+e.clientHeight>=e.scrollHeight-1,via:'container',pos:e.scrollTop};}if(at)return null;const target=items[mode==='top'?0:items.length-1];target.scrollIntoView({block:mode==='top'?'start':'end',behavior:'instant'});return {moved:true,end:false,via:'into_view',pos:null};})(MODE)''')
+
+# 12-22 issue #39：在“新招呼”标签里往下滚：“全部”的行仍在 DOM 里但不可见，只按可见的行找滚动容器。
+TAB_SCROLL_JS = LIST_SCROLL_JS.replace("const items=document.querySelectorAll('" + inject('@@chat.row@@') + "');", "const items=Array.from(document.querySelectorAll('" + inject('@@chat.row@@') + "')).filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0});")
+assert TAB_SCROLL_JS != LIST_SCROLL_JS
 
 # 列表标签（12-01 任务 0）：各标签的文字与是否选中、可见的会话行标识、可见的空状态、会话区是否打开（头部、选中的行）。只读。
 TAB_ALL, TAB_GREETING, TAB_INITIATED = '全部', '新招呼', '我发起的'
@@ -354,27 +358,49 @@ async def _settled_guard_state(page, session=None):
 ROW_WAIT_READS = 8
 
 
-async def open_menu(session, initiated=False):
+async def open_menu(session, initiated=False, further=0):
     """读沟通列表：每次先查登录、验证、风险提示和看不懂的弹窗（复用本轮列表时也查）；列表滚回顶部（计 1 次页面操作）后读行。
     列表上分不出候选人和其他猎头，全部返回；点开后的头部核验决定是不是候选人会话。
     可写时（12-01 3a 设计 5.3）每轮先读一次“新招呼”标签（点进去、读可见的行、点回“全部”，两次点击计页面操作），行上标 new_greeting；
     标签不在、点不开或余量不够时这一轮一个都不标，不报页面级问题。只读时不点标签，一律 False。
+    further（12-22 issue #39，中断后第一轮正常收件）：“新招呼”标签里最多再往下读几屏；余量不够就只读第一屏。
     initiated=True（12-02 第 3b 批 Task 6，由调用方决定：本机有未对上的首聊记录，或已放开自动首聊）时同一趟再读“我发起的”标签
     （新招呼 → 我发起的 → 全部，三次点击；余量不够三次就两个都不读），行上标 initiated；本轮已读过“新招呼”但没读过“我发起的”时不为它再点一趟。"""
     await _goto_chat(session)
     await _guard(session)
     snap = _fresh_round(session)
-    if snap and 'new_greetings' in snap:return _flagged(snap['rows'], snap['new_greetings'], snap.get('initiated'))
-    greetings, started = await _new_greetings(session, _selection_page(session), initiated) if _writes_enabled() else (set(), None)
+    if snap and 'new_greetings' in snap and (snap.get('further') or 0) >= further:return _flagged(snap['rows'], snap['new_greetings'], snap.get('initiated'))
+    greetings, started = await _new_greetings(session, _selection_page(session), initiated, further) if _writes_enabled() else (set(), None)
     rows = [dict(r) for r in snap['rows']] if snap else await _read_rows(session)
     snap = _fresh_round(session)
-    if snap:snap.update(new_greetings=greetings, initiated=started)
+    if snap:snap.update(new_greetings=greetings, initiated=started, further=further)
     return _flagged(rows, greetings, started)
 
 
 def _flagged(rows, greetings, started=None):
     # initiated：读成了“我发起的”才是 True／False；这一轮没读成（没要求、余量不够、标签不在、没画出来、出错）是 None，调用方不能当成“不在里面”。
     return [dict(r, new_greeting=r['chat_id'] in greetings, initiated=None if started is None else r['chat_id'] in started) for r in rows]
+
+
+def _greeting_read(session):
+    read = getattr(session, '_liepin_greetings', None)
+    return read if isinstance(read, dict) else {'rows': {}, 'started': None, 'further': 0}
+
+
+def greetings_offscreen(session, rows):
+    """12-20 现场（issue #39）：最近一次“新招呼”标签里读到、但不在 rows（“全部”已读到的行）里的会话，连同行上的时间。
+    以前这些会话直接被丢掉：标记只打在“全部”第一屏的行上。“我发起的”里也有的不算候选人发起。"""
+    from .inbox_catchup import row_time
+    read = _greeting_read(session);seen = {r['chat_id'] for r in rows} | set(read['started'] or ())
+    return [{'chat_id': chat_id, 'at': row_time(row)} for chat_id, row in read['rows'].items() if chat_id not in seen]
+
+
+async def read_further(session, rows, pages):
+    """12-22 issue #39：中断后在“全部”里多往下读几屏（已接手会话的新消息也在这里）；“新招呼”里已多读的屏数从 pages 里扣。"""
+    read = _greeting_read(session);used = read['further'];ids = set(read['rows']) - set(read['started'] or ())
+    async def mark(new):return [dict(r, new_greeting=r['chat_id'] in ids) for r in new]  # 第一屏的行读列表时已标；“我发起的”里也有的不标
+    extra, complete, more = await _read_further(session, rows, max(0, pages - used), lambda expr: evaluate(session, expr), ROWS_JS, LIST_SCROLL_JS, mark)
+    return extra, complete, used + more
 
 
 async def _listed_rows(session):
@@ -453,12 +479,13 @@ async def _switch_tab(session, page, label):
     return False, state
 
 
-async def _new_greetings(session, page, initiated=False):
+async def _new_greetings(session, page, initiated=False, further=0):
     """读“新招呼”标签下可见的会话（12-01 任务 0：“全部”的行仍在 DOM 里但不可见，只取可见行），再点回“全部”。读不到返回空集合，不抛页面级问题。
     12-01 审阅修复 1：点击超时、目标不安全等出错同样只放下本轮导入（3a Review Focus 4），风险提示和页面级问题照常抛出；出错后尽量点回“全部”。
     12-02 第 3b 批 Task 6：initiated 时中间再点一次“我发起的”读可见行（行结构按与其他标签相同处理，待核实）；返回（新招呼的会话，我发起的会话；后者这一轮没读成时为 None）。
     “我发起的”标签不在：只读“新招呼”（两次点击）；余量不够这一趟要的点击数：两个都不读。"""
     from .account_execution import ActionBudgetExhausted
+    session._liepin_greetings = None  # 只认这一次读到的（greetings_offscreen）
     state = await _bound_read(page, TABS_JS) or {}
     texts = [t.get('text') for t in state.get('tabs') or []]
     selected = [t.get('text') for t in state.get('tabs') or [] if t.get('selected')]
@@ -476,6 +503,19 @@ async def _new_greetings(session, page, initiated=False):
         ok, state = await _switch_tab(session, page, TAB_GREETING)
         ids = set(state.get('rows') or []) if ok else set()
         if not ok:_log('unrendered')
+        # 12-22 issue #39：行上的时间一并读下（只读，不计页面操作）；中断后再往下读几屏，读完回到顶部，下次仍从第一屏读起。
+        shown = {r['chat_id']: r for r in await _bound_read(page, ROWS_JS) or [] if r.get('chat_id') in ids} if ids else {}
+        deeper = 0
+        if ids and further and (not headroom or headroom((2 if initiated else 1) + further + 1)):
+            scroll = lambda mode: _bound_read(page, TAB_SCROLL_JS.replace('MODE', json.dumps(mode)))
+            while deeper < further:
+                moved = await _paced_scroll(session, scroll, 'next')
+                if not moved:break
+                deeper += 1
+                new = [r for r in await _bound_read(page, ROWS_JS) or [] if r.get('chat_id') and r['chat_id'] not in shown]
+                for r in new:shown[r['chat_id']] = r;ids.add(r['chat_id'])
+                if not new or moved.get('end') or moved.get('moved') is False:break
+            await _paced_scroll(session, scroll, 'top')
         started = None
         if initiated:
             ok, state = await _switch_tab(session, page, TAB_INITIATED)
@@ -483,6 +523,7 @@ async def _new_greetings(session, page, initiated=False):
             if not ok:_log('initiated_unrendered')
         back, _ = await _switch_tab(session, page, TAB_ALL)
         if not back:_log('return_failed', level='error')  # 停在“新招呼”上：下一轮读列表前先点回“全部”
+        session._liepin_greetings = {'rows': {i: shown.get(i, {}) for i in ids}, 'started': started, 'further': deeper}
         _log('read', count=len(ids), **({'initiated': len(started)} if started is not None else {}))
         return ids, started
     except ActionBudgetExhausted:

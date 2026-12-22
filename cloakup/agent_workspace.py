@@ -96,7 +96,7 @@ def source_digest(case):
 
 
 # 11-28 猎聘第 1 批：发布签名按平台拆分。共用文件改了所有平台都要重新验收；平台文件只影响本平台，改一个网站的适配不使另一个网站的已发布版本失效。
-SHARED_RUNTIME_FILES=('agent_workspace.py','conversation_semantics.py','decision_runtime.py','autonomy.py','communication_policy.py','action_gateway.py','workbench.py','task_policy.py','account_execution.py','facts.py','faq.py','task_planning.py','prompts.py','browser.py','autopilot.py','selection_recovery.py','browser_diagnostics.py','dom_reader.py','executor_check.py','platform.py','scenario_workspace.py','harness_runtime.py','greeting_policy.py','frame_actions.py','job_sourcing.py','screening.py','job_quota.py','page_advisor.py','sourcing_platform.py','contact_filter.py','outreach_level.py')
+SHARED_RUNTIME_FILES=('agent_workspace.py','conversation_semantics.py','decision_runtime.py','autonomy.py','communication_policy.py','action_gateway.py','workbench.py','task_policy.py','account_execution.py','facts.py','faq.py','task_planning.py','prompts.py','browser.py','autopilot.py','selection_recovery.py','browser_diagnostics.py','dom_reader.py','executor_check.py','platform.py','scenario_workspace.py','harness_runtime.py','greeting_policy.py','frame_actions.py','job_sourcing.py','screening.py','job_quota.py','page_advisor.py','sourcing_platform.py','contact_filter.py','outreach_level.py','inbox_catchup.py')
 # 11-29 猎聘第 2 批 Task 9：猎聘的页面模块，加上 liepin_* 导入闭包里的平台文件：liepin_chat 复用 boss_chat 的列表轮次、滚动与重载闸门，
 # boss_chat 又导入 boss_contact、boss_selectors，boss_contact 导入 boss_recommend（修正轮 1 R2，守卫测试按传递闭包核对）；这些改了猎聘的已发布版本同样失效。
 PLATFORM_RUNTIME_FILES={'boss':('boss_chat.py','boss_contact.py','boss_recommend.py','boss_selectors.py','boss_adapter.py','boss_access.py'),
