@@ -123,7 +123,7 @@ def label_platform_todos(desired,members,cases,runs,errands):
         if isinstance(item.get('detail'),str):item['detail']=item['detail'].replace('BOSS',label)
 
 
-AUTO_CLOSE_ONLY=('schedule_never_runs','launcher_halted','audit_migration_failed','platform_report_failed','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift','browser_isolation',
+AUTO_CLOSE_ONLY=('schedule_never_runs','notifications_unconfigured','launcher_halted','audit_migration_failed','platform_report_failed','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift','browser_isolation',
                  # 12-02 猎聘第 3b 批 Task 5：招呼语含联系方式的待办只随岗位话术改好关闭。fix round 1：代点待办、开聊弹窗对不上的待办可以写说明手动关闭
                  # （分别是决定不联系这一位、让下一批在页面上重新核对；执行器在安全点照此处理记录）。
                  'liepin_greeting_contact',
@@ -953,6 +953,15 @@ class AttentionStore:
         for item in bi_todos(self.db.list(BI_KIND)):
             # 不用 platform 引用：正文里同时写着两个平台，不能被 label_platform_todos 换掉。
             add(item['key'],'browser_isolation',item['title'],item['detail'])
+        # 12-20 issue #40：任务启用了飞书通知但运行环境缺应用凭据：待办和简历一条都推不出去，原来只在任务设置里有一句话，积压了 32 条没人发现。
+        from .task_notifications import enabled_tasks,missing_credentials
+        missing=missing_credentials();waiting=enabled_tasks(self.db) if missing else []
+        if waiting:
+            add('notifications_unconfigured','notifications_unconfigured','飞书通知没有配置好，提醒和简历都推不出去',
+                '发生了什么：任务'+'、'.join('「'+str((t.get('config') or {}).get('name') or t['id'][:8])+'」' for t in waiting[:5])+'启用了飞书通知，但运行环境缺少 '+'、'.join(missing)+'。'
+                '已做：通知先存着，没有发送；补齐后仍有效的会自动补推，已处理的待办不再推。'
+                '需要：在飞书开放平台的自建应用“凭证与基础信息”里取 App ID 和 App Secret；Windows 专用机写进部署目录的 data/docker/lark.env（LARK_APP_ID=、LARK_APP_SECRET= 各一行），Docker 部署设成环境变量，然后重启工作台。不要把 Secret 填进页面或发给别人。'
+                '不需要飞书通知的，在任务设置里关掉即可。配置好或关掉后此待办自动关闭。')
         # 12-03 Windows 本机迁移 Task 3：启动器 1 小时内满 5 次意外退出后停止自动重启（scripts/windows_run.py 写 halted.json），
         # 标记在就出待办，不在就自动关闭（管理员手动重启后，启动器等工作台连续运行满 10 分钟才删掉标记）。
         from datetime import datetime

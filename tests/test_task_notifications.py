@@ -398,3 +398,27 @@ async def test_resume_with_unconfirmed_delivery_is_not_replayed_to_a_new_group_1
  task['config']['notifications']['resume_chat_id']='oc_newgroup';m.db.put('task',task['id'],task)
  await n.tick(m);await n.tick(m)
  assert not m._notification_client.calls and not [r for r in m.db.list(n.KIND) if r['destination']=='oc_newgroup']
+
+
+async def test_missing_credentials_are_visible_and_close_by_themselves_12_20(env,monkeypatch):
+ # issue #40：没配飞书凭据，32 条通知一直等着，页面上只在任务设置里有一句话，没人发现。
+ from cloakup.attention import AttentionStore
+ m,task,c,p,record=env;s=AttentionStore(m.db)
+ todo=lambda:[t for t in s.reconcile([],[c]) if t['kind']=='notifications_unconfigured']
+ monkeypatch.setenv('LARK_APP_ID','cli_x');monkeypatch.delenv('LARK_APP_SECRET',raising=False)
+ [t]=todo();assert t['status']=='pending' and not t['manual_close'] and 'LARK_APP_SECRET' in t['detail'] and '高端岗位' in t['detail'] and 'cli_x' not in t['detail']
+ assert n.channel(m.db)=='unconfigured'
+ monkeypatch.setenv('LARK_APP_SECRET','s3cret');[t]=todo();assert t['status']=='resolved' and n.channel(m.db)=='ready'
+ monkeypatch.delenv('LARK_APP_SECRET')
+ task['config']['notifications']['enabled']=False;m.db.put('task',task['id'],task)
+ assert n.channel(m.db)=='off' and not [t for t in todo() if t['status']=='pending']  # 没有任务启用通知：不提醒
+
+
+async def test_old_cancelled_notifications_are_removed_12_20(env,monkeypatch):
+ # issue #40：已取消的记录从不清理。满 30 天、没有任何发送痕迹的删掉；发过一部分的留作防重依据。
+ m,task,c,p,record=env;old=time.time()-31*86400
+ for ident,extra in (('gone',{}),('recent',{'updated_at':time.time()}),('partly',{'file_message_id':'om_1'}),('unsure',{'send_uncertain':True}),('waiting',{'status':'waiting_credentials'})):
+  m.db.put(n.KIND,ident,{'id':ident,'task_id':'task1','kind':'todo','destination':'ou_x','source':ident,'todo_id':ident,'status':'cancelled','attempts':0,'created_at':old,'updated_at':old,'version':1,**extra})
+ await n.tick(m)
+ left={i['id'] for i in m.db.list(n.KIND)}
+ assert 'gone' not in left and {'recent','partly','unsure','waiting'}<=left
