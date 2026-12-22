@@ -752,7 +752,7 @@ def fake_change(filename,monkeypatch):
 
 def test_boss_runtime_files_are_old_set_plus_new(platform_signatures):
     aw=platform_signatures[0]
-    assert len(OLD_32)==32 and set(aw.runtime_files('boss'))==set(OLD_32)|{'sourcing_platform.py','boss_adapter.py','boss_access.py','contact_filter.py','outreach_level.py'}  # 12-01 3a 任务 7：contact_filter 进共用签名；12-02 3b 任务 8：outreach_level（首聊额度级别，job_quota 用它算上限）进共用签名
+    assert len(OLD_32)==32 and set(aw.runtime_files('boss'))==set(OLD_32)|{'sourcing_platform.py','boss_adapter.py','boss_access.py','contact_filter.py','outreach_level.py','inbox_catchup.py'}  # 12-22 issue #39：inbox_catchup（中断后补读）进共用签名；12-01 3a 任务 7：contact_filter 进共用签名；12-02 3b 任务 8：outreach_level（首聊额度级别，job_quota 用它算上限）进共用签名
     # 11-29 猎聘第 2 批 Task 9（A7，修正轮 1 R2）：猎聘签名里的 BOSS 文件是 liepin_* 导入闭包里的 boss_chat 及它导入的 boss_contact、boss_selectors。
     assert set(aw.runtime_files())==set(aw.runtime_files('boss')) and {n for n in aw.runtime_files('liepin') if n.startswith('boss_')}>={'boss_chat.py','boss_contact.py','boss_selectors.py'}
 

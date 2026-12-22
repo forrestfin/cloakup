@@ -602,6 +602,37 @@ async def include_chat_rows(session, rows, chat_ids):
     return found
 
 
+async def read_further(session, rows, pages):
+    """12-22 issue #39：中断后多往下读几屏（inbox_catchup），返回（新读到的行，是否做完，用了几屏）；只滚动，不点击。
+    行上标 counted：未读角标里有数字。BOSS 每一行都有空角标，还没接手的老会话只有带数字的才当作漏掉的新来信。"""
+    async def mark(new):
+        counted=((await evaluate(session,UNREAD_PROBE_JS)) or {}).get('counted') or []
+        return [dict(r,counted=r['chat_id'] in counted) for r in new]
+    return await _read_further(session,rows,pages,lambda expr:evaluate(session,expr),ROWS_JS,LIST_SCROLL_JS,mark)
+
+
+async def _read_further(session, rows, pages, read, rows_js, scroll_js, mark):
+    """从第一屏往下逐屏读，最多 pages 屏，到底就停；页面操作预算用完时停下并返回“没做完”，已读到的照常用。"""
+    from .account_execution import ActionBudgetExhausted
+    snap=_fresh_round(session);seen={r['chat_id'] for r in rows};extra=[];used=0;top=bool(snap) and not snap.get('at_top')
+    scroll=lambda mode:read(scroll_js.replace('MODE',json.dumps(mode)))
+    try:
+        if top and pages>0:await _paced_scroll(session,scroll,'top')
+        while used<pages:
+            state=await _paced_scroll(session,scroll,'next')
+            if not state:break
+            used+=1
+            new=[r for r in await read(rows_js) or [] if r['chat_id'] not in seen]
+            new=await mark(new) if new else []
+            for r in new:
+                seen.add(r['chat_id'])
+                if snap:snap['revealed'][r['chat_id']]=dict(r);_note_position(session,r['chat_id'],state.get('pos'))
+            extra+=new
+            if state.get('end') or state.get('moved') is False:break
+    except ActionBudgetExhausted:return extra,False,used
+    return extra,True,used
+
+
 async def select_chat_row(session, chat_id):
     """Reposition after pacing, wait for stable geometry, then normal click."""
     if not re.fullmatch(r'\d+-\d+', chat_id or ''):
