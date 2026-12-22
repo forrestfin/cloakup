@@ -613,12 +613,17 @@ def manual_hold(store, day=None, *, cases=None):
 
 # ---- 12-02 第 3b 批 Task 6（设计 4.1 第 12 步、4.2、4.3；控制方 12-02 裁定）：首聊记录与“我发起的”里的会话在本机对上。 ----
 # 找人页与简历详情用 res_id_encode，沟通页用 to_imid，两边没有共用的标识；找人卡片上的姓名是脱敏的、履历没有 BOSS 那种带日期的格式，
-# autopilot.professional_identity_matches 在猎聘上永远对不上。这里用：脱敏姓名露出的第一个字、沟通职位、最早一条我方消息与招呼语原文全等、时间、唯一性。
+# autopilot.professional_identity_matches 在猎聘上永远对不上。这里用：脱敏姓名露出的第一个字、沟通职位、最早一条我方消息、时间、资料特征、唯一性（招呼语不全等时要有旁证，见 CONDITIONS）。
 # 姓氏的字、消息正文只在本机比较：不进日志、待办、审计明细和任何模型载荷（这些函数只返回标识和条件名）。
 # 待核实（没有采到真实页面）：“我发起的”下的行结构与行上时间写法、会话头部称呼写法、消息时间提示写法；摸底若发现会话头部“简历详情”带简历标识，应改用它做更强的对应。
 MATCH_SLACK = 120          # 消息时间早于记录的参考时间超过这么多秒就不是这条记录发出的（两边时钟的误差）
 SYSTEM_WINDOW = 900        # 系统发出的首聊：消息时间不晚于占位后这么多秒
-CONDITIONS = ('surname', 'job', 'first_message', 'greeting', 'time_unreadable', 'time', 'profile')
+# 12-22 issue #37：平台显示的首条消息可能与岗位原文不同（12-18 至 12-21 现场 38 条核对 29 条卡在招呼语全等）。文字全等的照旧；文字不同时其余条件都成立、
+# 且消息时间精确到分钟、年龄／工作年限／学历至少一项两边都有，才算对上；旁证不够记 greeting，所以它排在最后；
+# 只是会话头部资料还没读出来记 profile_unreadable，有上限地重试。等管理员代点的记录没有时间上限，仍要求文字全等。
+CONDITIONS = ('surname', 'job', 'first_message', 'time_unreadable', 'time', 'profile', 'profile_unreadable', 'greeting')
+REOPEN_CONDITIONS = ('greeting', 'job_unreadable')  # 旧规则判没对上、值得按新规则重新核对一次的条件
+REOPEN_BATCH = 5  # 每个岗位每轮最多重开这么多条会话，不一次打开一大串
 # 12-07 现场：同一岗位几分钟内先后给两位同姓的人打招呼，同一句招呼语在“我发起的”里分不清（判 ambiguous 后不再打开）。
 # 防止：本岗位还有 SURNAME_WAIT_SECONDS 内发出、还没对上的同姓招呼时先不联系同姓的人（surname_pending）；补救：分不清时再比会话头部的年龄、工作年限、学历（traits，只在本机比，不进模型）。
 SURNAME_WAIT_SECONDS = 6 * 3600
@@ -691,6 +696,33 @@ def reopen_ambiguous(case, db=None):
     if checked:case['first_contact_checked'] = {k: v for k, v in checked.items() if v}
     case['ambiguous_reopened'] = 1
     return True
+
+
+def reopen_unmatched(case, db=None, now=None):
+    """12-22 issue #37：旧规则因招呼语不全等、或头部一次没读出沟通职位就判没对上的会话，按新规则重新核对一次。每轮最多 REOPEN_BATCH 条，每条只重开一次。
+    只重开仍未对上、还在 ADMIN_PENDING_DAYS 天内的首聊记录；当时顺带建的“管理员手动发起”档案（没有任何往来）撤销会话绑定和来源，否则这条会话不会再被打开。
+    返回 (岗位有没有变, 这次重开的会话)，调用方保存、记审计。"""
+    now = time.time() if now is None else now;state = case.get('greeting_reopen');changed = state is None
+    if changed:
+        left = {}
+        for entry in __import__('cloakup.case_audit', fromlist=['x']).entries(case, db, kinds='first_contact_checked'):
+            details = entry.get('details') or {}
+            if details.get('result') == 'mismatch' and details.get('condition') in REOPEN_CONDITIONS and details.get('chat_id'):
+                left[details['chat_id']] = sorted({*left.get(details['chat_id'], []), *(details.get('message_ids') or [])})
+        state = case['greeting_reopen'] = {'left': left, 'at': now}
+    if not state['left']:return changed, []
+    pending = {m['id'] for _p, m in unreconciled(case, now)};checked = case.get('first_contact_checked') or {};chats = []
+    for chat_id in list(state['left']):
+        if len(chats) >= REOPEN_BATCH:break
+        ids = pending & set(state['left'].pop(chat_id)) & set(checked.get(chat_id) or [])
+        holders = [p for p in (case.get('candidates') or {}).values() if not p.get('alias_of') and (p.get('conversation') or {}).get('chat_id') == chat_id]
+        # 只撤销核对时建的空档案；已接手、有收发消息或简历的会话不动。
+        if not ids or any(p.get('conversation_origin') != 'admin_manual' or p.get('outbox') or p.get('inbox') or p.get('resumes') for p in holders):continue
+        for person in holders:person.pop('conversation');person.pop('conversation_origin')
+        checked[chat_id] = [mid for mid in checked[chat_id] if mid not in ids]
+        if not checked[chat_id]:checked.pop(chat_id)
+        chats.append(chat_id)
+    return True, chats
 
 
 def surname(label):
@@ -823,12 +855,17 @@ def _failed(case, person, message, snapshot, now):
     if liepin_chat._norm_job(snapshot.get('job_title')) not in jobs:return 'job'
     first = (snapshot.get('messages') or [None])[0]
     if snapshot.get('first_direction') != 'out' or not first or first.get('direction') != 'out' or first.get('card'):return 'first_message'
-    if _failed_greeting(message, first):return 'greeting'
     seen = shown_time(snapshot.get('first_time'), now);at = reference_at(message)
     if not seen:return 'time_unreadable'  # 12-02 终审 C1：读不出的时间不放过（match_conversation 先按没法核对重试）
     if seen[0] + seen[1] < at - MATCH_SLACK or not message.get('admin_pending_at') and seen[0] > at + SYSTEM_WINDOW:return 'time'
     # 12-07：会话头部的年龄、工作年限、学历与本机资料摘要明显不同就不是这一位（头部读不出、资料里没有的项不比）。
-    if _traits_differ(traits(snapshot.get('header_info')), traits((person.get('profile') or {}).get('summary'))):return 'profile'
+    head, own = traits(snapshot.get('header_info')), traits((person.get('profile') or {}).get('summary'))
+    if _traits_differ(head, own):return 'profile'
+    # 12-22 issue #37：文字不同时要有旁证——消息时间精确到分钟，且至少一项资料两边都读得到（上面已核对没有明显不同）；首条没有文字的不算。
+    if _failed_greeting(message, first):
+        if message.get('admin_pending_at') or not _norm(first.get('text')) or seen[1] != 60 or not own:return 'greeting'
+        if not head:return 'profile_unreadable'
+        if not head.keys() & own.keys():return 'greeting'
     return None
 
 
@@ -854,15 +891,38 @@ def match_conversation(case, snapshot, now=None):
     hits = [pair for pair, why in zip(pending, failed) if why is None]
     others = [pair for pair in _reconciled(case, chat_id) if _failed(case, *pair, snapshot, now) is None]
     checked = [m['id'] for _p, m in pending]
+    # 12-22 issue #37：有文字全等的记录时只看全等的，靠旁证成立的不参与（全等的结果与原来一样）。
+    exact = [pair for pair in hits if not _failed_greeting(pair[1], first)]
+    if exact:hits, others = exact, [pair for pair in others if not _failed_greeting(pair[1], first)]
     # 这条会话已经对上别的记录、还在等那条记录的其他行核对完：现在又对得上一条，同样是分不清（先前的待定一并作废，由调用方记为核对过）。
-    held = [mid for mid, found in (case.get('first_contact_matches') or {}).items() if chat_id in found]
+    matches = case.get('first_contact_matches') or {};held = [mid for mid, found in matches.items() if chat_id in found]
+    if hits and not exact and any('text' not in matches[mid][chat_id] for mid in held):return {'result': 'mismatch', 'checked': checked, 'reason': 'greeting'}  # 已为另一条记录文字全等待定，只靠旁证成立的不动它
+    # 只靠旁证成立，而这条会话同样可能是另一条旁证不够的记录：分不清。
+    if hits and not exact and 'greeting' in failed:return {'result': 'ambiguous', 'checked': [*checked, *held]}
     if hits and held:return {'result': 'ambiguous', 'checked': [*checked, *held]}
     if len(hits) == 1 and not others:
         return {'result': 'match', 'person': hits[0][0], 'message': hits[0][1], 'checked': checked, 'sent_at': _sent_at(shown_time(snapshot.get('first_time'), now), reference_at(hits[0][1]), now)}
     if hits:return {'result': 'ambiguous', 'checked': checked}
     # 12-02 终审 C1：其余条件都成立、只是消息时间读不出（时间提示可能还没出来）：与消息没加载出来一样，由调用方在有上限的重试里再看，用完才按 time_unreadable 记为没对上。
     if 'time_unreadable' in failed:return {'result': 'unreadable', 'reason': 'time_unreadable'}
+    if 'profile_unreadable' in failed:return {'result': 'unreadable', 'reason': 'profile_unreadable'}  # 12-22 issue #37：只差头部资料没读出来，同样先重试
     return {'result': 'mismatch', 'checked': checked, 'reason': max(failed, key=CONDITIONS.index)}
+
+
+def note_rivals(case, snapshot, now=None):
+    """12-22 issue #37：这条会话对哪些未对上的首聊记录只差旁证（其余条件都成立）：记在 first_contact_rivals（消息标识 → 会话），调用方保存。
+    它同样可能是那条记录的会话，所以别的会话只靠旁证成立时不能算唯一（settle_first_contacts）；文字全等的不受影响。返回有没有变。"""
+    now = time.time() if now is None else now;chat_id = snapshot.get('chat_id');changed = False
+    for person, message in unreconciled(case, now):
+        if message['id'] in examined_ids(case, chat_id) or _failed(case, person, message, snapshot, now) not in ('greeting', 'profile_unreadable'):continue
+        chats = case.setdefault('first_contact_rivals', {}).setdefault(message['id'], [])
+        if chat_id not in chats:chats.append(chat_id);changed = True
+    return changed
+
+
+def reopening(case, mid):
+    """这条首聊记录还有会话排在分批重新核对里（reopen_unmatched）：没核对完就不能说哪一条是唯一的。"""
+    return any(mid in ids for ids in ((case.get('greeting_reopen') or {}).get('left') or {}).values())
 
 
 def could_match(case, chat_id, receiver, now=None):
@@ -871,10 +931,11 @@ def could_match(case, chat_id, receiver, now=None):
     return bool(name) and any(m['id'] not in checked and surname((p.get('profile') or {}).get('platform_label')) == name for p, m in unreconciled(case, now))
 
 
-def proof_of(snapshot, binding, sent_at=None):
-    """对上时记下的凭据（这条会话的绑定、最早一条我方消息的标识与已读状态、发出时间）：接手可能在同一条记录的其他行核对完之后才做，那时不再读页面。"""
+def proof_of(snapshot, binding, sent_at=None, message=None):
+    """对上时记下的凭据（这条会话的绑定、最早一条我方消息的标识与已读状态、发出时间）：接手可能在同一条记录的其他行核对完之后才做，那时不再读页面。
+    与首聊记录 message 的招呼语不全等（靠旁证对上，issue #37）时另带 text：平台实际显示的文字，只存本机。"""
     first = snapshot['messages'][0]
-    return {'binding': dict(binding), 'message_id': first['external_id'], 'status': first.get('status'), 'status_evidence': first.get('status_evidence'), 'sent_at': sent_at, 'at': time.time()}
+    return {**({'text': first.get('text')} if message and _failed_greeting(message, first) else {}), 'binding': dict(binding), 'message_id': first['external_id'], 'status': first.get('status'), 'status_evidence': first.get('status_evidence'), 'sent_at': sent_at, 'at': time.time()}
 
 
 def take_over(store, case, person, message, proof):
@@ -882,7 +943,9 @@ def take_over(store, case, person, message, proof):
     回执不明的系统首聊 → confirm_delivery 记 sent；已提交的系统首聊 → 回执补上会话与消息；等管理员代点的 → sent、approval_actor='admin_on_behalf'
     （不是系统发出的，Task 7 的级别评估不算它；当天首聊次数按 sent_at 计，job_quota.attempted_on），待办随状态自动关闭。"""
     binding = proof['binding'];sent_at = proof.get('sent_at');now = time.time();was = message.get('status')
-    receipt = {'evidence': '在已核实收件人及沟通职位的“我发起的”会话里只读核对：最早一条我方消息与首聊招呼语原文一致', 'conversation': dict(binding), 'message_id': proof['message_id'],
+    basis = '最早一条我方消息与首聊招呼语原文不同，发出时间、称呼和资料特征与本机首聊记录相符' if proof.get('text') else '最早一条我方消息与首聊招呼语原文一致'
+    if proof.get('text'):message['sent_text'] = proof['text']  # 12-22 issue #37：实际发出的以平台显示为准，起草原文不改
+    receipt = {'evidence': '在已核实收件人及沟通职位的“我发起的”会话里只读核对：' + basis, 'conversation': dict(binding), 'message_id': proof['message_id'],
                'delivery_status': proof['status'] if proof.get('status') in ('delivered', 'read') else 'unverified', 'status_evidence': proof.get('status_evidence'), 'url': liepin_chat.CHAT_URL, 'at': now, 'reconciled': True}
     person['conversation'] = dict(binding);person['conversation_origin'] = 'system'
     if was == 'delivery_unknown':store.confirm_delivery(case, person['id'], message['id'], receipt)
@@ -893,6 +956,6 @@ def take_over(store, case, person, message, proof):
         message['receipt'] = {**(message.get('receipt') or {}), **receipt}
         store.audit(case, 'delivery_verified', candidate_id=person['id'], message_id=message['id'], receipt=receipt)
     (case.get('first_contact_unreadable') or {}).pop(binding['chat_id'], None)
-    store.audit(case, 'conversation_bound', candidate_id=person['id'], binding=person['conversation'], basis='同一打开会话的沟通职位、最早一条我方消息与本机首聊记录的招呼语原文一致，且只对得上这一条记录')
+    store.audit(case, 'conversation_bound', candidate_id=person['id'], binding=person['conversation'], basis='同一打开会话的沟通职位与本机首聊记录一致，' + basis + '，且只对得上这一条记录')
     store.audit(case, 'conversation_origin', candidate_id=person['id'], origin='system', chat_id=binding['chat_id'])
     log('action', type='liepin_first_contact', step='matched', actor='executor', reason='admin_on_behalf' if was == 'admin_pending' else 'receipt_confirmed', platform='liepin', case_id=case['id'], candidate_id=person['id'], chat_id=binding['chat_id'], status='sent')

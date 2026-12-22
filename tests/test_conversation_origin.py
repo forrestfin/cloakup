@@ -942,3 +942,97 @@ async def test_row_showing_our_own_new_message_is_not_reopened_12_11(world, monk
     chat.rows = [{**old, 'text': '好的我看看'}];chat.snapshots['s1'] = {'messages': [_msg(1, 'out', '您好'), _msg(2, 'in', '好的我看看')], 'first_direction': 'out'}
     await world.round(case['id'])
     assert chat.opened == ['s1'] and isinstance(_person(world.store, case['id'], 's1').get('list_preview_at'), float)
+
+
+# ---- 12-22 issue #37：招呼语与岗位原文不同的首聊会话按旁证认领；头部读不出沟通职位有上限地重试；旧的“没对上”重新核对一次。 ----
+_KNOWN = ['石家庄', '41岁', '本科', '工作19年']
+
+
+def _with_traits(world, case_id, pid='res1'):
+    case = world.store.load(case_id);case['candidates']['liepin-res:' + pid]['profile']['summary'] = '41岁 工作19年 本科 石家庄';world.store.save(case)
+
+
+async def test_replaced_greeting_is_taken_over_and_actual_text_recorded_issue37_12_22(world):
+    case = world.case();pid = _pending(world, case, status='sent', receipt={'evidence': '按钮变了'});_with_traits(world, case['id'])
+    chat = _TabChat([_row('i1')], {'i1': _started('平台通用语', _msg(2, 'in', '可以聊聊'), header_info=_KNOWN)});world.install(chat)
+    await world.round(case['id'])
+    person, msg = _record(world, case['id'], 'res1')
+    assert person['conversation']['chat_id'] == 'i1' and person['conversation_origin'] == 'system' and msg['receipt']['conversation']['chat_id'] == 'i1'
+    assert msg['text'] == GREETING and msg['sent_text'] == '平台通用语' and '原文一致' not in msg['receipt']['evidence']
+    assert '平台通用语' not in str(_audits(world.store, case['id'], 'conversation_bound')) and '原文一致' not in str(_audits(world.store, case['id'], 'conversation_bound'))
+    await world.round(case['id'])
+    assert world.conversations == [pid]
+
+
+async def test_exact_conversation_wins_over_a_corroborated_one_issue37_12_22(world):
+    case = world.case();_pending(world, case, status='sent', receipt={'evidence': '按钮变了'});_with_traits(world, case['id'])
+    chat = _TabChat([_row('i1'), _row('i2')], {'i1': _started('管理员写的', header_info=_KNOWN), 'i2': _started(header_info=_KNOWN)});world.install(chat)
+    await world.round(case['id'])
+    person, msg = _record(world, case['id'], 'res1')
+    assert person['conversation']['chat_id'] == 'i2' and 'sent_text' not in msg and '原文一致' in msg['receipt']['evidence']
+    assert _person(world.store, case['id'], 'i1')['conversation_origin'] == 'admin_manual'
+
+
+class _TabNoJob(_NoJobHeaderChat):
+    async def open_menu(self, session, initiated=False): return [dict(r) for r in self.rows]
+
+
+async def test_unreadable_header_is_retried_before_refusal_issue37_12_22(world):
+    case = world.case();_pending(world, case)
+    chat = _TabNoJob([_row('n1')], {'n1': _started()}, {'n1': None});world.install(chat)
+    for _ in range(ap.FIRST_CONTACT_UNREADABLE_LIMIT - 1):await world.round(case['id'])
+    assert len(chat.looks) == ap.FIRST_CONTACT_UNREADABLE_LIMIT - 1 and not world.store.load(case['id']).get('first_contact_checked')
+    chat.headers['n1'] = '测试岗位'
+    await world.round(case['id'])
+    assert _record(world, case['id'], 'res1')[0]['conversation']['chat_id'] == 'n1'
+    # 一直读不出：到上限才记没对上，之后不再打开。
+    other = world.case(label='岗位二');_pending(world, other, 'res2')
+    chat = _TabNoJob([_row('n2')], {}, {'n2': None});world.install(chat)
+    for _ in range(ap.FIRST_CONTACT_UNREADABLE_LIMIT + 2):await world.round(other['id'])
+    assert len(chat.looks) == ap.FIRST_CONTACT_UNREADABLE_LIMIT
+    assert [a['details']['condition'] for a in _audits(world.store, other['id'], 'first_contact_checked')] == ['job_unreadable']
+
+
+async def test_earlier_refusal_is_reopened_and_taken_over_issue37_12_22(world):
+    # 现场：旧规则已判没对上并建档为管理员手动发起；只去掉“核对过”救不回来，要一并撤销那份档案的绑定。
+    case = world.case();_pending(world, case, status='sent', receipt={'evidence': '按钮变了'})
+    chat = _TabChat([_row('i1')], {'i1': _started('平台通用语', header_info=_KNOWN)});world.install(chat)
+    await world.round(case['id'])  # 本机资料里没有年龄学历：旁证不够 → 没对上、管理员手动发起
+    assert _person(world.store, case['id'], 'i1')['conversation_origin'] == 'admin_manual'
+    _with_traits(world, case['id']);fresh = world.store.load(case['id']);fresh.pop('greeting_reopen', None);world.store.save(fresh)
+    await world.round(case['id'])
+    assert _record(world, case['id'], 'res1')[0]['conversation']['chat_id'] == 'i1'
+    assert [a['details']['chat_ids'] for a in _audits(world.store, case['id'], 'first_contact_reopened')] == [['i1']]
+
+
+async def test_reopened_batches_settle_only_after_every_chat_is_rechecked_issue37_12_22(world, monkeypatch):
+    # 审查发现：分批重开时，同一条记录的另一条会话还没轮到，就把先核对的那条当成唯一的接手了。
+    from cloakup import liepin_contact as lc
+    case = world.case();_pending(world, case, status='sent', receipt={'evidence': '按钮变了'})
+    chat = _TabChat([_row('i1'), _row('i2')], {c: _started('平台通用语', header_info=_KNOWN) for c in ('i1', 'i2')});world.install(chat)
+    await world.round(case['id'])
+    _with_traits(world, case['id']);fresh = world.store.load(case['id']);fresh.pop('greeting_reopen', None);fresh.pop('first_contact_rivals', None);world.store.save(fresh)
+    monkeypatch.setattr(lc, 'REOPEN_BATCH', 1)
+    await world.round(case['id'])
+    assert not _record(world, case['id'], 'res1')[0].get('conversation') and world.store.load(case['id'])['first_contact_matches']
+    for _ in range(2):await world.round(case['id'])
+    assert not _record(world, case['id'], 'res1')[0].get('conversation') and not world.store.load(case['id']).get('first_contact_matches')
+    assert _audits(world.store, case['id'], 'first_contact_checked')[-1]['details']['condition'] == 'ambiguous'
+
+
+async def test_uncorroborated_rival_blocks_a_corroborated_takeover_issue37_12_22(world):
+    # 审查发现：i1 只是资料一直读不出，同样可能是这位；不能因为 i2 读得出就接手 i2。
+    case = world.case();_pending(world, case, status='sent', receipt={'evidence': '按钮变了'});_with_traits(world, case['id'])
+    chat = _TabChat([_row('i1'), _row('i2')], {'i1': _started('平台通用语'), 'i2': _started('别人写的', header_info=['本科'])});world.install(chat)
+    for _ in range(ap.FIRST_CONTACT_UNREADABLE_LIMIT + 1):await world.round(case['id'])
+    fresh = world.store.load(case['id'])
+    assert not _record(world, case['id'], 'res1')[0].get('conversation') and not fresh.get('first_contact_matches') and set(fresh['first_contact_checked']) == {'i1', 'i2'}
+
+
+async def test_blank_header_profile_is_retried_issue37_12_22(world):
+    case = world.case();_pending(world, case, status='sent', receipt={'evidence': '按钮变了'});_with_traits(world, case['id'])
+    chat = _TabChat([_row('i1')], {'i1': _started('平台通用语')});world.install(chat)
+    await world.round(case['id'])
+    chat.snapshots['i1'] = _started('平台通用语', header_info=_KNOWN)
+    await world.round(case['id'])
+    assert _record(world, case['id'], 'res1')[0]['conversation']['chat_id'] == 'i1'
