@@ -1014,7 +1014,24 @@ async def test_rehearsal_short_of_page_budget_goes_back_to_the_queue(env,liepin,
     async def rehearse(*a):raise ActionBudgetExhausted('hour',None,need=ap.REHEARSAL_ACTION_NEED)
     monkeypatch.setattr(ap,'run_outreach_rehearsal',rehearse)
     assert await be.rehearsal_at_safe_point(env.m,executor(),LiepinSession())==[]
-    assert env.db.get(be.KIND,record['id'])['status']=='pending'
+    current=env.db.get(be.KIND,record['id'])
+    assert current['status']=='pending' and '页面操作' in current['waiting']['reason'] and '自动' in current['waiting']['reason']
+
+
+async def test_rehearsal_says_why_it_waits_when_the_budget_is_used_up_12_16(env,liepin,monkeypatch):
+    # issue #13 第 4 项：页面预算用完时演练一直排队、页面上没有原因。
+    from cloakup import autopilot as ap
+    case=_bound_liepin(env,liepin);env.state['busy']=executor()
+    record=await be.request_rehearsal(env.m,{'case_id':case['id']})
+    async def rehearse(*a):raise AssertionError('预算不够时不演练')
+    monkeypatch.setattr(ap,'run_outreach_rehearsal',rehearse)
+    for short,word in (('hour','本小时的页面操作'),('day','今天的页面操作'),('navigate','整页跳转')):
+        monkeypatch.setattr(be,'budget_exhausted',lambda *a,_s=short,**k:_s)
+        assert await be.rehearsal_at_safe_point(env.m,executor(),LiepinSession())==[]
+        current=env.db.get(be.KIND,record['id']);first=current['waiting']['at']
+        assert current['status']=='pending' and word in current['waiting']['reason'] and not current['waiting']['auto']
+        await be.rehearsal_at_safe_point(env.m,executor(),LiepinSession())
+        assert env.db.get(be.KIND,record['id'])['waiting']['at']==first  # 原因没变不重复写
 
 
 async def test_jd_draft_does_not_overwrite_changes_saved_during_the_model_call(env,liepin,monkeypatch):

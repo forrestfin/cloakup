@@ -1058,3 +1058,15 @@ async def test_auto_phase_not_submitted_releases_claim_and_cools_the_candidate_i
     [event] = [e for e in env.seen.events if '没有发出消息' in e]
     assert daily_report._classify({'kind': 'step', 'message': event}) == ('contact_not_submitted', 'retry')
     assert not [t for t in AttentionStore(env.db).reconcile([], [env.case()]) if t['kind'] in ('delivery_unconfirmed', 'liepin_contact_setup')]
+
+
+async def test_fixed_contact_setup_releases_the_job_the_same_day_12_16(liepin_env, monkeypatch):
+    # issue #13 第 2 项：弹窗对不上当天放下岗位，名单只记在运行里；管理员改好后岗位记录已去掉，旧运行仍整天不首聊，只有停止再启动才恢复。
+    from cloakup import liepin_contact
+    env = liepin_env;_auto(monkeypatch);env.seen.fail[('contact_once', 'res0000')] = liepin_contact.ContactSetupMismatch('job')
+    job = env_job();day = ap.day_key()
+    assert await ap.first_contact(env.m, job, env.session, env.case()) == 'blocked'
+    assert ap._release_setup_parked(env.m, job, day, [env.case_id, 'x']) == [env.case_id, 'x']  # 还没改好：照旧放下
+    case = env.case();case.pop('first_contact_hold');env.store.save(case)
+    assert ap._release_setup_parked(env.m, job, day, [env.case_id, 'x']) == ['x'] and job['outreach_exhausted'] == {day: ['x']}  # 别的原因让出的岗位不动
+    assert ap._release_setup_parked(env.m, job, day, [env.case_id]) == [env.case_id]  # 只解除一次

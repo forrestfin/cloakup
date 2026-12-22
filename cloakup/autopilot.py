@@ -1858,6 +1858,7 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
             return True
         if isinstance(exc,LC.ContactSetupMismatch):
             hold({'kind':'contact_setup','mismatch':exc.kind});park('contact_setup_mismatch')
+            today=day_key();job['setup_parked']={today:list(dict.fromkeys([*((job.get('setup_parked') or {}).get(today) or []),case['id']]))}
             log('state',type='first_contact_refused',case_id=case['id'],candidate_id=cid,actor='executor',reason='contact_setup_mismatch',mismatch=exc.kind,platform=P.platform)
             manager.event(job,'step',f'{CONTACT_SETUP_MISMATCH}（{LC.MISMATCH_TEXT[exc.kind]}）：没有发出消息，发送占位已释放；今天放下岗位「{current["job"]["label"]}」的首聊，已生成待办')
             await P.recommend.close_detail(session)
@@ -3053,6 +3054,19 @@ def _liepin_manual_hold(manager,P):
     return liepin_contact.manual_hold(manager.cases,cases=cases)
 
 
+def _release_setup_parked(manager,job,day,drained):
+    """12-16 issue #13：开聊弹窗对不上时岗位当天放下，这个名单记在运行里；管理员改好（话术、绑定职位改了，或写说明关了待办）后岗位上的记录由
+    settle_setup_holds 去掉，这里同时把岗位从当天名单里放出来，下一批重新核对，不必停掉任务再启动。只管因此放下的岗位（setup_parked），没人可联系等原因的不动。"""
+    parked=(job.get('setup_parked') or {}).get(day) or []
+    free=[cid for cid in parked if not manager.cases.load(cid).get('first_contact_hold')]
+    if not free:return drained
+    job['setup_parked']={day:[cid for cid in parked if cid not in free]};drained=[cid for cid in drained if cid not in free]
+    job['outreach_exhausted']={day:drained} if drained else {}
+    manager.persist(job)
+    for cid in free:log('state',type='outreach_unparked',case_id=cid,actor='executor',reason='contact_setup_resolved')
+    return drained
+
+
 def _outreach_hour_cap(manager,members,now,platform='boss'):
     """账号本小时首聊上限：ceil(当天额度 ÷ 当天执行时段小时数 × 1.5)。当天额度为运行中任务当天目标之和（不超过账号上限 8，旧任务按 8），再不超过每小时 2 次；
     时段取各运行中任务里最长的一天（时段未知按 7 小时），得到的上限最严。与当天已用多少无关，傍晚不加速。
@@ -3408,6 +3422,7 @@ async def run_account_executor(manager,job,session):
             hour_used,latest=outreach_clock() if hour_cap>0 else (0,None)
             # 12-02 猎聘第 3b 批 Task 5：猎聘人工阶段有首聊在等管理员代点（或今天已交满）时不开批，收件、回复和追聊照常。
             if _liepin_manual_hold(manager,P):members=[]
+            drained=_release_setup_parked(manager,job,day,drained)
             for member in members:
                 if not job['params'].get('new_contacts'):break
                 if member['status']!='running':continue
