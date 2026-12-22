@@ -92,6 +92,7 @@ def _platform_quota(db,platform:str,day:str|None=None)->dict|None:
     try:doc=db.get(PLATFORM_QUOTA_KIND,platform)
     except FileNotFoundError:return None
     remaining=doc.get('remaining') if isinstance(doc,dict) else None
+    if remaining==0 and (doc.get('zero_reads') or 0)<2:return None  # 12-22 issue #64：只读到一次 0 多半是页面还没画好，复核前按读不到处理
     return doc if isinstance(remaining,int) and not isinstance(remaining,bool) and doc.get('day')==(day or day_key()) else None
 
 
@@ -221,6 +222,9 @@ def account_left(store,day:str,*,platform:str='boss',db=None)->int:
     since=doc.get('read_at')
     before=lambda m:isinstance(since,(int,float)) and isinstance(m.get('claimed_at'),(int,float)) and m['claimed_at']<since
     spent=sum(attempted_on(m,day,'first_contact') and not before(m) for case in store.list() if _on(case,platform) for c in case['candidates'].values() for m in c['outbox'])
+    if left>0 and doc['remaining']-spent<=0 and _unreadable_logged.get((platform,'exhausted'))!=day:
+        # 12-22 issue #64：首聊停在平台剩余上时说清依据和读数时间，便于和误读区分；每天一条。
+        _unreadable_logged[platform,'exhausted']=day;log('event',type='platform_quota_exhausted',platform=platform,day=day,remaining=doc['remaining'],read_at=since,used_since=spent)
     return min(left,doc['remaining']-spent)
 
 

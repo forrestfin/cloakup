@@ -213,7 +213,8 @@ async def read_outreach_quota(session):
     """读首页“我的权益”里的主动沟通次数；读不到返回 None，不报错。页面级问题（登录、验证、风险提示、弹窗）照常报出。结束回沟通页。"""
     page_level = False;items = None
     try:
-        items = await _open(session, HOME_URL, '/', QUOTA_JS, lambda v: isinstance(v, list) and any(isinstance(i, dict) and i.get('name') == OUTREACH_LABEL for i in v))
+        # 12-22 现场（issue #64）：权益块先画出 0、过一会儿才换成真实次数；0 要有上限地多等几次，一直是 0 才照实返回。
+        items = await _open(session, HOME_URL, '/', QUOTA_JS, lambda v: (parse_quota(v) or {}).get('remaining', 0) > 0)
     except Exception as exc:
         page_level = _page_level(exc)
         if page_level:raise

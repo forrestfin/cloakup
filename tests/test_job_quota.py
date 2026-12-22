@@ -293,8 +293,8 @@ def store_with_boss_and_liepin_cases():
     return build
 
 
-def quota_record(remaining, day, read_at=None):
-    return {'id': 'liepin', 'day': day, 'used': None, 'total': 50, 'remaining': remaining, 'read_at': read_at}
+def quota_record(remaining, day, read_at=None, **kw):
+    return {**kw, 'id': 'liepin', 'day': day, 'used': None, 'total': 50, 'remaining': remaining, 'read_at': read_at}
 
 
 def test_first_contact_counts_are_per_platform(store_with_boss_and_liepin_cases):
@@ -327,7 +327,10 @@ def test_platform_remaining_caps_the_day_and_none_is_ignored(db, store_with_boss
     db.put('platform_quota', 'liepin', quota_record(remaining=3, day=DAY));assert jq.platform_remaining(db, 'liepin') == 3
     s = store_with_boss_and_liepin_cases(liepin=0)
     assert jq.account_left(s, DAY, platform='liepin', db=db) == 3 and not jq.account_exhausted(s, DAY, platform='liepin', db=db)
-    db.put('platform_quota', 'liepin', quota_record(remaining=0, day=DAY));assert jq.account_exhausted(s, DAY, platform='liepin', db=db)
+    db.put('platform_quota', 'liepin', quota_record(remaining=0, day=DAY, zero_reads=1));assert not jq.account_exhausted(s, DAY, platform='liepin', db=db)  # 12-22 issue #64：只读到一次 0 不作数
+    quota_logs.clear();db.put('platform_quota', 'liepin', quota_record(remaining=0, day=DAY, zero_reads=2, read_at=5.0));assert jq.account_exhausted(s, DAY, platform='liepin', db=db)
+    assert jq.account_exhausted(s, DAY, platform='liepin', db=db) and quota_logs == [('event', {'type': 'platform_quota_exhausted', 'platform': 'liepin', 'day': DAY, 'remaining': 0, 'read_at': 5.0, 'used_since': 0})]  # 说清是平台剩余挡住的，每天一条
+    quota_logs.clear();jq._unreadable_logged.clear()
     # 平台剩余是读取那一刻的数：读取之后本机占位的首聊要从里面扣掉，读取之前的平台已经算进去了。
     now = time.time();used = store_with_boss_and_liepin_cases(liepin=2, at=now)
     db.put('platform_quota', 'liepin', quota_record(remaining=3, day=DAY, read_at=now - 60));assert jq.account_left(used, DAY, platform='liepin', db=db) == 1

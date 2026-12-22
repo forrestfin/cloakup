@@ -2374,6 +2374,8 @@ _run_single = run_autopilot
 
 
 QUOTA_KIND='platform_quota'
+# 12-22 现场（issue #64）：10:40 误读成 0（实际 50），当天只读一次，整天没有首聊。读到 0 先不作数，约 15 分钟后复核；连续两次都是 0 才算用完，之后约每 2 小时再看，当天最多再读这么多次。
+QUOTA_ZERO_RECHECK=(900,7200,7200)
 # 读一次额度：去首页一次、回沟通页一次，另留一次余量给本轮读列表。
 QUOTA_NAVIGATIONS=3
 
@@ -2466,14 +2468,18 @@ def _evaluate_outreach_level(manager,job,P,now):
 async def read_platform_quota(manager,session,now=None):
     """11-29 猎聘第 2 批 Task 8：平台主动沟通额度每个平台每天最多读一次（只在执行器的一轮里、整页跳转余量 ≥ QUOTA_NAVIGATIONS 时），
     记在 platform_quota/<平台> = {day, used, total, remaining, read_at}。开始读之前先记下当天已读，读不到（None）也算读过，当天不再重读。
+    读到 0 的例外：按 QUOTA_ZERO_RECHECK 复核（zero_reads 记连续读到几次 0，只读到一次的 job_quota 不当作用完，2026-12-22 issue #64）。
     页面模块没有 read_outreach_quota 的平台（BOSS）什么都不做。本批只记录和显示，不用于首聊（第 3 批）。返回新记录；没读返回 None。"""
     P=adapter_of(session);reader=getattr(P.jobs,'read_outreach_quota',None)
     if not callable(reader):return None
-    db=getattr(manager,'db',None);day=day_key(now if now is not None else time.time())
+    at=now if now is not None else time.time();db=getattr(manager,'db',None);day=day_key(at)
     if db is None or not hasattr(db,'put'):return None
     try:last=db.get(QUOTA_KIND,P.platform)
     except FileNotFoundError:last=None
-    if isinstance(last,dict) and last.get('day')==day:return None
+    zeros=0
+    if isinstance(last,dict) and last.get('day')==day:
+        zeros=int(last.get('zero_reads') or 0)
+        if last.get('remaining')!=0 or zeros>len(QUOTA_ZERO_RECHECK) or at<(last.get('recheck_at') or 0):return None
     room=getattr(manager.account_execution,'navigation_room',None)
     if room and not room(QUOTA_NAVIGATIONS,now,**_env_kw(P.environment_id)):return None
     # 读额度要离开沟通页：先只读查一次草稿（跳转会丢掉输入框里未发送的文字）；有草稿或读不出来就不读、不记当天，下一轮再试。
@@ -2486,8 +2492,12 @@ async def read_platform_quota(manager,session,now=None):
     db.put(QUOTA_KIND,P.platform,doc)
     quota=await reader(session)
     if isinstance(quota,dict):doc.update({k:quota.get(k) for k in ('used','total','remaining')})
-    doc['read_at']=time.time();db.put(QUOTA_KIND,P.platform,doc)
-    log('state',type='platform_quota',platform=P.platform,actor='executor',reason='daily_read',found=isinstance(quota,dict),remaining=doc['remaining'])
+    doc['read_at']=time.time()
+    if doc['remaining']==0:
+        doc['zero_reads']=zeros+1
+        if zeros<len(QUOTA_ZERO_RECHECK):doc['recheck_at']=at+jitter(QUOTA_ZERO_RECHECK[zeros])
+    db.put(QUOTA_KIND,P.platform,doc)
+    log('state',type='platform_quota',platform=P.platform,actor='executor',reason='zero_recheck' if zeros else 'daily_read',found=isinstance(quota,dict),remaining=doc['remaining'],zero_reads=doc.get('zero_reads'),recheck_at=doc.get('recheck_at'))
     return doc
 
 
