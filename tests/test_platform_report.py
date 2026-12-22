@@ -183,3 +183,17 @@ def test_report_mentions_account_handover_12_12(env):
     assert '账号交接（16:00）未完成：' + ('目录被占用' * 10)[:30] in md and '账号交接（18:00）已回滚' in md and '0 位' not in md
     assert '账号交接：17:00，标记候选人 3 位，清零 platform_quota' in md
     assert '账号交接' not in pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'boss', now=at(21, 0))['markdown']
+
+
+def test_first_contact_submit_rate_is_reported_12_20(env):
+    # issue #42：12-15 起开聊弹窗里选不到职位，一直没提交，日报上看不出来。
+    manager, boss, lp = env
+    build = lambda: pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'liepin', now=at(21, 0))
+    r = build();assert r['submit'] == {'submitted': 1, 'refused': 0, 'causes': {}} and '多数开聊没有提交' not in r['markdown']
+    row = lambda m, **kw: {'at': at(11, m), 'type': 'first_contact_refused', 'case_id': lp['id'], 'platform': 'liepin', **kw}
+    write_logs(manager.root, 'state', [row(1, reason='contact_not_submitted', cause='contact.job_option'), row(2, reason='contact_not_submitted', cause='contact.job_option'), row(3, reason='contact_setup_mismatch', mismatch='job'),
+                                       row(4, reason='greeting_alternate_unavailable', mismatch='greeting')])
+    r = build()
+    assert r['submit'] == {'submitted': 1, 'refused': 4, 'causes': {'没能完成选择（contact.job_option）': 2, '职位对不上': 1, '备用招呼语对不上': 1}}
+    assert '开聊提交：成功 1，没有提交 4（没能完成选择（contact.job_option） 2' in r['markdown'] and '⚠️ 多数开聊没有提交' in r['markdown']
+    assert pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'boss', now=at(21, 0))['submit']['refused'] == 0

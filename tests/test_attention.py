@@ -745,6 +745,9 @@ def test_unknown_receipt_older_than_a_day_raises_a_closable_todo_until_the_recei
     assert todo['status']=='pending' and todo['manual_close'] is True and 'delivery_unconfirmed' not in AUTO_CLOSE_ONLY
     assert todo['case_id']==case['id'] and todo['candidate_id']=='p' and todo['message_id']=='m-old' and '李某' in todo['title']
     for word in ('24 小时','停止','不会重发','BOSS'):assert word in todo['detail']
+    # 12-20 issue #42：猎聘候选人的待办写去猎聘看，不写 BOSS。
+    lp={**case,'id':'d'*32,'platform':'liepin'};[other]=[t for t in AttentionStore(Database(tmp_path/'lp')).reconcile([],[lp]) if t['kind']=='delivery_unconfirmed']
+    assert '请在猎聘打开' in other['detail'] and 'BOSS' not in other['detail']
     # 管理员在 BOSS 看过后可以关闭；回执仍不明也不会重开。
     assert s.update(todo['id'],{'status':'resolved','note':'已在 BOSS 确认消息已发出'})['status']=='resolved'
     assert next(t for t in s.reconcile([],[case]) if t['id']==todo['id'])['status']=='resolved'

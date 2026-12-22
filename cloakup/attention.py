@@ -828,7 +828,7 @@ class AttentionStore:
                     add('delivery_unconfirmed:'+case['id']+':'+c['id']+':'+str(m['id']),'delivery_unconfirmed',who+' 的一条消息 24 小时仍未确认送达',
                         '系统在 '+datetime.fromtimestamp(since,report_timezone()).strftime('%m-%d %H:%M')+' 给这位候选人（岗位「'+case['job']['label']+'」）发送的一条消息，超过 24 小时仍没拿到平台回执，不知道是否已送达。'
                         '已做：系统已停止自动重开会话核对回执，也不会重发这条消息；在回执确认前不会给这位候选人自动回复。'
-                        '需要：请在 BOSS 打开和这位候选人的会话，看这条消息是否已发出，必要时由顾问手动接续；看过后写一句说明关闭即可。系统之后核实到回执时此待办自动关闭。',
+                        '需要：请在'+(' BOSS ' if (case.get('platform') or 'boss')=='boss' else adapter_for(case['platform']).label)+'打开和这位候选人的会话，看这条消息是否已发出，必要时由顾问手动接续；看过后写一句说明关闭即可。系统之后核实到回执时此待办自动关闭。',
                         message_id=m['id'],**refs)
                 # 12-13 日报：BOSS 同意候选人交换微信／电话后满 3 天仍没看到回执（boss_contact_consent.receipt_unknown），系统不再为它打开会话。
                 # 管理员看过后可写说明关闭；之后看到回执（已同意／已交换）或读到对应联系方式时自动关闭。
