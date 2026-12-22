@@ -640,3 +640,19 @@ def test_daily_report_has_no_level_line_without_liepin_jobs(env):
     assert [r['platform'] for r in built['outreach_levels']] == ['boss'] and built['outreach_levels'][0]['daily'] == 8
     assert '猎聘首聊级别' not in dr.render_markdown(built) and '- BOSS首聊级别：L1（每天上限 8）' in dr.render_markdown(built)
     built.pop('outreach_levels');assert '首聊级别' not in dr.render_markdown(built)
+
+
+def test_unsubmitted_contact_does_not_break_the_report_issue57_12_21(env):
+    # 12-21 现场（issue #57）：当天出现“开聊弹窗里没能完成选择”，这一类的可修复性误写成 retry，异常表排序抛 KeyError，日报每约 10 分钟失败一次。
+    manager, case = env
+    manager.db.append('r' * 32, {'at': at('15:40'), 'kind': 'step', 'message': '猎聘开聊弹窗里没能完成选择（contact.job_option）：未点“立即开聊”，没有发出消息，发送占位已释放；这一位稍后再试，结束本批'})
+    report = dr.build(manager.db, manager.cases.list(), DAY, tz=TZ, now=at('23:00') + 7200)
+    [row] = [r for r in report['anomalies'] if r['category'] == 'contact_not_submitted']
+    assert row['fixability'] == 'partial' and row['outcomes'] == {'retry': 1}
+    [line] = [text for text in dr.render_markdown(report).splitlines() if row['name'] in text and text.startswith('|')]
+    assert dr.FIXABILITY['partial'] in line
+
+
+def test_every_category_has_a_known_fixability_issue57_12_21():
+    assert {name: entry[1] for name, entry in dr.CATEGORIES.items() if entry[1] not in dr.FIXABILITY} == {}
+    assert {category for category, *_rest in dr.EVENT_RULES} <= set(dr.CATEGORIES)  # 规则指向没登记的类别同样会让日报失败
