@@ -138,6 +138,20 @@ def signals_section(events, platform, attr):
     return [{'name': name, 'count': counts[name]} for name, _ in SIGNALS if counts[name]]
 
 
+SUBMIT_ALERT = 3  # 没有提交满这么多次、且比成功的多：报告里标出来
+MISMATCH_LABEL = {'job': '职位对不上', 'greeting': '招呼语对不上', 'verify': '选好后复核不一致'}
+
+
+def submit_section(states, platform, attr, submitted):
+    """12-20 issue #42：点到“立即开聊”的首聊与停在弹窗里没提交的次数、原因（first_contact_refused 日志；没提交的一定没发出）。"""
+    causes = Counter()
+    for s in states:
+        if s.get('type') != 'first_contact_refused' or (s.get('platform') or attr.of(s)) != platform:continue
+        causes['备用招呼语对不上' if s.get('reason') == 'greeting_alternate_unavailable' else '没能完成选择（' + str(s.get('cause') or '原因未记录') + '）' if s.get('reason') == 'contact_not_submitted'
+               else MISMATCH_LABEL.get(s.get('mismatch'), '弹窗与岗位记录对不上')] += 1
+    return {'submitted': submitted, 'refused': sum(causes.values()), 'causes': dict(causes.most_common())}
+
+
 def restarts_section(states, platform, attr):
     steps = Counter(s.get('step') for s in states if s.get('type') == 'auto_restart' and attr.of(s) == platform)
     service = sum(1 for s in states if s.get('type') == 'task_status' and s.get('reason') == 'service_restart' and attr.of(s) == platform)
@@ -311,6 +325,7 @@ def build(db, cases, root, day: date, platform: str, *, now=None):
     report = {'id': f'{day.isoformat()}:{platform}', 'version': VERSION, 'day': day.isoformat(), 'platform': platform, 'label': LABELS[platform],
               'generated_at': now, 'complete': now >= end or datetime.fromtimestamp(now, tz) >= datetime.combine(day, datetime.min.time(), tz).replace(hour=READY_AT[0], minute=READY_AT[1]),
               'errors': errors_section(errors, platform, attr), 'signals': signals_section(events, platform, attr),
+              'submit': submit_section(states, platform, attr, behaviour['metrics']['first_contacts']),
               'restarts': restarts_section(states, platform, attr), 'handovers': handovers_section(states, platform, db), 'pauses': pauses_section(db, platform, attr, start, end, now, events, tz),
               'validations': validations_section(db, platform, attr, start, end), 'model': model_section(models),
               'funnel': funnel_section(cases, platform, start, end, db), 'behaviour': behaviour, 'todos': todos_section(db, platform, attr)}
@@ -327,6 +342,12 @@ def _handover_line(h):
     kind, why = h['outcome'] or (None, None)
     if not h['marked']:return f"- 账号交接（{t}）" + ('已回滚' if kind == 'rolled_back' else f"未完成：{why}")
     return f"- 账号交接：{t}，标记候选人 {h['candidates']} 位，清零 {'、'.join(h['counters']) or '—'}" + ('（已回滚）' if kind == 'rolled_back' else f"（未完成：{why}）" if kind else '')
+
+
+def _submit_lines(s):
+    if not s or not s['refused']:return []
+    line = f"- 开聊提交：成功 {s['submitted']}，没有提交 {s['refused']}（" + '、'.join(f'{k} {n}' for k, n in s['causes'].items()) + '）；没提交的都没有发出消息'
+    return [line] + (['- ⚠️ 多数开聊没有提交：看 state 日志里的 job_option_unresolved，核对岗位绑定的职位是否还在招、开聊弹窗是否改版'] if s['refused'] >= SUBMIT_ALERT and s['refused'] > s['submitted'] else [])
 
 
 def render_markdown(r):
@@ -352,6 +373,7 @@ def render_markdown(r):
           f"- 搜索 {f['searches']} 次" + (f"，结果人数中位 {f['search_results_median']}" if f['search_results_median'] is not None else ''),
           f"- 看资料 {f['screening'].get('reviewed', 0)}，初筛不符 {f['screening'].get('rejected', 0)}" + (('（' + '；'.join(f'{k} {n}' for k, n in f['rejected_by'].items()) + '）') if f['rejected_by'] else ''),
           f"- 首聊 {f['totals'].get('first_contacts', 0)}，其他消息 {f['totals'].get('messages_sent', 0)}，回执不明 {f['totals'].get('delivery_unknown', 0)}，日终未回来信 {f['unanswered_replies']}",
+          *_submit_lines(r.get('submit')),
           "- 索要简历：" + ('、'.join(f'{k} {n}' for k, n in f['ask_resume'].items()) or '0') + f"；收到简历 {f['totals'].get('resumes_archived', 0)}", '',
           '## 三、机器人特征分析（平台风控视角）', '',
           f"- 页面操作 {m['page_actions']} 次，其中整页跳转 {m['navigations']} 次；有操作的分钟数 {m['active_minutes']}；定时休息 {m['rests']} 次",
