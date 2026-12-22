@@ -371,3 +371,42 @@ async def test_page_changing_during_the_leave_check_is_unreadable_not_a_page_sto
         s.page.url = 'https://h.liepin.com/job/showlistpage';return {}
     s.page._stealth_world = NS(evaluate=moved)
     assert await lj._leave_check(s) is False
+
+
+async def test_placeholder_zero_is_waited_out_12_22(monkeypatch):
+    # 12-22 现场（issue #64）：首页刚打开时“主动沟通”先显示 0，读早了记成 0，整天不首聊；管理员看到的是 50。0 要多等几次再信。
+    seen = []
+    async def read(session, path, expression):
+        if expression != lj.QUOTA_JS: return await inner(session, path, expression)
+        seen.append(1); return [{'name': '主动沟通', 'value': '0' if len(seen) < 3 else '50'}]
+    inner = lj._read; monkeypatch.setattr(lj, '_read', read)
+    assert (await lj.read_outreach_quota(session_for()))['remaining'] == 50 and len(seen) == 3
+    async def zero(session, path, expression): return [{'name': '主动沟通', 'value': '0'}] if expression == lj.QUOTA_JS else await inner(session, path, expression)
+    monkeypatch.setattr(lj, '_read', zero)
+    assert (await lj.read_outreach_quota(session_for()))['remaining'] == 0  # 一直是 0：照实返回，由执行器隔一阵复核
+
+
+async def test_zero_quota_is_confirmed_by_a_second_read_and_never_locks_the_day_12_22(tmp_path, monkeypatch, liepin_adapter, no_jitter):
+    import dataclasses
+    from cloakup import autopilot as ap, job_quota as jq, sourcing_platform as sp
+    from cloakup.account_execution import AccountExecution
+    from cloakup.storage import Database
+    db = Database(tmp_path); values = [0, 50]; now = 1_800_000_000.0
+    async def read_outreach_quota(session): return {'used': None, 'total': None, 'remaining': values.pop(0)}
+    monkeypatch.setitem(sp._ADAPTERS, 'liepin', dataclasses.replace(liepin_adapter, jobs=NS(read_outreach_quota=read_outreach_quota)))
+    account = AccountExecution(db); monkeypatch.setattr(account, 'navigation_room', lambda *a, **k: True)
+    manager = NS(db=db, account_execution=account); session = NS(platform='liepin'); day = ap.day_key(now)
+    read = lambda at: ap.read_platform_quota(manager, session, now=at)
+    assert (await read(now))['zero_reads'] == 1 and jq._platform_quota(db, 'liepin', day) is None  # 第一次读到 0：还不作数，按级别算
+    assert await read(now + 60) is None and len(values) == 1
+    assert (await read(now + ap.QUOTA_ZERO_RECHECK[0]))['remaining'] == 50 and jq._platform_quota(db, 'liepin', day)['remaining'] == 50
+    assert await read(now + 4 * 3600) is None  # 读到了就不再读
+    # 两次都是 0 才算用完；之后仍隔一阵再看，当天次数有上限。
+    db.delete('platform_quota', 'liepin'); values[:] = [0] * 20; at = now; reads = 0
+    for _ in range(60):
+        reads += await read(at) is not None; at += 300
+        if reads == 2: assert jq._platform_quota(db, 'liepin', day)['remaining'] == 0
+    assert reads <= len(ap.QUOTA_ZERO_RECHECK) + 1
+    # 更新前留下的当天 0（没有 zero_reads）：同样重读。
+    db.put('platform_quota', 'liepin', {'id': 'liepin', 'day': day, 'remaining': 0, 'read_at': now, 'attempted_at': now}); values[:] = [50]
+    assert jq._platform_quota(db, 'liepin', day) is None and (await read(now + 3600))['remaining'] == 50
