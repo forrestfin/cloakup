@@ -289,6 +289,12 @@ def _hold_for_budget(manager, platform, session=None, actor='admin'):
     return reason
 
 
+def _rehearsal_budget_wait(manager, records, short, reason=None):
+    """演练因页面预算不够保持排队时记下原因（由执行器在安全点接着做，不走 resume_due 另起运行，所以不带 auto）；原因没变不重复写。"""
+    text = (reason or _shortfall_text(short)) + '，未操作网站；演练保持排队，' + ('明天' if short == 'day' else '预算恢复后') + '执行器自动在安全点处理，不用再点'
+    _wait(manager, [r for r in records if (r.get('waiting') or {}).get('reason') != text[:300]], text, actor='system')
+
+
 async def resume_due(manager, now=None):
     """12-18 管理员：到点自动接着做。只看因本小时页面预算没开始（waiting.auto）、到了 next_at 的代办；本平台有浏览器运行时
     （执行器在安全点做、代办运行在做）不另起；冷静期、其他浏览器操作照旧拦（_route）。到点预算仍不够就重新排到下一个整点；
@@ -640,6 +646,7 @@ async def _run_one(manager, job, session, record, actor):
         # 11-28 二批终审：做到一半页面操作预算用完：放回排队，预算恢复后重做（绑定前会先查是否已绑定，不会重复建档）；不记失败。
         record.update(status='pending');manager.db.put(KIND, record['id'], record)
         log('state', type='browser_errand', step='deferred', errand_id=record['id'], kind=record['kind'], actor=actor, reason='action_budget', scope=exc.scope)
+        if record['kind'] == REHEARSAL:_rehearsal_budget_wait(manager, [record], exc.scope, str(exc)[:120])
         manager.event(job, 'step', '浏览器代办暂缓：' + label(record) + '（' + str(exc)[:60] + '）；已放回排队，预算恢复后执行器在安全点重做，不需要处理')
         return None
     except Exception as exc:
@@ -837,7 +844,11 @@ async def _at_safe_point(manager, job, session, kinds=None, ids=None):
         reason = held + '；代办保持排队'
         _wait(manager, [r for r in queued if (r.get('waiting') or {}).get('reason') != reason[:300]], reason, actor='system')
         return []
-    if budget_exhausted(manager, session):return []
+    short = budget_exhausted(manager, session)
+    if short:
+        # 12-16 issue #13：演练因页面预算不够没做时原来不留原因，页面上一直“排队中”；其他代办的等待原因由 _hold_for_budget 记。
+        _rehearsal_budget_wait(manager, [r for r in queued if r['kind'] == REHEARSAL and (ids is None or r['id'] in ids)], short)
+        return []
     lock = getattr(manager, '_browser_diagnostic_lock', None)
     if lock is None:lock = manager._browser_diagnostic_lock = asyncio.Lock()
     preflight = getattr(manager, 'preflight_task', None)

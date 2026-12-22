@@ -142,3 +142,11 @@ def test_must_haves_can_be_saved_before_the_job_joins_a_task_12_07(data):
  assert [v['text'] for v in s.load(bare['id'])['job_sourcing']['must_haves']]==['有运营经验']
  with pytest.raises(ValueError):save_must_haves(s,c,{'must_haves':[{'text':'','source':'jd'}]})
  with pytest.raises(ValueError):save_must_haves(s,c,{'must_haves':'x'})
+
+
+def test_empty_liepin_greeting_says_where_to_copy_it_from_12_16(data):
+ # issue #13 第 3 项：猎聘岗位绑定后话术是空的，保存时只说“必须为1至100字”，不知道该填什么。
+ s,c=data;b=body(c);b['config']['greeting']=''
+ with pytest.raises(SourcingError,match='^首聊话术必须为1至100字$'):save_config(s,c,b)
+ c['platform']='liepin'
+ with pytest.raises(SourcingError,match='猎聘“打招呼语设置”里已保存的一条原文'):save_config(s,c,b)
