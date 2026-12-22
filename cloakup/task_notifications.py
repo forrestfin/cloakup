@@ -358,11 +358,38 @@ def _process(manager,client,item):
         _save(db,item)
 
 
+# 12-20 issue #40：已取消、没有任何发送痕迹的记录满这么多天就删掉（原来从不清理）；发过一部分或结果不明的留作防重依据。
+CANCELLED_KEEP_DAYS = 30
+
+
+def channel(db):
+    """飞书通知通道：off（没有任务启用通知）／unconfigured（有任务启用但缺应用凭据，通知都在等）／ready。只看有没有配，不返回凭据。"""
+    if not enabled_tasks(db):return 'off'
+    return 'unconfigured' if missing_credentials() else 'ready'
+
+
+def missing_credentials():
+    return [name for name in ('LARK_APP_ID','LARK_APP_SECRET') if not os.environ.get(name)]
+
+
+def enabled_tasks(db):
+    return [t for t in db.list('task') if ((t.get('config') or {}).get('notifications') or {}).get('enabled')]
+
+
+def _prune(db):
+    before=time.time()-CANCELLED_KEEP_DAYS*86400
+    for item in db.list(KIND):
+        if item['status']!='cancelled' or (item.get('updated_at') or item['created_at'])>before:continue
+        if item.get('send_uncertain') or any(item.get(k) for k in ('file_message_id','metadata_message_id','message_message_id')):continue
+        db.delete(KIND,item['id'])
+
+
 async def tick(manager):
     """Call from the existing monitor. One pending item per tick; no browser use."""
     if not hasattr(manager,'_notification_lock'):manager._notification_lock=asyncio.Lock()
     if manager._notification_lock.locked():return
     async with manager._notification_lock:
+        await asyncio.to_thread(_prune,manager.db)
         await asyncio.to_thread(enqueue,manager)
         if not hasattr(manager,'_notification_client'):manager._notification_client=FeishuClient()
         client=manager._notification_client

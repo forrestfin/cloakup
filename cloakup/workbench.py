@@ -3067,8 +3067,9 @@ def make_server(manager: Workbench, port: int = 8765):
                 return
             try:
                 if path == '/api/health':
+                    from .task_notifications import channel as notification_channel
                     alive = manager.loop_alive()
-                    self.send({'status':'ok' if alive else 'degraded','loop_thread_alive':alive,'database':manager.db.probe()}, 200 if alive else 503)
+                    self.send({'status':'ok' if alive else 'degraded','loop_thread_alive':alive,'database':manager.db.probe(),'notifications':notification_channel(manager.db)}, 200 if alive else 503)
                 elif re.fullmatch(r'/api/agent-tests/[a-f0-9]{32}(?:/export)?',path):
                     self.send(manager.agent_workspace.get_test(path.split('/')[3]))
                 elif re.fullmatch(r'/api/tasks/[a-f0-9]{32}/agent-workspace',path):
