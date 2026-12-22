@@ -225,7 +225,8 @@ def import_mismatch(exc, job_title):
 
 def import_gate(db, today=None):
     """12-01 3a 终审 I1：“新招呼”行上没有沟通职位，看了才知道是哪个职位的。每条会话每个本地日记下看到的职位（数据库 IMPORT_SKIP_KIND，跨重启保留）：
-    gate(chat_id, job_title) 今天已看过、职位不是本岗位返回 False（不再为本岗位点开）；gate.note(chat_id, shown) 记下看到的职位。"""
+    gate(chat_id, job_title) 今天已看过、职位不是本岗位返回 False（不再为本岗位点开）；gate.note(chat_id, shown) 记下看到的职位；
+    gate.unreadable(chat_id) 今天看过、但头部没读出职位（12-22 issue #37：首聊核对据此有上限地重试，不当成别的职位）。"""
     if today is None:
         from .autonomy import day_key as today
     def gate(chat_id, job_title):
@@ -233,7 +234,11 @@ def import_gate(db, today=None):
         except FileNotFoundError:return True
         return prior.get('day') != today() or prior.get('job') in {_norm_job(t) for t in _titles(job_title)}
     def note(chat_id, shown):db.put(IMPORT_SKIP_KIND, chat_id, {'chat_id': chat_id, 'day': today(), 'job': _norm_job(shown), 'at': time.time()})
-    gate.note = note
+    def unreadable(chat_id):
+        try:prior = db.get(IMPORT_SKIP_KIND, chat_id)
+        except FileNotFoundError:return False
+        return prior.get('day') == today() and not prior.get('job')
+    gate.note = note;gate.unreadable = unreadable
     return gate
 
 

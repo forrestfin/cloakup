@@ -632,7 +632,8 @@ def test_conversation_matches_exactly_one_pending_record():
     assert found['sent_at'] == _dt(2026, 12, 2, 14, 10, tzinfo=lc.TZ).timestamp()
     # 12-02 终审 C1：时间读不出来不放过：其余条件都成立时按“还没法核对”（unreadable，条件名 time_unreadable，由调用方在有上限的重试里再看）；其余条件不成立照样 mismatch。
     assert lc.match_conversation(case, _conv(first_time=''), M_NOW) == {'result': 'unreadable', 'reason': 'time_unreadable'}
-    assert lc.match_conversation(case, _conv(first_time='', text='别的话'), M_NOW)['result'] == 'mismatch'
+    # 12-22 issue #37：文字不同不再先否决；时间读不出时同样先重试。
+    assert lc.match_conversation(case, _conv(first_time='', text='别的话'), M_NOW) == {'result': 'unreadable', 'reason': 'time_unreadable'}
     # 空白和不可见字符按 liepin_chat 的规整处理，其余必须全等。
     assert lc.match_conversation(case, _conv(text=' ' + M_GREETING + '​'), M_NOW)['result'] == 'match'
     for conv, why in ((_conv(receiver='李先生'), 'surname'), (_conv(job='别的职位'), 'job'), (_conv(direction='in'), 'first_message'), (_conv(text=M_GREETING + '！'), 'greeting'),
@@ -972,3 +973,83 @@ async def test_list_too_long_to_read_through_is_retried_not_a_setup_mismatch_iss
 async def test_short_list_is_not_scrolled_issue46_12_20():
     page = Page(greetings=[G_OTHER, G_BOUND])
     assert (await contact(page))['click_completed'] and not any(c.startswith('滚轮') for c in page.clicked)
+
+
+# 12-22 issue #37（12-18 至 12-21 现场：38 条核对全部没对上，29 条卡在招呼语全等）：平台显示的首条消息与岗位原文不同。
+# 文字不同时改看旁证：消息时间精确到分钟，且年龄、工作年限、学历至少一项两边都有、没有明显不同；文字全等的规则不变。
+_SEEN = ['石家庄', '41岁', '本科', '工作19年']
+
+
+def _known(pid, **extra):
+    person = _record(pid, **{'status': 'sent', **extra});person['profile']['summary'] = '41岁 工作19年 本科 石家庄';return person
+
+
+def test_different_greeting_matches_only_with_corroboration_issue37_12_22():
+    case = _match_case(_known('p1'))
+    out = lc.match_conversation(case, _conv(text='平台通用语', header_info=_SEEN), M_NOW)
+    assert out['result'] == 'match' and out['message']['id'] == 'm-p1'
+    result = lambda **kw: lc.match_conversation(case, _conv(**{'text': '平台通用语', 'header_info': _SEEN, **kw}), M_NOW)
+    refused = lambda why: {'result': 'mismatch', 'checked': ['m-p1'], 'reason': why}
+    # 头部还没加载出来：先按没法核对重试；本机没有可比的资料、时间只到日期：旁证不够。
+    assert result(header_info=[]) == {'result': 'unreadable', 'reason': 'profile_unreadable'} == result(header_info=['石家庄'])
+    assert lc.match_conversation(_match_case(_record('p1', status='sent')), _conv(text='平台通用语', header_info=_SEEN), M_NOW) == refused('greeting')
+    # 等管理员代点的记录没有时间上限：仍要求文字全等。
+    assert lc.match_conversation(_match_case(_known('p1', status='admin_pending')), _conv(text='平台通用语', header_info=_SEEN), M_NOW) == refused('greeting')
+    assert lc.match_conversation(_match_case(_known('p1', at=M_NOW - 86400)), _conv(text='平台通用语', header_info=_SEEN, first_time='昨天'), M_NOW) == refused('greeting')
+    # 其余条件照旧否决；没有文字的首条消息不算。
+    assert result(receiver='李先生') == refused('surname') and result(job='别的职位') == refused('job') and result(direction='in') == refused('first_message')
+    assert result(first_time='今天 13:50') == refused('time') and result(header_info=['30岁', '工作5年']) == refused('profile') and result(text='') == refused('greeting')
+    assert result(first_time='') == {'result': 'unreadable', 'reason': 'time_unreadable'}
+    # 文字全等时不要求旁证。
+    assert result(text=M_GREETING, header_info=[])['result'] == 'match'
+
+
+def test_different_greeting_stays_ambiguous_and_yields_to_an_exact_one_issue37_12_22():
+    # 两条记录都靠旁证成立：分不清，不接手。
+    assert lc.match_conversation(_match_case(_known('p1'), _known('p2')), _conv(text='平台通用语', header_info=_SEEN), M_NOW)['result'] == 'ambiguous'
+    # 同一条会话还可能是另一条缺资料的记录：也分不清。
+    assert lc.match_conversation(_match_case(_known('p1'), _record('p2', status='sent')), _conv(text='平台通用语', header_info=_SEEN), M_NOW)['result'] == 'ambiguous'
+    # 有文字全等的记录时只看全等的，不因另一条只靠旁证成立的记录变成分不清（与原来的结果一样）。
+    other = _known('p2');other['outbox'][0]['text'] = '备用招呼语'
+    out = lc.match_conversation(_match_case(_known('p1'), other), _conv(header_info=_SEEN), M_NOW)
+    assert out['result'] == 'match' and out['person']['id'] == 'p1'
+    done = _known('p3', status='sent', receipt={'conversation': {'chat_id': 'z'}});done['outbox'][0]['text'] = '备用招呼语';done['conversation'] = {'chat_id': 'z'}
+    assert lc.match_conversation(_match_case(_known('p1'), done), _conv(header_info=_SEEN), M_NOW)['result'] == 'match'
+    # 这条会话已经为 p1 全等待定：只靠旁证成立的新记录不动它的待定。
+    held = _match_case(_known('p1'), other, first_contact_matches={'m-p1': {'x1': {'binding': {'chat_id': 'x1'}}}})
+    assert lc.match_conversation(held, _conv(header_info=_SEEN), M_NOW) == {'result': 'mismatch', 'checked': ['m-p2'], 'reason': 'greeting'}
+
+
+def _refused_case(count=1, **extra):
+    people = [];audit = [];checked = {}
+    for i in range(count):
+        chat = f'x{i}'
+        people += [_known(f'p{i}', status='sent', at=M_NOW - 3600), {'id': 'liepin-chat:' + chat, 'profile': {'platform_label': '周先生'}, 'outbox': [], 'conversation': {'chat_id': chat}, 'conversation_origin': 'admin_manual'}]
+        audit.append({'kind': 'first_contact_checked', 'details': {'chat_id': chat, 'result': 'mismatch', 'condition': 'greeting', 'message_ids': [f'm-p{i}']}});checked[chat] = [f'm-p{i}']
+    return _match_case(*people, first_contact_checked=checked, audit=audit, **extra)
+
+
+def test_refused_greetings_are_reopened_once_in_small_batches_issue37_12_22():
+    case = _refused_case(lc.REOPEN_BATCH + 1);row = lambda c: {'chat_id': c, 'receiver': '周先生', 'initiated': True, 'time': '14:10'}
+    flagged = lambda c: bool(lc.flag_rows(case, [row(c)], M_NOW)[0].get('pending_first_contact'))
+    assert not flagged('x0')
+    changed, chats = lc.reopen_unmatched(case, now=M_NOW)
+    assert changed and chats == [f'x{i}' for i in range(lc.REOPEN_BATCH)] and flagged('x0') and not flagged(f'x{lc.REOPEN_BATCH}')
+    stub = case['candidates']['liepin-chat:x0'];assert 'conversation' not in stub and 'conversation_origin' not in stub  # 误标的“管理员手动发起”一并撤销
+    assert lc.reopen_unmatched(case, now=M_NOW) == (True, [f'x{lc.REOPEN_BATCH}'])
+    case['first_contact_checked'] = {'x0': ['m-p0']}  # 重新核对仍没对上：不再重开
+    assert lc.reopen_unmatched(case, now=M_NOW) == (False, []) and case['first_contact_checked'] == {'x0': ['m-p0']}
+
+
+def test_reopening_leaves_old_settled_and_other_verdicts_alone_issue37_12_22():
+    case = _refused_case(3)
+    case['candidates']['p0']['outbox'][0]['claimed_at'] = M_NOW - 8 * 86400  # 超过 7 天
+    case['candidates']['p1']['conversation'] = {'chat_id': 'elsewhere'}      # 已对上
+    case['audit'][2]['details']['condition'] = 'time'                       # 别的条件
+    before = {k: list(v) for k, v in case['first_contact_checked'].items()}
+    assert lc.reopen_unmatched(case, now=M_NOW) == (True, []) and case['first_contact_checked'] == before
+    assert all(case['candidates'][f'liepin-chat:x{i}']['conversation_origin'] == 'admin_manual' for i in range(3))
+    # 有过往来的档案不撤销绑定；头部没读出来（job_unreadable）的同样重开。
+    case = _refused_case(2);case['audit'][1]['details']['condition'] = 'job_unreadable';case['candidates'].pop('liepin-chat:x1')
+    case['candidates']['liepin-chat:x0']['outbox'] = [{'id': 'm', 'status': 'sent'}]
+    assert lc.reopen_unmatched(case, now=M_NOW) == (True, ['x1']) and case['first_contact_checked'] == {'x0': ['m-p0']}

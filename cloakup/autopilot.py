@@ -1053,8 +1053,18 @@ def _refuse_first_contact(manager,job,case_id,identity,platform,FM,ids,result,re
     log('state',type='conversation_origin',case_id=case_id,chat_id=chat_id,origin='admin_manual',actor='executor',reason='admin_manual_not_taken_over')
 
 
+def note_first_contact_unreadable(manager,case_id,chat_id,FM):
+    """12-22 issue #37：预筛通过的“我发起的”会话点开后读不出沟通职位（详情没打开、头部没加载出来）：与消息没加载出来一样有上限地重试，
+    满 FIRST_CONTACT_UNREADABLE_LIMIT 轮才按没对上（job_unreadable）记下；原来一次就判定，之后再不打开。"""
+    from .logbook import log
+    store=manager.cases;case=store.load(case_id);tries=(case.get('first_contact_unreadable') or {}).get(chat_id,0)+1
+    if tries>=FIRST_CONTACT_UNREADABLE_LIMIT:return note_first_contact_gate(manager,case_id,chat_id,FM,'job_unreadable')
+    case.setdefault('first_contact_unreadable',{})[chat_id]=tries;store.save(case)
+    log('state',type='first_contact_check',case_id=case_id,chat_id=chat_id,actor='executor',reason='job_unreadable',attempt=tries)
+
+
 async def claim_first_contact(manager,job,session,P,FM,case_id,identity):
-    """“我发起的”里预筛通过、身份已核实的会话：打开后对本岗位未对上的首聊记录核对（FM.match_conversation：沟通职位、最早一条我方消息与招呼语原文全等、时间、称呼第一个字、唯一）。
+    """“我发起的”里预筛通过、身份已核实的会话：打开后对本岗位未对上的首聊记录核对（FM.match_conversation：称呼第一个字、沟通职位、最早一条是我方消息、时间、资料特征、唯一；招呼语不全等时要有旁证，issue #37）。
     这里只得出这一条会话的结果，不接手、不进决策：对上 → 记下凭据（first_contact_matches），等 settle_first_contacts 在这条记录欠结果的行都有了结果后决定；
     消息没加载出来（或最早一条还在发送中）→ 本轮放下、下轮再看，满 FIRST_CONTACT_UNREADABLE_LIMIT 轮按没核对出来记下、不再为这些记录打开（不导入、不判来源）；
     没对上或分不清 → _refuse_first_contact。日志只带标识和条件名，不带称呼和消息文字。"""
@@ -1065,7 +1075,7 @@ async def claim_first_contact(manager,job,session,P,FM,case_id,identity):
     if result=='none':return
     if result=='match':
         (case.get('first_contact_unreadable') or {}).pop(chat_id,None)
-        case.setdefault('first_contact_matches',{}).setdefault(found['message']['id'],{})[chat_id]=FM.proof_of(probe,binding,found.get('sent_at'))
+        case.setdefault('first_contact_matches',{}).setdefault(found['message']['id'],{})[chat_id]=FM.proof_of(probe,binding,found.get('sent_at'),found['message'])
         store.save(case)
         log('state',type='first_contact_check',case_id=case_id,chat_id=chat_id,actor='executor',reason='matched_pending_decision')
         others=[mid for mid in found['checked'] if mid!=found['message']['id']]  # 同一次核对里没对上的其他记录：记为核对过，这条会话的待定不动
@@ -1075,12 +1085,14 @@ async def claim_first_contact(manager,job,session,P,FM,case_id,identity):
         tries=(case.get('first_contact_unreadable') or {}).get(chat_id,0)+1
         if tries<FIRST_CONTACT_UNREADABLE_LIMIT:
             case.setdefault('first_contact_unreadable',{})[chat_id]=tries;store.save(case)
-            log('state',type='first_contact_check',case_id=case_id,chat_id=chat_id,actor='executor',reason='time_unreadable' if found.get('reason')=='time_unreadable' else 'messages_unreadable',attempt=tries)
+            log('state',type='first_contact_check',case_id=case_id,chat_id=chat_id,actor='executor',reason=found.get('reason') or 'messages_unreadable',attempt=tries)
             return
         # 12-02 终审 C1：消息时间一直读不出（其余条件都成立）同样按没对上记下，条件名 time_unreadable。
         why=found.get('reason') or 'unreadable'
-        _note_first_contact_checked(store,case_id,chat_id,_unexamined_first_contacts(case,chat_id,FM),'mismatch',why,'“我发起的”里的这条会话连续几轮'+('消息时间都读不出' if why=='time_unreadable' else '消息都没加载出来')+'，没法与首聊记录核对；不导入')
+        if FM.note_rivals(case,probe):store.save(case)
+        _note_first_contact_checked(store,case_id,chat_id,_unexamined_first_contacts(case,chat_id,FM),'mismatch',why,'“我发起的”里的这条会话连续几轮'+{'time_unreadable':'消息时间都读不出','profile_unreadable':'头部资料都读不出、招呼语又与原文不同'}.get(why,'消息都没加载出来')+'，没法与首聊记录核对；不导入')
         return
+    if FM.note_rivals(case,probe):store.save(case)
     _refuse_first_contact(manager,job,case_id,identity,P.platform,FM,found['checked'],result,found.get('reason') or result)
 
 
@@ -1095,15 +1107,21 @@ def settle_first_contacts(manager,job,case_id,rows,FM,platform):
     pending={m['id']:(p,m) for p,m in FM.unreconciled(case)}
     for mid in list(held):
         case=store.load(case_id);pair=pending.get(mid)
-        if mid not in (case.get('first_contact_matches') or {}) or pair and FM.owed(case,mid):continue
+        if mid not in (case.get('first_contact_matches') or {}) or pair and (FM.owed(case,mid) or FM.reopening(case,mid)):continue
         found=case['first_contact_matches'].pop(mid);store.save(case)
         if not pair:continue
-        if len(found)==1 and not any(bind_chat(case,{'chat_id':chat_id}) for chat_id in found):
+        # 12-22 issue #37：恰好一条会话文字全等（凭据不带 text）时以它为准，其余只靠旁证成立的记为没对上。
+        exact=[chat_id for chat_id,proof in found.items() if 'text' not in proof];losers=[]
+        if len(exact)==1 and len(found)>1:losers=[proof for chat_id,proof in found.items() if chat_id!=exact[0]];found={exact[0]:found[exact[0]]}
+        # 只靠旁证成立时，还有别的会话只差旁证、同样可能是这位（first_contact_rivals）：不算唯一。
+        rival=not exact and set((case.get('first_contact_rivals') or {}).get(mid) or [])-set(found)
+        if len(found)==1 and not rival and not any(bind_chat(case,{'chat_id':chat_id}) for chat_id in found):
             [proof]=found.values();person=store.candidate(case,pair[0]['id'])
             FM.take_over(store,case,person,store._message(person,mid),proof)
-            manager.event(job,'step',f'{FIRST_CONTACT_MATCHED}：{person["profile"].get("display_name","候选人")}（岗位「{case["job"]["label"]}」）的会话沟通职位、最早一条我方消息与首聊记录一致，且只有这一条会话对得上；已记为发出并绑定会话，之后的回复和追聊由系统处理，不需要处理')
+            manager.event(job,'step',f'{FIRST_CONTACT_MATCHED}：{person["profile"].get("display_name","候选人")}（岗位「{case["job"]["label"]}」）的会话称呼、沟通职位和发出时间与首聊记录相符，且只有这一条会话对得上；已记为发出并绑定会话，之后的回复和追聊由系统处理，不需要处理')
         else:
             for proof in found.values():_refuse_first_contact(manager,job,case_id,proof['binding'],platform,FM,[mid],'ambiguous','ambiguous')
+        for proof in losers:_refuse_first_contact(manager,job,case_id,proof['binding'],platform,FM,[mid],'mismatch','other_conversation')
 
 
 def _unreconciled_first_contacts(case,person,snapshot):
@@ -1260,6 +1278,14 @@ async def sync_and_follow(manager,job,session,case):
     if FM:
         # 12-07：以前判 ambiguous 的记录重新打开核对一次（之后分不清时还比会话头部）。
         if FM.reopen_ambiguous(case,store.db):store.save(case);case=store.load(case['id'])
+        # 12-22 issue #37：旧规则因招呼语不全等或头部没读出来判没对上的，分批重新核对一次（只在真读了“我发起的”的轮次，免得白占一批）。
+        if FM.tab_read(rows):
+            changed,chats=FM.reopen_unmatched(case,store.db)
+            if chats:
+                from .logbook import log
+                store.audit(case,'first_contact_reopened',chat_ids=chats,reason='旧规则因招呼语不全等或头部没读出沟通职位判没对上，按新规则重新核对一次；当时误标的“管理员手动发起”一并撤销')
+                log('state',type='first_contact_reopened',case_id=case['id'],actor='executor',reason='greeting_rule_relaxed',chats=len(chats))
+            if changed:store.save(case);case=store.load(case['id'])
         # 复核修复第 2 轮：每条未对上记录“还欠结果的行”存在岗位上；只在真读了“我发起的”的轮次更新（缺席满 3 次的记为 gone）。
         rows=FM.flag_rows(case,rows);changed,gone=FM.note_owed(case,rows)
         if changed:store.save(case)
@@ -1403,7 +1429,9 @@ async def sync_and_follow(manager,job,session,case):
                 seen=getattr(P.chat,'import_gate',None);seen=seen(store.db) if seen else None
                 # 12-02 终审 I4：猎聘岗位名与绑定的猎聘职位名不同时两个都认（P.chat.import_titles）；BOSS 没有这一项，仍只按岗位名。
                 titles=getattr(P.chat,'import_titles',None);titles=titles(case) if titles else case['job']['label']
-                if seen and not seen(row['chat_id'],titles):
+                # 12-22 issue #37：预筛通过的首聊会话今天只是头部没读出来，不当成别的职位，照常再打开（次数由 note_first_contact_unreadable 限制）。
+                retry=started and seen and hasattr(seen,'unreadable') and seen.unreadable(row['chat_id'])
+                if seen and not retry and not seen(row['chat_id'],titles):
                     if started:note_first_contact_gate(manager,case['id'],row['chat_id'],FM,'other_job')
                     continue
                 try:identity=await P.chat.inspect_row(session,row,titles)
@@ -1421,7 +1449,8 @@ async def sync_and_follow(manager,job,session,case):
                     if not shown and not unreadable:raise
                     # 头部只有一个沟通职位、姓名对得上，只是不是本岗位：不是本岗位的会话，不按身份未核实放下、不进选中恢复；记下今天看到的职位，取消选中。
                     seen.note(row['chat_id'],shown or '')
-                    if started:note_first_contact_gate(manager,case['id'],row['chat_id'],FM,'other_job' if shown else 'job_unreadable')
+                    if started and shown:note_first_contact_gate(manager,case['id'],row['chat_id'],FM,'other_job')
+                    elif started:note_first_contact_unreadable(manager,case['id'],row['chat_id'],FM)
                     from .logbook import log
                     log('action',type='import_other_job' if shown else 'import_unreadable',platform=P.platform,case_id=case['id'],chat_id=row['chat_id'],actor='executor',
                         reason='header_job_mismatch' if shown else why,**import_row_facts(case,row))
