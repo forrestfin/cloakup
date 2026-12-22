@@ -492,6 +492,8 @@ curl.exe http://127.0.0.1:8766/api/health
   ```bat
   schtasks /Run /TN cloakup-workbench
   ```
+  **只用这一种方式启动。** 不要在 AI 助手（Claude Code、WorkBuddy 等）的后台任务、SSH 会话或临时打开的命令行里直接运行 `pg_ctl … start`、`scripts\windows_run.py` 或 `python -m cloakup web`：这样启动的进程归那个会话所有，会话结束或上下文压缩时会被一起结束，工作台没有任何报错就停了（2026-12-20，issue #36）。让助手启动时，也只让它运行上面这条 `schtasks /Run`。数据库由 Windows 服务 `postgresql-x64-17` 启动（§4.3），不要手动 `pg_ctl start`。`sc query postgresql-x64-17` 提示服务不存在（便携版 Postgres 没有服务）时，先停掉工作台和手动启动的数据库，再由管理员在 Postgres 的 `bin` 目录运行 `pg_ctl register -N postgresql-x64-17 -D <数据目录> -S auto`，然后 `net start postgresql-x64-17`。
+  如果现在的工作台是用别的方式启动的（包括仓库外的 `start-windows.bat`）：先按下面“正常停止”停掉，确认 `running` 已消失，再用这条命令启动，不要两个一起跑。
 - **正常停止**（启动器让工作台收尾，最多等 30 秒，然后自己退出）：
   ```bat
   type nul > data\launcher\stop
@@ -563,6 +565,7 @@ BOSS、猎聘的执行浏览器各用自己的资料目录（登录状态、缓�
 | 浏览器窗口叠在一起、被控制台盖住 | 分辨率不是 3840×2160 或缩放不是 100%（§2.2）；控制台位置没固定（§6.2）。改好后重启一次工作台。 |
 | 读取频繁超时、页面像“卡住” | 桌面被锁屏、窗口被最小化或被盖住。检查 §2.2 的每一项，到专用机桌面上（在机器前或经远程工具）看是否正常。 |
 | 日志或页面里中文乱码 | 命令行没运行 §0 的三行；用记事本存的 `runtime.env` 不是 UTF-8。 |
+| 工作台过一阵就没了，日志里没有报错 | 多半是从 AI 助手的后台任务或 SSH 会话里启动的，会话结束时被一起结束。改用 `schtasks /Run /TN cloakup-workbench`（§10.1）。 |
 | `schtasks /Run` 提示“拒绝访问”或找不到任务 | 任务不是用 `cloakup` 建的，删掉后按 §6.1 用 `cloakup` 重建。 |
 | `schtasks /Run` 失败、任务显示“已禁用” | 附录 A 或回滚时禁用过：`schtasks /Change /TN cloakup-workbench /ENABLE`。 |
 | 启动后马上又停了 | `data\launcher\stop` 残留：`del data\launcher\stop` 后再启动（§10.1）。 |
