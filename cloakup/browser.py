@@ -28,9 +28,22 @@ from .sourcing_platform import adapter_for_url, adapter_of
 log = logging.getLogger("cloakup")
 
 ACTION_TIMEOUTS = {"click":45,"type":60,"navigate":60}
+TYPING_TIMEOUT_MAX = 300
+
 WHEEL_NOTCH_PX = 100
 # 跳转前取出一闪提示记录器的总时限（秒）：慢的隔离环境不能吃掉跳转的超时（11-28 外挂警告加固 Fix round 2）。
 RISK_FLASH_BUDGET = 6
+
+
+def typing_timeout(text: str) -> float:
+    """输入一段文字的时限（秒）：拟人输入逐字进行，超过 60 字后按字数放宽，有上限；不影响打字速度（12-23 现场：236 字的回复没打完就撞上固定 60 秒）。"""
+    return min(TYPING_TIMEOUT_MAX,ACTION_TIMEOUTS["type"]+0.6*max(0,len(text)-60))
+
+
+def typing(text: str, fn):
+    """把这段文字的时限记在动作函数上，`_act` 执行时取用。"""
+    fn.timeout=typing_timeout(text)
+    return fn
 
 
 class BrowserSession:
@@ -293,7 +306,7 @@ class BrowserSession:
         native_started=time.monotonic();url_before=self.page.url
         completed=False
         try:
-            await asyncio.wait_for(fn(),timeout=ACTION_TIMEOUTS.get(kind,45))
+            await asyncio.wait_for(fn(),timeout=getattr(fn,"timeout",None) or ACTION_TIMEOUTS.get(kind,45))
             completed=True
         finally:
             self.pacer.mark_action()
@@ -326,7 +339,7 @@ class BrowserSession:
                 await asyncio.sleep(lognormal(0.5, 0.4, 0.2, 1.5))
                 await self.page.keyboard.press("Enter")
 
-        await self._act("type", go)
+        await self._act("type", typing(text, go))
         return f'typed into [{index}] "{el.label}"' + (" and pressed Enter" if submit else "")
 
     async def select_option(self, index: int, option: str) -> str:

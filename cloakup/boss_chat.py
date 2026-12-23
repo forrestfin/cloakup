@@ -969,6 +969,26 @@ async def _clear_own_text(session, binding, text, editor):
         return False
 
 
+async def typing_aborted(session, text, editor, read, exc):
+    """打字阶段出错：还没点“发送”，一定没发出，返回 SendAborted 而不是让它落到回执未知（12-23 候选人 53、12-21 候选人 19）。
+    输入前已核对输入框是空的；框里剩的是本条正文的前一段（最后一个字可能打错）才删掉。任务暂停、登录、验证、风险提示等拒绝输入时不再动页面。两个平台共用。"""
+    refused = isinstance(exc, SourcingError)
+    async def value():
+        now = await read()
+        return now.get('editor_value')
+    typed, cleared = True, False
+    try:
+        left = await value()
+        if left == '':typed = False
+        elif not refused and left and (text.startswith(left) or len(left) > 2 and text.startswith(left[:-1])):
+            act = getattr(session, '_tidy', None) or session._act
+            await act('type', lambda: editor.fill('', timeout=20000))
+            cleared = await value() == ''
+    except Exception:pass  # 读不出、删不掉：按“可能留有文字”处理
+    note = '；已删除未发送的文字' if cleared else '；未能删除输入框里的文字' if typed else ''
+    return SendAborted((str(exc) if refused else '输入文字失败（'+type(exc).__name__+'），未点击发送')+note, reason='not_authorized' if refused else 'typing_failed', typed=typed, cleared=cleared)
+
+
 async def send_once(session, binding, text, before, *, pre_send=None):
     now = await read_conversation(session, binding['chat_id'], binding['receiver'], binding['job_title'])
     if now['fingerprint'] != before['fingerprint'] or now['editor_count'] != 1:
@@ -978,6 +998,7 @@ async def send_once(session, binding, text, before, *, pre_send=None):
     obs = await _observation(session)
     editors = [e for e in obs.elements if e.raw.get('editable') or e.raw.get('contenteditable') or e.tag=='textarea' or e.raw.get('role')=='textbox']
     from .account_execution import ActionBudgetExhausted
+    from .browser import typing as typing_limit
     # 11-28 二批终审：输入和点发送各占 1 次页面操作。不够两次就不输入：免得字打进去后点不了发送，或被授权核对误记成 not_authorized。
     headroom=getattr(session,'page_budget_headroom',None)
     if headroom and not headroom(2):raise SendAborted('页面操作预算不够输入并点击发送，未输入、未发送', reason='action_budget', typed=False, cleared=False)
@@ -990,7 +1011,7 @@ async def send_once(session, binding, text, before, *, pre_send=None):
             raise SendAborted('无法核实唯一会话输入框', reason='editor_unavailable', typed=False, cleared=False)
         value = await editor.inner_text()
         if value.strip():raise SendAborted('输入框已有人工草稿，自动沟通未覆盖', reason='existing_draft', typed=False, cleared=False)
-        typing = session._act('type',lambda:editor.fill(text,timeout=20000))
+        typing = session._act('type',typing_limit(text,lambda:editor.fill(text,timeout=20000)))
     else:
         if editors[0].raw.get('value','').strip():raise SendAborted('输入框已有人工草稿，未覆盖', reason='existing_draft', typed=False, cleared=False)
         editor = session.element(editors[0].index)[0]
@@ -998,6 +1019,8 @@ async def send_once(session, binding, text, before, *, pre_send=None):
     # 11-28 第二批 D：页面预算在打字前用完时 _act 不执行这一步：一定没发出，按点发送前中止，不落到回执未知。
     try:await typing
     except ActionBudgetExhausted as exc:raise SendAborted(str(exc), reason='action_budget', typed=False, cleared=False) from exc
+    except Exception as exc:
+        raise await typing_aborted(session,text,editor,lambda:read_conversation(session,binding['chat_id'],binding['receiver'],binding['job_title'],required=False),exc) from exc
 
     async def abort(message, reason):
         # 11-27 10:28：中止时把自己打的字留在框里，15 分钟后被当成人工草稿，整单停了 5 小时。

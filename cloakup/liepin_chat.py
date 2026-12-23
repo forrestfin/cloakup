@@ -897,6 +897,8 @@ async def send_once(session, binding, text, before, *, pre_send=None):
     pre_send 抛 SourcingError 或返回 False 都不点（返回 None 照常，与 BOSS 调用方一致）。"""
     if not _writes_enabled():raise PlatformWriteDisabled()
     from .account_execution import ActionBudgetExhausted
+    from .boss_chat import typing_aborted
+    from .browser import typing
     from .logbook import log
     from .pacing import jitter
     chat_id, receiver, title = binding['chat_id'], binding['receiver'], binding['job_title']
@@ -909,8 +911,9 @@ async def send_once(session, binding, text, before, *, pre_send=None):
     page = _selection_page(session)
     editor, _ = await _target(page, 'chat.editor')
     if editor is None:raise SendAborted('无法核实唯一会话输入框', reason='editor_unavailable', typed=False, cleared=False)
-    try:await session._act('type', lambda: editor.fill(text, timeout=20000))  # 浏览器的 fill 已拟人化：先清空，再逐键输入
+    try:await session._act('type', typing(text, lambda: editor.fill(text, timeout=20000)))  # 浏览器的 fill 已拟人化：先清空，再逐键输入
     except ActionBudgetExhausted as exc:raise SendAborted(str(exc), reason='action_budget', typed=False, cleared=False) from exc
+    except Exception as exc:raise await typing_aborted(session, text, editor, lambda: read_conversation(session, chat_id, receiver, title, required=False), exc) from exc
 
     async def abort(message, reason):
         cleared = await _clear_own_text(session, binding, text, editor)

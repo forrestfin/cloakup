@@ -1140,3 +1140,63 @@ def test_importable_goes_by_the_job_shown_on_the_row_12_10():
  assert not bc.importable({'job':{'label':'Ab岗位'}},{'text':'某人 ab岗位 Ab岗位','job_title':'ab岗位'})
  assert bc.importable(case,{'text':'某人 岗位甲 你好'}) and bc.importable(case,{'text':'某人 岗位甲 你好','job_title':''})
  assert not bc.importable(case,{'text':'某人 岗位乙 你好','job_title':None})
+
+
+def _typing_world(monkeypatch,left,error,*,read_fails=False):
+ # 12-23 17:40 候选人 53（236 字的回复）、12-21 17:42 候选人 19：打字阶段超时，没有点“发送”，却记成了回执不明，再也不重发、不回复。
+ session,before,box,clicks=_abort_world(monkeypatch,'正文',fresh_fp='f')
+ reads=[]
+ async def read(*a,**kw):
+  reads.append(1)
+  if len(reads)>1 and read_fails:raise RuntimeError('page gone')
+  return {**before,'valid':True,'editor_value':box['value']}
+ monkeypatch.setattr(bc,'read_conversation',read)
+ async def act(kind,fn):
+  if box['value']:return await fn()
+  box['value']=left;raise error
+ session._act=act
+ return session,before,box,clicks
+
+
+async def _typed(session,before,text='第一段正文，第二段正文'):
+ with pytest.raises(bc.SendAborted) as caught:
+  await bc.send_once(session,{'chat_id':'12-0','receiver':'甲','job_title':'岗位'},text,before)
+ return caught.value
+
+
+@pytest.mark.parametrize('left',['第一段正','第一段x','第一段正文，第二段正文'])
+async def test_typing_timeout_is_not_sent_and_own_partial_text_is_removed_12_23(monkeypatch,left):
+ session,before,box,clicks=_typing_world(monkeypatch,left,TimeoutError())
+ e=await _typed(session,before)
+ assert (e.reason,e.typed,e.cleared)==('typing_failed',True,True) and box['value']=='' and clicks==[]
+ assert isinstance(e.__cause__,TimeoutError)
+
+
+async def test_typing_timeout_before_the_first_key_leaves_nothing_12_21(monkeypatch):
+ session,before,box,clicks=_typing_world(monkeypatch,'',RuntimeError('Locator.fill: Timeout 20000ms exceeded.'))
+ e=await _typed(session,before)
+ assert (e.reason,e.typed,e.cleared)==('typing_failed',False,False) and clicks==[]
+
+
+async def test_typing_timeout_keeps_text_that_is_not_ours_12_23(monkeypatch):
+ session,before,box,clicks=_typing_world(monkeypatch,'顾问自己写的话',TimeoutError())
+ e=await _typed(session,before)
+ assert (e.typed,e.cleared)==(True,False) and box['value']=='顾问自己写的话' and clicks==[]
+ session,before,box,clicks=_typing_world(monkeypatch,'第一段正',TimeoutError(),read_fails=True)
+ e=await _typed(session,before)
+ assert (e.reason,e.typed,e.cleared)==('typing_failed',True,False) and box['value']=='第一段正' and clicks==[]
+
+
+async def test_refused_typing_does_not_touch_the_page_12_23(monkeypatch):
+ # 任务暂停、登录、验证、风险提示时 _act 拒绝输入：同样没发出，但不再去动页面，也不算输入失败。
+ session,before,box,clicks=_typing_world(monkeypatch,'第一段正',SourcingError('岗位任务已暂停'))
+ e=await _typed(session,before)
+ assert (e.reason,e.typed,e.cleared)==('not_authorized',True,False) and box['value']=='第一段正' and clicks==[]
+
+
+async def test_error_after_clicking_send_is_still_unknown_12_23(monkeypatch):
+ session,before,box,clicks=_abort_world(monkeypatch,'正文',fresh_fp='f')
+ async def click(index):clicks.append(index);raise TimeoutError()
+ session.click=click
+ with pytest.raises(TimeoutError):await bc.send_once(session,{'chat_id':'12-0','receiver':'甲','job_title':'岗位'},'正文',before)
+ assert clicks==[3]
