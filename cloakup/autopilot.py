@@ -1226,6 +1226,15 @@ def hold_for_card(manager,job,case_id,candidate_id,snapshot):
     return True
 
 
+async def keep_card_scene(manager,session,case_id,candidate_id):
+    """12-22 issue #41：转人工的卡片还没有现场截图时趁会话开着截一张，记在 manual_review 上（待办据此给看）；失败下次打开这条会话时再试，不影响转人工。"""
+    if 'scene_id' in (manager.cases.candidate(manager.cases.load(case_id),candidate_id).get('manual_review') or {'scene_id':None}):return
+    from . import liepin_selectors,todo_scene
+    scene=await todo_scene.capture(manager,session,liepin_selectors.selector('chat.container'))
+    case=manager.cases.load(case_id);review=manager.cases.candidate(case,candidate_id).get('manual_review')
+    if review:review.update(scene);manager.cases.save(case)
+
+
 def clear_manual_review(store,case,person):
     """管理员在待办里写说明关闭（不是系统自动关闭）→ 清除 manual_review：标记前看到的候选人卡片都算由人处理过，最后一条来信若是这些卡片就不再自动回复。
     返回是否清除；只改本机记录，调用方存盘前 case 必须是 person 所在的那份。"""
@@ -1614,7 +1623,7 @@ async def sync_and_follow(manager,job,session,case):
         if len(pending)==1:
             reconcile_delivery(store,case,pending[0],snap,c['conversation'],platform=P.platform)
         if not P.writes_enabled:pass  # 只读接入的平台：不回复、不同意接收，运行参数怎么写都一样
-        elif hold_for_card(manager,job,case['id'],c['id'],snap):pass  # 12-01 3a 设计 5.7：候选人卡片转人工，待办关闭前不进决策
+        elif hold_for_card(manager,job,case['id'],c['id'],snap):await keep_card_scene(manager,session,case['id'],c['id'])  # 12-01 3a 设计 5.7：候选人卡片转人工，待办关闭前不进决策；12-22 附现场截图
         elif not job['params'].get('read_only'):
             from .decision_runtime import run_conversation
             try:await run_conversation(manager,job,session,case['id'],c['id'],snap)
