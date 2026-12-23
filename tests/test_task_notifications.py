@@ -422,3 +422,43 @@ async def test_old_cancelled_notifications_are_removed_12_20(env,monkeypatch):
  await n.tick(m)
  left={i['id'] for i in m.db.list(n.KIND)}
  assert 'gone' not in left and {'recent','partly','unsure','waiting'}<=left
+
+
+async def test_notifications_rejected_again_and_again_raise_a_todo_until_delivered_12_22(env,monkeypatch):
+ # 12-22 日报 issue #65、#67：飞书一直拒收，96 条通知每小时重试一次（最多一条 186 次）、连续 5 天，没有待办，管理员只能从日报里发现。
+ from cloakup.attention import AttentionStore
+ monkeypatch.setenv('LARK_APP_ID','cli_x');monkeypatch.setenv('LARK_APP_SECRET','s3cret')
+ m,task,c,p,record=env;s=AttentionStore(m.db);n.enqueue(m)
+ row=next(r for r in m.db.list(n.KIND) if r['kind']=='resume');row['app_id']='cli_x'
+ todo=lambda:[t for t in s.reconcile([],[c]) if t['kind']=='notifications_rejected' and t['status']!='resolved']
+ reject=lambda:n.DeliveryError('飞书拒绝请求，请检查应用权限与接收目标（code 20048）',retryable=True,rejected=True)
+ for _ in range(n.REJECTED_TODO_AFTER):
+  assert not todo()                                       # 偶尔一次不打扰
+  n._process(m,Client((1,reject())),row)
+ [t]=todo();assert '20048' in t['detail'] and '1 份简历' in t['detail'] and '高端岗位' in t['detail'] and '需要：' in t['detail'] and not t['manual_close']
+ assert 'oc_group' not in t['detail'] and 'cli_x' not in t['detail']
+ n._process(m,Client((1,n.DeliveryError('网络',retryable=True))),row);assert todo()   # 中间一次网络错误不算好了
+ row.update(status='preparing');n._save(m.db,row);assert todo()                        # 正在重试时待办不闪断
+ n._process(m,Client(),row);assert row['status']=='sent' and not todo()
+
+
+async def test_network_errors_and_cancelled_items_do_not_raise_the_rejected_todo_12_22(env):
+ from cloakup.attention import AttentionStore
+ m,task,c,p,record=env;s=AttentionStore(m.db);n.enqueue(m)
+ row=next(r for r in m.db.list(n.KIND) if r['kind']=='resume')
+ for _ in range(6):n._process(m,Client((1,n.DeliveryError('网络',retryable=True))),row)
+ kinds=lambda:[t['kind'] for t in s.reconcile([],[c]) if t['status']!='resolved']
+ assert 'notifications_rejected' not in kinds()
+ row.update(rejections=9,status='cancelled');n._save(m.db,row);assert 'notifications_rejected' not in kinds()
+
+
+@pytest.mark.parametrize('code,rejected',[(230002,True),(99991672,True),(99991400,False)])
+def test_only_real_rejections_are_marked_12_22(code,rejected):
+ # 99991400 是限流，稍后自己会好。
+ class Response:
+  def __enter__(self):return self
+  def __exit__(self,*a):return False
+  def read(self,size):return json.dumps({'code':code}).encode()
+ client=n.FeishuClient();client.opener=NS(open=lambda *a,**k:Response())
+ with pytest.raises(n.DeliveryError) as e:client._post('https://open.feishu.cn/x',b'{}',{},message=True)
+ assert e.value.rejected is rejected

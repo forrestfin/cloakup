@@ -33,9 +33,10 @@ def validate_config(raw=None):
 
 
 class DeliveryError(Exception):
-    def __init__(self, message, *, ambiguous=False, retryable=False):
+    def __init__(self, message, *, ambiguous=False, retryable=False, rejected=False):
         super().__init__(message)
         self.ambiguous, self.retryable = ambiguous, retryable
+        self.rejected = rejected  # 飞书明确拒收（权限、接收目标、凭据），重试解决不了，要管理员处理
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -66,7 +67,7 @@ class FeishuClient:
                 raise DeliveryError('飞书请求限流，稍后重试', retryable=True) from None
             if exc.code in (401,403,404):
                 if exc.code==401:self.token=None
-                raise DeliveryError('飞书拒绝请求，请检查应用权限与接收目标（HTTP '+str(exc.code)+'）', retryable=True) from None
+                raise DeliveryError('飞书拒绝请求，请检查应用权限与接收目标（HTTP '+str(exc.code)+'）', retryable=True, rejected=True) from None
             if exc.code==400:
                 try:body=json.loads(exc.read(1024*1024))
                 except (OSError,ValueError):raise DeliveryError('飞书服务响应未确认',ambiguous=message,retryable=not message) from None
@@ -83,8 +84,9 @@ class FeishuClient:
             if code in auth_codes:self.token=None
             # Unknown service errors are not proof that a message was rejected.
             uncertain = message and code not in rejected_codes
+            refused = not uncertain and code != 99991400  # 99991400 是限流，稍后自己会好
             code = str(code) if type(code) is int else 'unknown'
-            raise DeliveryError('飞书响应需核实（code '+code+'）' if uncertain else '飞书拒绝请求，请检查应用权限与接收目标（code '+code+'）', ambiguous=uncertain, retryable=not uncertain)
+            raise DeliveryError('飞书响应需核实（code '+code+'）' if uncertain else '飞书拒绝请求，请检查应用权限与接收目标（code '+code+'）', ambiguous=uncertain, retryable=not uncertain, rejected=refused)
         return body
 
     def authenticate(self):
@@ -98,7 +100,7 @@ class FeishuClient:
                           {'Content-Type':'application/json; charset=utf-8'})
         token, lifetime = body.get('access_token'), body.get('expires_in')
         if not isinstance(token, str) or not token or type(lifetime) is not int or lifetime <= 0:
-            raise DeliveryError('飞书应用凭据未核验', retryable=True)
+            raise DeliveryError('飞书应用凭据未核验', retryable=True, rejected=True)
         self.token, self.expires_at, self.credential_signature = token, time.time()+lifetime, signature
         return token
 
@@ -347,9 +349,11 @@ def _process(manager,client,item):
             message_id=client.send(item['destination'],receiver_type,msg_type,content,_key([item['app_id'],item['id'],part])[:32])
             item[part+'_message_id']=message_id
             item.update(status='preparing',sending_part=None,send_uncertain=False);_save(db,item);phase='prepare'
+        for key in ('rejections','rejected_error'):item.pop(key,None)
         item.update(status='sent',sent_at=time.time(),error=None);_save(db,item)
     except DeliveryError as exc:
         if phase=='send' and not exc.ambiguous: item['send_uncertain']=False
+        if exc.rejected: item.update(rejections=item.get('rejections',0)+1,rejected_error=str(exc))
         item.update(status='unknown' if exc.ambiguous else 'retry' if exc.retryable else 'failed',error=str(exc),next_attempt_at=time.time()+min(3600,60*2**min(item['attempts'],5)))
         _save(db,item)
     except Exception:
@@ -360,6 +364,15 @@ def _process(manager,client,item):
 
 # 12-20 issue #40：已取消、没有任何发送痕迹的记录满这么多天就删掉（原来从不清理）；发过一部分或结果不明的留作防重依据。
 CANCELLED_KEEP_DAYS = 30
+
+
+# 12-22 日报 issue #65、#67：同一条通知被飞书明确拒收满这么多次（约 15 分钟内）就生成待办 notifications_rejected；重试照旧，修好后自动补推。
+REJECTED_TODO_AFTER = 3
+
+
+def rejected(db):
+    """还没推出去、一直被飞书拒收的通知；推送成功或取消后不再算。"""
+    return [i for i in db.list(KIND) if i['status'] in ('queued','preparing','retry') and i.get('rejections',0)>=REJECTED_TODO_AFTER]
 
 
 def channel(db):
