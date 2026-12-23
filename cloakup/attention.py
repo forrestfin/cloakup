@@ -123,7 +123,7 @@ def label_platform_todos(desired,members,cases,runs,errands):
         if isinstance(item.get('detail'),str):item['detail']=item['detail'].replace('BOSS',label)
 
 
-AUTO_CLOSE_ONLY=('schedule_never_runs','notifications_unconfigured','launcher_halted','audit_migration_failed','platform_report_failed','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift','browser_isolation',
+AUTO_CLOSE_ONLY=('plan_missing','schedule_never_runs','notifications_unconfigured','launcher_halted','audit_migration_failed','platform_report_failed','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift','browser_isolation',
                  # 12-02 猎聘第 3b 批 Task 5：招呼语含联系方式的待办只随岗位话术改好关闭。fix round 1：代点待办、开聊弹窗对不上的待办可以写说明手动关闭
                  # （分别是决定不联系这一位、让下一批在页面上重新核对；执行器在安全点照此处理记录）。
                  'liepin_greeting_contact',
@@ -499,15 +499,28 @@ class AttentionStore:
                 if cid in validated:continue
                 add('job_not_validated:'+member['id']+':'+cid+':'+release['version_id'],'job_not_validated','岗位验收已失效','岗位「'+case_labels.get(cid,'')+'」验收已失效，已只停这个岗位的发送；需要重新验收该岗位。',
                     task_id=member['id'],case_id=cid,job_label=case_labels.get(cid,''))
+        # 12-22 issue #75：运行中的任务没有有效计划，首聊和要模型决定的来信答复都被挡下，原来只有日志。有这样的迹象时才核对计划，计划恢复即自动关闭。
+        from .task_planning import MISSING_HOLD,has_valid_plan
+        noted={p['id'] for p in self.db.list('plan_missing')} if running else set();known={c['id']:c for c in cases}
+        for member in running.values():
+            held=member['id'] in noted or any(str((p.get('decision_hold') or {}).get('reason') or '').startswith(MISSING_HOLD) for cid in member.get('case_ids',[]) for p in (known.get(cid) or {}).get('candidates',{}).values())
+            if not held or has_valid_plan(self.db,member['id'],cases):continue
+            add('plan_missing:'+member['id'],'plan_missing','任务没有有效的计划，首聊已停',
+                '发生了什么：任务配置或岗位资料变化后，原来的任务计划已过期，系统没有可用的计划。'
+                '已做：首聊暂停，不搜索、不打开候选人资料；需要模型决定的来信答复也暂缓，收件照常。'
+                '需要：在任务页按当前生效版本重新建立草案、完成隔离验收并发布（没有启用草案发布的任务在任务规划对话里重新规划）；计划恢复后首聊自动继续，此待办自动关闭。',
+                task_id=member['id'],job_label='、'.join(filter(None,(case_labels.get(cid,'') for cid in member.get('case_ids',[])))))
         # 同一岗位当天推荐页入口（切换、核对）失败累计次数：各执行器记录相加（重启前后合计），按日期计，次日自然清零。
         today=day_key();deferrals={}
         for r in runs:
             daily=r.get('outreach_deferrals');counts=daily.get(today) if isinstance(daily,dict) else None
             for cid,n in (counts.items() if isinstance(counts,dict) else ()):
                 if type(n) is int:deferrals[cid]=deferrals.get(cid,0)+n
+        why={}  # 12-22 issue #75：写明最近一次失败的原因（如城市没选上），不让管理员猜
+        for r in sorted(runs,key=lambda r:r.get('created') or 0):why.update((r.get('outreach_deferral_reasons') or {}).get(today) or {})
         for cid,n in deferrals.items():
             if n<OUTREACH_BLOCKED_DEFERRALS:continue
-            add('job_outreach_blocked:'+today+':'+cid,'job_outreach_blocked','岗位首聊入口反复失败','岗位「'+case_labels.get(cid,'')+'」今天推荐页切换或核对已失败 '+str(n)+' 次。已做：只停这个岗位的首聊（稍后自动重试），收件、回复与其他岗位照常。需要：打开执行浏览器查看推荐牛人页能否选到该岗位；当天累计次数次日清零，此待办次日自动解除。',
+            add('job_outreach_blocked:'+today+':'+cid,'job_outreach_blocked','岗位首聊入口反复失败','岗位「'+case_labels.get(cid,'')+'」今天进入推荐或找人页失败 '+str(n)+' 次'+('，最近一次：'+why[cid] if why.get(cid) else '')+'。已做：只停这个岗位的首聊（稍后自动重试），收件、回复与其他岗位照常。需要：打开执行浏览器查看推荐或找人页能否正常使用、能否选到该岗位；提示城市没有选上的，请核对岗位搜索条件里的城市在找人页的选项里有没有；当天累计次数次日清零，此待办次日自动解除。',
                 case_id=cid,job_label=case_labels.get(cid,''))
         # 同一岗位当天首聊前初筛连续失败：执行器在成功时清零；各执行器记录合计（只加最近一次失败晚于全部成功的记录），之后有过成功或次日即自动解除。
         screening={};num=lambda v:v if type(v) in (int,float) else 0

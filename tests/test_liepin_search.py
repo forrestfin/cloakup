@@ -109,6 +109,9 @@ SPIN_BLUR = '<div class="ant-spin-container ant-spin-blur"><div class="resume-sp
 CHIP = '<div class="swiper-slide"><label>上次的条件甲<span class="text-choose ellipsis">5-10年</span><span class="anticon icon-close"><svg></svg></span></label></div>'
 
 
+CITY_OFF, CITY_ON = '<label class="tag-item">示例城市甲</label>', '<label class="tag-item selected">示例城市甲</label>'
+
+
 def search_html(total='128'):
     return fixture('search.html').replace('>128</i>', '>' + str(total) + '</i>')
 
@@ -132,11 +135,13 @@ def search_clicks(totals):
             if name in cls:
                 page.html = page.html.replace('ant-checkbox-wrapper ' + name + '"', 'ant-checkbox-wrapper ' + name + ' ant-checkbox-wrapper-checked"').replace(SPIN, SPIN_BLUR, 1)
                 page.loading_reads = 6  # 勾选后结果区重新加载（真实页面上持续一两秒）
-        if 'search-clear' in cls:page.html = page.html.replace(CHIP, '')
+        if 'search-clear' in cls:page.html = page.html.replace(CHIP, '').replace(CITY_ON, CITY_OFF)
+        if 'tag-item' in cls and info['text'] == COND['city']:page.html = page.html.replace(CITY_OFF, CITY_ON, 1)  # 点中的城市标签带 selected
         if 'search-btn' in cls:
             html = search_html(totals.pop(0))
             for name in ('hide-view-checkbox', 'hide-chat-checkbox'):  # 换结果不清勾选框
                 if 'ant-checkbox-wrapper ' + name + ' ant-checkbox-wrapper-checked"' in page.html:html = html.replace('ant-checkbox-wrapper ' + name + '"', 'ant-checkbox-wrapper ' + name + ' ant-checkbox-wrapper-checked"')
+            if CITY_ON in page.html:html = html.replace(CITY_OFF, CITY_ON, 1)  # 换结果不清已选的城市
             page.html = html
         if 'new-resume-personal-name' in cls:
             rid = info['row'].split()[0][2:]
@@ -330,6 +335,7 @@ async def test_too_many_results_are_read_without_a_second_search_12_04(plans):
     s = Session(totals=('3000+', 60));s.manager.cases = NS(audit=lambda case, kind, **d: audits.append((kind, d)))
     cards = await ls.open_list(s, CASE)
     assert len(plans) == 1 and len(cards) == 4 and s.navs == [ls.SEARCH_URL] and [x['total'] for x in s._liepin_search['searches']] == [3001]
+    applied = audits[0][1].pop('applied');assert applied['total'] == 3001 and audits[0][1].pop('not_applied') == ['keywords']  # 12-22 issue #75 起另记页面实际条件
     assert audits == [('search_run', {'conditions': COND, 'total': 3001, 'skipped': ['unified', 'industry'], 'reused': False})]
 
 
@@ -433,11 +439,11 @@ async def test_leftover_conditions_are_cleared_and_unlisted_options_skipped(monk
     # 打开找人页时带着上次留下的条件：先点一次“清空”；页面上没有的活跃度选项按 Esc 收起下拉、记为跳过；页面文字（条件标签）不进 history。
     s = Session(totals=(0, 60), pages={ls.SEARCH_URL: lambda: search_html().replace('<!--CHIPS-->', CHIP)})
     async def plan_search(manager, case, history, *, llm=None):
-        plans.append(json.loads(json.dumps(history, ensure_ascii=False)));return {**COND, 'active': '半年内活跃', 'city': '别的城市'}
+        plans.append(json.loads(json.dumps(history, ensure_ascii=False)));return {**COND, 'active': '半年内活跃', 'education': '页面没有的学历'}
     monkeypatch.setattr(ls, 'plan_search', plan_search)
     await ls.open_list(s, CASE)
     assert clicked_texts(s).count('清空') == 2 and s.context.keys == ['Escape'] * 4  # 每次搜索：关键词联想收起 1 次、活跃度没这一项收起 1 次
-    assert s._liepin_search['searches'][0]['skipped'] == ['city', 'unified', 'industry', 'active']
+    assert s._liepin_search['searches'][0]['skipped'] == ['education', 'unified', 'industry', 'active']
     assert '上次的条件甲' not in json.dumps(plans, ensure_ascii=False) and plans[1][0]['total'] == 0
 
 
@@ -1022,3 +1028,63 @@ async def test_contact_target_still_covered_after_scrolling_is_not_clicked_issue
     with pytest.raises(SourcingError) as e:await ls._click(spy, spy.page, ls.RESUME_PATH, [('contact.dropdown', None), ('contact.job_option', 0)])
     assert e.value.error_code == 'covered' and spy.keys == [] and spy.clicked == 0 and spy.scrolled == 1
     assert {'type': 'liepin_search', 'step': 'target_covered', 'target': 'contact.job_option', 'cover': 'ant-modal-wrap'} in seen
+
+
+# ---- 12-22 issue #75：19:38 猎聘找人页还在加载（loading=true、城市选项没画出来）就开始填，城市没选上、关键词也没了，仍按全国搜出 3001 人，审计里还写着计划的城市。 ----
+def _late_page(s, reads):
+    """打开找人页后前 reads 次读到的是还在加载、城市选项没画出来的页面。"""
+    full = search_html();late = full.replace(SPIN, SPIN_BLUR, 1)
+    for city in ('甲', '乙', '丙', '丁'):late = late.replace('<label class="tag-item">示例城市' + city + '</label>', '')
+    s.pages[ls.SEARCH_URL] = lambda: late
+    seen = {'n': 0};original = Page._eval
+    async def _eval(page, expr):
+        if page.html is late:
+            seen['n'] += 1
+            if seen['n'] > reads:page.html = full
+        return await original(page, expr)
+    return _eval
+
+
+def _submits(s):return [c for c in s.context.clicks if 'search-btn' in c['cls']]
+
+
+async def test_form_is_filled_only_after_the_page_finished_loading_issue75_12_22(plans, monkeypatch):
+    s = Session();monkeypatch.setattr(Page, '_eval', _late_page(s, 5))
+    assert len(await ls.open_list(s, CASE)) == 4
+    [search] = s._liepin_search['searches']
+    assert 'city' not in search['skipped'] and COND['city'] in clicked_texts(s) and len(_submits(s)) == 1
+
+
+async def test_city_that_cannot_be_picked_never_searches_everywhere_issue75_12_22(monkeypatch):
+    audits = []
+    async def plan_search(manager, case, history, *, llm=None):return {**COND, 'city': '别的城市'}
+    monkeypatch.setattr(ls, 'plan_search', plan_search)
+    s = Session();s.manager.cases.audit = lambda case, kind, **kw: audits.append(kind)
+    with pytest.raises(SourcingError, match='城市.*别的城市.*没有搜索') as e:await ls.open_list(s, CASE)
+    assert e.value.error_level == 'item' and _submits(s) == [] and audits == []
+
+
+async def test_city_lost_to_a_redraw_is_filled_once_more_issue75_12_22(plans):
+    s = Session();normal = s.clicks[ls.SEARCH_URL];lost = []
+    def redraw(page, info):
+        normal(page, info)
+        if info['text'] == COND['city'] and not lost:lost.append(1);page.html = page.html.replace(CITY_ON, CITY_OFF)
+    s.clicks[ls.SEARCH_URL] = redraw
+    assert len(await ls.open_list(s, CASE)) == 4
+    assert clicked_texts(s).count(COND['city']) == 2 and len(_submits(s)) == 1
+
+
+async def test_city_that_never_stays_selected_stops_before_searching_issue75_12_22(plans):
+    s = Session();normal = s.clicks[ls.SEARCH_URL]
+    def redraw(page, info):normal(page, info);page.html = page.html.replace(CITY_ON, CITY_OFF)
+    s.clicks[ls.SEARCH_URL] = redraw
+    with pytest.raises(SourcingError, match='没有搜索'):await ls.open_list(s, CASE)
+    assert clicked_texts(s).count(COND['city']) == 2 and _submits(s) == []
+
+
+async def test_search_audit_records_what_the_page_actually_applied_issue75_12_22(plans):
+    audits = [];s = Session();s.manager.cases.audit = lambda case, kind, **kw: audits.append((kind, kw))
+    await ls.open_list(s, CASE)
+    [(kind, kw)] = audits
+    assert kind == 'search_run' and kw['conditions'] == COND and kw['applied']['city'] == [COND['city']] and kw['applied']['total'] == 128
+    assert kw['not_applied'] == ['keywords']  # 替身换结果时不留关键词：页面上没有，就如实标出来

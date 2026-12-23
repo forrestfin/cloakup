@@ -656,3 +656,8 @@ def test_unsubmitted_contact_does_not_break_the_report_issue57_12_21(env):
 def test_every_category_has_a_known_fixability_issue57_12_21():
     assert {name: entry[1] for name, entry in dr.CATEGORIES.items() if entry[1] not in dr.FIXABILITY} == {}
     assert {category for category, *_rest in dr.EVENT_RULES} <= set(dr.CATEGORIES)  # 规则指向没登记的类别同样会让日报失败
+
+
+def test_missing_plan_event_is_classified_issue75_12_22():
+    from cloakup import autopilot as ap, daily_report as dr
+    assert dr._classify({'kind': 'step', 'message': ap.PLAN_MISSING_MESSAGE}) == ('plan_missing', 'manual')

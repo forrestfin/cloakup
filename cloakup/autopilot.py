@@ -1696,6 +1696,23 @@ def funnel_counts(funnel):
     return {'cards':funnel['cards'],'skipped':dict(funnel['skipped']),'opened':funnel['opened'],'rejected':funnel['rejected'],'left':funnel['left']}
 
 
+PLAN_MISSING_MESSAGE='没有有效的任务计划，首聊暂停：没有搜索、没有打开候选人资料，收件照常；已生成待办，计划恢复后系统自行继续'
+
+
+def _plan_ready(manager,job,case):
+    """岗位所属任务现在有没有有效计划；没有就记一条 plan_missing（待办据此生成，计划恢复后自动关闭），同一次缺失只提示一次。"""
+    from .decision_runtime import plan_context
+    if plan_context(manager,case['id']):job.pop('plan_missing_noted',None);return True
+    task=next((m['id'] for m in manager.account_execution.members() if case['id'] in m['case_ids'] and m['status']!='stopped'),None)
+    db=getattr(manager,'db',None)
+    if db is not None and task:db.put('plan_missing',task,{'id':task,'case_id':case['id'],'at':time.time()})
+    if not job.get('plan_missing_noted'):
+        job['plan_missing_noted']=True
+        log('state',type='plan_missing',task_id=task,case_id=case['id'],actor='executor',reason='no_valid_plan')
+        manager.event(job,'step',PLAN_MISSING_MESSAGE)
+    return False
+
+
 def note_outreach_batch(manager,funnel,case_id,submitted,outcome,platform):
     """批次结束：把这一批在列表上的计数写一条岗位审计 outreach_batch 和一条 action 日志。没有计数器不写；写不进去只记日志，不影响批次。"""
     if not isinstance(funnel,dict):return
@@ -1884,6 +1901,8 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
     if views_left is not None and views_left<=0:return views_exhausted()
     # 11-29 Fix round 2：执行器给的整批审阅额度已用完：在核对招呼语、进入推荐页之前就返回，不为一次必然空手的调用花整页跳转。
     if isinstance(job.get('outreach_review_budget'),int) and job['outreach_review_budget']<=0:return 'blocked'
+    # 12-22 issue #75：没有有效的任务计划时 Harness 决策必然被挡下，先查再进找人页，不白搜索、不白打开资料；记下来由 attention 生成待办（plan_missing）。
+    if rehearsal is None and not _plan_ready(manager,job,case):return 'blocked'
     # 11-28 第三批 D：招呼语凭证有效（12-09 起每个职位当天有效）、岗位和话术没变、上次写入已核实就复用，不再每批打开设置页；
     # 否则清掉旧凭证再重读。自动首聊不要求凭证（照写不拦），凭证在本批中途过期只影响记录里的核对时间。
     from .greeting_policy import ensure as ensure_greeting
@@ -3521,6 +3540,8 @@ async def run_account_executor(manager,job,session):
                         # 当天该岗位开聊入口失败次数（attention 累计到 3 次生成待办）；只保留当天，次日清零。
                         daily=job.get('outreach_deferrals');counts=daily.get(day) if isinstance(daily,dict) else None
                         counts=counts if isinstance(counts,dict) else {}
+                        reasons=(job.get('outreach_deferral_reasons') or {}).get(day) or {}
+                        job['outreach_deferral_reasons']={day:{**reasons,cid:str(exc)[:200]}}
                         job['outreach_deferrals']={day:{**counts,cid:counts.get(cid,0)+1}};manager.persist(job)
                         manager.event(job,'step','主动开聊入口暂不可用（'+str(exc)[:60]+'），先继续处理收件，约 15 分钟后重试开聊')
                 finally:
