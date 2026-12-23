@@ -633,6 +633,21 @@ def test_settle_installs_the_recorder_and_logs_a_failure_once(monkeypatch):
     assert len(fails)==1 and fails[0]['step']=='install_failed' and fails[0]['actor']=='system' and fails[0]['reason']=='RuntimeError'
 
 
+def test_typing_limit_grows_with_the_text_12_23(monkeypatch):
+    # 12-23 17:40：236 字的回复按拟人速度没打完就撞上固定 60 秒上限。时限按字数放宽，仍有上限；短文字不变。
+    from cloakup import browser
+    assert browser.typing_timeout('短') == 60 and browser.typing_timeout('字'*236) >= 120 and browser.typing_timeout('字'*5000) == 300
+    used=[]
+    async def wait_for(aw,timeout):used.append(timeout);return await aw
+    monkeypatch.setattr(browser.asyncio,'wait_for',wait_for)
+    async def noop(*a,**k):return None
+    s=BrowserSession(BrowserConfig(),PacingConfig());s.page=NS(url='https://example.com/');s._settle=noop
+    s.pacer=NS(before_action=noop,mark_action=lambda:None)
+    s.element=lambda index:(NS(fill=noop),NS(label='输入框'))
+    asyncio.run(s.type_text(1,'字'*236));asyncio.run(s.type_text(1,'短'));asyncio.run(s._act('click',noop))
+    assert used==[browser.typing_timeout('字'*236),60,45]
+
+
 # ---- 11-28 外挂警告加固 Fix round 1 ----
 def test_flash_hit_in_observe_stops_and_logs_its_source(manager,monkeypatch):
     # 记录器取出的词放在单独的 risk_flash 字段，停机日志写明来源（flash）；同一次检查里有一般和硬风控时报硬风控。

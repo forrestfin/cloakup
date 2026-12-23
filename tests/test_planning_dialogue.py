@@ -188,6 +188,23 @@ async def test_existing_draft_abort_cools_candidate_down(env,monkeypatch):
  assert not attempted_on(p['outbox'][-1],day_key(time.time()))
 
 
+async def test_typing_failure_is_retried_later_with_growing_gaps_12_23(env,monkeypatch):
+ # 12-23 候选人 53：打字超时记未发送，稍后重试；连续失败间隔拉长、有上限，日志写明错误类型（不写正文）。
+ import time
+ from cloakup import autopilot,boss_chat,logbook
+ logs=[];monkeypatch.setattr(logbook,'log',lambda category,**f:logs.append(f));monkeypatch.setattr(autopilot,'jitter',lambda x:x)
+ async def send(*a,**kw):raise boss_chat.SendAborted('x',reason='typing_failed',typed=True,cleared=True) from TimeoutError()
+ m,c,p,events=await _send_with(env,monkeypatch,send)
+ assert p['outbox'][-1]['status']=='stale' and p['outbox'][-1]['abort_reason']=='typing_failed' and p['status']!='delivery_unknown'
+ assert 1700<p['decision_wait_until']-time.time()<=1800
+ assert any('本次未点击发送：输入文字超时或出错；已删除未发送的文字' in e for e in events)
+ assert [f['error'] for f in logs if f.get('type')=='send_aborted']==['TimeoutError']
+ failed={'status':'stale','abort_reason':'typing_failed'}
+ waits=[autopilot.typing_retry_wait({'outbox':[{'status':'sent'},*[failed]*n]}) for n in (1,2,3,9)]
+ assert waits==[1800,3600,14400,14400]
+ assert autopilot.typing_retry_wait({'outbox':[failed,failed,{'status':'sent'},failed]})==1800
+
+
 async def test_failed_planning_retries_twice_automatically_before_a_todo(env,monkeypatch):
  # 11-28 第三批 F：规划请求失败直接生成待办“Harness 重规划未完成”（模型偶发失败变成人的工作）。
  # 改为只重跑模型调用、自动重试 2 次（约 jitter(600)、jitter(1800) 后），都失败才生成待办；重试次数存在请求记录上，不发任何候选人消息。

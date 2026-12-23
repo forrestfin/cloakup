@@ -326,7 +326,7 @@ def daily_attempts(store, intent=None, day=None, *, platform=None):
 # 点发送前中止的原因（平台 chat 模块的 SendAborted.reason）→ 管理员看得懂的说法
 ABORT_TEXT={'reply_during_typing':'输入期间收到新消息','text_mismatch':'输入后的正文不一致','send_button_not_unique':'发送按钮不唯一',
             'not_authorized':'发送前授权已停止','changed_before_typing':'读取后会话有变化','existing_draft':'输入框已有人工草稿','editor_unavailable':'找不到唯一输入框',
-            'reread_failed':'输入后读取页面失败','action_budget':'页面操作已达上限'}
+            'reread_failed':'输入后读取页面失败','action_budget':'页面操作已达上限','typing_failed':'输入文字超时或出错'}
 # 12-01 3a 设计 5.5：发出文字含联系方式时的事件说法（daily_report.EVENT_RULES 按此归类）。
 CONTACT_BLOCKED='发给候选人的文字里有联系方式，本条未发送'
 
@@ -351,6 +351,16 @@ FIRST_CONTACT_SETTLED=('admin_pending','expired','contacted_elsewhere')
 
 # 12-01 3a 终审 I2b：拦下后的冷却按同一位候选人连续被拦的次数拉长（30 分钟、1 小时、4 小时封顶，与决策暂缓 HOLD_STEPS 的上限一致）。
 CONTACT_BLOCK_STEPS=(1800,3600,14400)
+TYPING_RETRY_STEPS=(1800,3600,14400)
+
+
+def typing_retry_wait(person):
+    """输入失败（一定没发出）后隔多久再试：连续失败逐次拉长、最长约 4 小时，发出过一条就重新计（12-23 候选人 53）。"""
+    count=0
+    for m in reversed(person.get('outbox') or []):
+        if m.get('abort_reason')=='typing_failed':count+=1
+        elif m.get('status')=='sent':break
+    return jitter(TYPING_RETRY_STEPS[min(max(count,1),len(TYPING_RETRY_STEPS))-1])
 
 
 def contact_source(case,decision,candidate_id):
@@ -533,6 +543,9 @@ async def dispatch_reply(manager,job,session,case,candidate,snapshot,step):
             # 人工草稿或输入框异常不会自己消失：这位候选人冷却一段时间再决策，免得每轮认领又中止。
             person=store.candidate(latest,cid)
             person['decision_wait_until']=time.time()+jitter(1800);person['decision_wait_revision']=latest.get('config_revision',0)
+        elif exc.reason=='typing_failed':
+            person=store.candidate(latest,cid)
+            person['decision_wait_until']=time.time()+typing_retry_wait(person);person['decision_wait_revision']=latest.get('config_revision',0)
         store.save(latest)
         note=ABORT_TEXT.get(exc.reason,exc.reason)
         if exc.typed and not exc.cleared:
@@ -540,7 +553,7 @@ async def dispatch_reply(manager,job,session,case,candidate,snapshot,step):
             manager.db.put('system_draft',P.state_key,{'id':P.state_key,'chat_id':conv.get('chat_id'),'receiver':conv.get('receiver'),'job_label':case['job']['label'],
                 'case_id':case['id'],'candidate_id':cid,'text':text,'text_sha256':hashlib.sha256(text.encode()).hexdigest(),'at':time.time()})
         from .logbook import log
-        log('action',type='send_aborted',case_id=case['id'],candidate_id=cid,message_id=message['id'],reason=exc.reason,typed=exc.typed,cleared=exc.cleared)
+        log('action',type='send_aborted',case_id=case['id'],candidate_id=cid,message_id=message['id'],reason=exc.reason,typed=exc.typed,cleared=exc.cleared,error=type(exc.__cause__).__name__ if exc.__cause__ else None)
         manager.event(job,'step','本次未点击发送：'+note+('；已删除未发送的文字' if exc.cleared else '；输入框里的文字未能删除，任务会在页面检查时暂停' if exc.typed else ''))
         return
     except Exception as exc:

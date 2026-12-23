@@ -564,6 +564,22 @@ async def test_send_aborts_when_conversation_changes_before_click(writable):
     assert s.page.fills == [TEXT, ''] and not any('im-ui-basic-send-btn' in str(c) for c in s.page.clicks)
 
 
+async def test_typing_timeout_is_not_sent_and_own_partial_text_is_removed_12_23(writable):
+    # 12-23 BOSS 现场的同一问题：打字阶段超时一定没点发送，记未发送、删掉自己打了一半的字，不记回执不明。
+    s = send_session()
+    before = await lc.read_conversation(s, BING, '候选人丙', '测试职位A')
+    real = s._act
+    async def act(kind, fn):
+        if s.page.fills:return await real(kind, fn)
+        s.page.fills.append('partial')
+        s.page.html = re.sub(r'(im-ui-textarea">)[^<]*(</textarea>)', lambda m: m.group(1) + TEXT[:4] + m.group(2), s.page.html)
+        raise TimeoutError()
+    s._act = act
+    with pytest.raises(bc.SendAborted) as caught:await lc.send_once(s, BINDING, TEXT, before, pre_send=lambda: True)
+    assert (caught.value.reason, caught.value.typed, caught.value.cleared) == ('typing_failed', True, True)
+    assert s.page.fills == ['partial', ''] and s.page.clicks == []
+
+
 async def test_send_without_matching_bubble_is_unknown(writable):
     # 12-01 3a Review Focus 3：点了发送，新出现的我方消息文字与输入不同（平台过滤或截断）→ 不算回执，返回 None；只点一次，不重发。
     s = send_session()
