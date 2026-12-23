@@ -91,8 +91,9 @@ FORM_JS = inject(r'''(()=>{''' + _T + r'''const vals=s=>Array.from(document.quer
  const cities=Array.from(document.querySelectorAll('@@search.city@@'));
  const other=Array.from(document.querySelectorAll('@@search.other_item@@')).map(e=>({title:t(e.querySelector('@@search.item_title@@')),select:!!e.querySelector('@@search.item_select@@'),
   visible:vis(e),value:t(e.querySelector('@@search.item_select_value@@'))}));
- return {ready:!!document.querySelector('@@search.form@@')&&!!document.querySelector('@@search.keyword@@'),mode:t(document.querySelector('@@search.keyword_mode_value@@')),
+ return {ready:!!document.querySelector('@@search.form@@')&&!!document.querySelector('@@search.keyword@@'),loading:!!document.querySelector('@@search.loading@@'),mode:t(document.querySelector('@@search.keyword_mode_value@@')),
   chips:vals('@@search.chips@@').length,city:cities.length?Array.from(cities[0].querySelectorAll('@@search.tag@@')).map(e=>t(e)):[],
+  city_selected:cities.length?Array.from(cities[0].querySelectorAll('@@search.tag@@')).filter(e=>/(^|\s)selected(\s|$)/.test(e.getAttribute('class')||'')).map(e=>t(e)):[],
   years:opts('@@search.years@@'),education:opts('@@search.education@@'),other}})()''')
 # 12-11 采集（沿用结果列表方案第 0 步）：页面上现在留着的条件（标签文字、关键词框、已选的城市／年限／学历、活跃度）和结果区状态。只读。
 # 这些都是我们自己填进去的搜索条件，不含候选人信息；标签最多 12 个、每个最多 30 字。
@@ -595,17 +596,46 @@ def _years_option(years):
     return None
 
 
+def _settled(form):
+    return isinstance(form, dict) and bool(form.get('ready')) and not form.get('loading') and bool(form.get('city'))
+
+
+async def _settle_form(page):
+    """12-22 issue #75：条件区画出来不等于能填——结果区还在转圈、城市选项没画出来时就填，城市选不上，随后页面重画还会把填好的关键词抹掉。
+    只读等到加载完、城市选项出来（有上限）；等不到就用最后读到的，城市由 _fill_checked 把关。"""
+    return await _until(page, SEARCH_PATH, FORM_JS, _settled)
+
+
+def _city_error(city, why=''):
+    log('state', type='liepin_search', step='city_not_applied', listed=not why)
+    return _item('猎聘找人页的城市「' + city + '」没有选上' + why + '，这次没有搜索')
+
+
+async def _fill_checked(session, page, conditions):
+    """填条件；计划了城市就在点“搜索”之前读回核对，没选上再完整填一次，仍没选上就不搜（不退回全国搜索）。"""
+    city = conditions.get('city')
+    for _ in range(2):
+        skipped = await _fill_form(session, page, conditions)
+        if not city:return skipped
+        form = await _read(page, SEARCH_PATH, FORM_JS)
+        if isinstance(form, dict) and city in (form.get('city_selected') or []):return [x for x in skipped if x != 'city']
+    raise _city_error(city)
+
+
 async def _fill_form(session, page, conditions):
     """把一组条件填进找人页；返回页面表达不了、跳过的条件名。"""
     skipped = []
     form = await _until(page, SEARCH_PATH, FORM_JS, lambda v: isinstance(v, dict) and v.get('ready'))
     if not isinstance(form, dict) or not form.get('ready'):raise _item('猎聘找人页条件区没有画出来，未搜索')
+    if not _settled(form):form = await _settle_form(page)
     if form.get('chips'):
         # 打开时带着上次留下的条件：先清空一次，清不掉就不搜（免得和上次的条件叠在一起）。
         await _click(session, page, SEARCH_PATH, [('search.clear', None)])
         await _pause()
-        form = await _read(page, SEARCH_PATH, FORM_JS)
+        form = await _settle_form(page)  # 清空后结果区会重新加载
         if not isinstance(form, dict) or form.get('chips'):raise _item('猎聘找人页上次留下的条件清不掉，未搜索')
+    city = conditions.get('city')
+    if city and _settled(form) and form['city'].count(city) != 1:raise _city_error(city, '（页面选项里没有）')  # 选不了就先停，不白填其他条件
     keywords = conditions['keywords']
     mode = KEYWORD_MODE[keywords['mode']]
     try:
@@ -693,7 +723,7 @@ async def _note_memory(session, page, conditions, left):
     """12-11 采集：清空之前页面留着的条件（left）、这次填完搜完后的条件、上一批填的，三者比对后记一条日志；记下这一批供下一批比对。
     只读、不点任何东西；读不出来只是少一条日志，不影响这一批。"""
     try:
-        filled = await _memory(page);last = getattr(session, '_liepin_last_fill', None)
+        filled = session._liepin_applied = await _memory(page);last = getattr(session, '_liepin_last_fill', None)
         same = lambda a, b: all((a or {}).get(k) == (b or {}).get(k) for k in ('chips', 'keyword', 'mode', 'city', 'years', 'education', 'active'))
         state = getattr(session, '_liepin_search', None) or {}
         log('state', type='liepin_search', step='condition_memory', case_id=state.get('case_id'), had_last=bool(last),
@@ -703,6 +733,13 @@ async def _note_memory(session, page, conditions, left):
         if filled:session._liepin_last_fill = {'case_id': state.get('case_id'), 'conditions': conditions, 'filled': filled}
     except Exception as exc:
         log('state', type='liepin_search', step='condition_memory_unread', exception_type=type(exc).__name__)
+
+
+def _not_applied(conditions, applied):
+    """计划了、页面上却没有的条件名（城市、关键词）；页面没读出来返回 None。"""
+    if not isinstance(applied, dict):return None
+    out = ['city'] if conditions.get('city') and conditions['city'] not in (applied.get('city') or []) else []
+    return out + (['keywords'] if (conditions.get('keywords') or {}).get('words') and not applied.get('keyword') else [])
 
 
 async def _search(session, conditions):
@@ -716,7 +753,8 @@ async def _search(session, conditions):
         left = await _memory(page)
     except Exception as exc:
         log('state', type='liepin_search', step='condition_memory_unread', exception_type=type(exc).__name__)
-    skipped = await _fill_form(session, page, conditions)
+    session._liepin_applied = None
+    skipped = await _fill_checked(session, page, conditions)
     await _click(session, page, SEARCH_PATH, [('search.submit', None)])
     await _pause(2.0, .4, 5.0)
     skipped += ['unticked_' + k for k in await _tick_hidden(session, page)]
@@ -845,12 +883,13 @@ async def open_list(session, case):
         reused = reusable(case, history) if not attempt else None
         conditions = reused or await plan_search(session.manager, case, history)
         total, skipped = await _search(session, conditions)
+        applied = getattr(session, '_liepin_applied', None);missed = _not_applied(conditions, applied)  # 12-22 issue #75：审计另记页面读回的实际条件，与计划值不同就标出来
         state['searches'].append({'conditions': conditions, 'total': total, 'skipped': skipped})
         state['total'] = total
         # 12-13 日报：continued=False 照常写；另记这次是否在找人标签页里搜、上一批的列表为什么没接着看（why，见 _why_not；result_changed／unreadable 来自接着看时的重读）。
-        log('action', type='liepin_search', case_id=case.get('id'), attempt=attempt + 1, total=total, skipped=skipped, reused=bool(reused), continued=False, tab=_tab_used(session), why=why)
+        log('action', type='liepin_search', case_id=case.get('id'), attempt=attempt + 1, total=total, skipped=skipped, not_applied=missed, reused=bool(reused), continued=False, tab=_tab_used(session), why=why)
         cases = getattr(session.manager, 'cases', None)
-        if cases is not None:cases.audit(case, 'search_run', conditions=conditions, total=total, skipped=skipped, reused=bool(reused))
+        if cases is not None:cases.audit(case, 'search_run', conditions=conditions, total=total, skipped=skipped, applied=applied, not_applied=missed, reused=bool(reused))
         if total > 0:break
         # 只用本批 plan_search 的输出和读到的结果数（还没初筛，passed 为 0），不取页面上的文字。
         history = history + [{'conditions': conditions, 'total': total, 'passed': 0, 'reviewed': 0, 'skipped': skipped}]  # 12-04：本批这次搜索接在批前历史后面（search_run 审计已写，不重读免得重复）

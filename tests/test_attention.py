@@ -1717,3 +1717,31 @@ def test_consent_receipt_unknown_raises_todo_that_closes_when_receipt_or_contact
     assert '电话' in phone['detail']
     person['contact_records']=[{'kind':'phone'}]
     assert next(t for t in s.reconcile([],[case]) if t['id']==phone['id'])['status']=='resolved'
+
+
+def test_running_task_without_a_valid_plan_raises_a_todo_until_it_has_one_issue75_12_22(tmp_path):
+    from cloakup.task_planning import planning_signature
+    db=Database(tmp_path);s=AttentionStore(db);case=_job_case('a','数据顾问')
+    task={'id':'t','revision':1,'config':{'engine':'liepin_sourcing','name':'任务','case_ids':['a']}};db.put('task','t',task)
+    member={'id':'t','case_ids':['a'],'status':'running'};db.put('account_task','t',member)
+    todos=lambda:[t for t in s.reconcile([],[case]) if t['kind']=='plan_missing' and t['status']!='resolved']
+    assert not todos()                                              # 执行器没碰到缺计划：不提醒
+    db.put('plan_missing','t',{'id':'t','case_id':'a','at':1})
+    [todo]=todos();assert todo['task_id']=='t' and '首聊' in todo['detail'] and '需要：' in todo['detail']
+    with pytest.raises(ValueError):s.update(todo['id'],{'status':'resolved','note':'x'})
+    db.put('account_task','t',{**member,'status':'paused'});assert not todos()
+    db.put('account_task','t',member);assert todos()
+    db.put('plan','p',{'id':'p','task_id':'t','origin':'validated_release','signature':planning_signature({**task,'planning_context':{'revision':0}},[case])})
+    assert not todos()
+    # 来信答复被同一原因挡下时也提醒（首聊额度已用完、不再开批的时候）。
+    db.delete('plan','p');db.delete('plan_missing','t') if any(x['id']=='t' for x in db.list('plan_missing')) else None
+    case['candidates']={'x':{'id':'x','decision_hold':{'reason':'缺少当前有效的 Harness 任务计划，请更新规划后继续','at':1}}}
+    assert todos()
+
+
+def test_blocked_outreach_todo_says_why_issue75_12_22(tmp_path):
+    from cloakup.autonomy import day_key
+    db=Database(tmp_path);s=AttentionStore(db);today=day_key()
+    run={'id':'r1','status':'running','account_runner':True,'created':2,'outreach_deferrals':{today:{'a':3}},'outreach_deferral_reasons':{today:{'a':'城市没有选上，没有搜索'}}}
+    [todo]=[t for t in s.reconcile([run],[_job_case('a','数据顾问')]) if t['kind']=='job_outreach_blocked']
+    assert '城市没有选上，没有搜索' in todo['detail'] and '推荐牛人' not in todo['detail']

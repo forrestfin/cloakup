@@ -1504,3 +1504,15 @@ def test_daily_message_cap_ignores_handed_over_messages_in_capabilities_12_12(en
  for flagged in (True,False):
   p['outbox']=[{'id':'x','status':'sent','claimed_at':time.time(),**({'handed_over':True} if flagged else {})}]
   a,_,_=dr.capabilities(c,p,snap,controls);assert ('ask_resume' in a)==flagged
+
+
+async def test_missing_plan_ends_the_batch_before_searching_or_opening_anyone_issue75_12_22(env,monkeypatch):
+ # 12-22 issue #75：没有有效计划时每批仍照常搜索、打开一份资料，到决策时才被挡下；一晚 13 批全是空转，管理员只看到“运行中”。
+ import cloakup.autopilot as ap
+ m,c,seen=_first_contact_env(env,monkeypatch,3,lambda geek:'contact');m.task_plan_records=lambda:[]
+ events=[];m.event=lambda job,kind,message:events.append(message)
+ job={'account_runner':True}
+ for _ in range(2):assert await ap.first_contact(m,job,NS(),c)=='blocked'
+ assert seen['lists']==0 and seen['profiles']==[] and seen['proposals']==[]
+ assert m.db.get('plan_missing','task')['case_id']==c['id']
+ assert len([e for e in events if '没有有效的任务计划' in e])==1   # 同一次缺失只提示一次

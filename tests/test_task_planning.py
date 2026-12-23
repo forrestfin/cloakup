@@ -72,3 +72,32 @@ def test_must_have_drafts_do_not_stale_the_plan():
     assert planning_signature(definition,[plain])==planning_signature(definition,[drafted])
     assert planning_signature(definition,[plain])!=planning_signature(definition,[{**plain,'job_sourcing':{**sourcing,'must_haves':[{'id':'mh_a','text':'x','source':'jd'}]}}])
     assert planning_signature(definition,[{'id':'c1','config_revision':1,'job_sourcing':None}])  # 没有寻访配置的旧岗位照常算
+
+
+@pytest.mark.parametrize('extra',[{'search_preset':{'fixed':{},'note':'只看一个城市'}},{'greeting_alternates':['您好，方便聊聊吗？']}])
+def test_job_local_settings_do_not_stale_the_plan_issue75_12_22(extra):
+    # 12-22 issue #75：管理员 16 点前后在岗位页收紧“猎聘搜索条件”，任务计划的签名随之变了、计划过期，之后 13 批首聊全部“缺少当前有效的任务计划”，来信答复也被挡。
+    # 搜索条件和备用招呼语只存在本机岗位上，不送进计划、也不改变计划内容。
+    from cloakup.task_planning import planning_signature
+    definition={'revision':1,'config':{'engine':'liepin_sourcing','name':'t'}};sourcing={'greeting':'您好','must_haves':[]}
+    plain={'id':'c1','config_revision':1,'job_sourcing':dict(sourcing)}
+    assert planning_signature(definition,[plain])==planning_signature(definition,[{**plain,'job_sourcing':{**sourcing,**extra}}])
+
+
+def test_plans_signed_with_the_old_rule_stay_valid_after_the_update_issue75_12_22(tmp_path):
+    # 更新前、岗位上已有搜索条件时签的计划（签名含搜索条件）更新后不能因此过期。
+    import hashlib,json
+    from cloakup import task_planning as tp
+    from cloakup.prompts import planning_prompt
+    from cloakup.workbench import Workbench
+    m=Workbench(tmp_path)
+    try:
+        case=m.cases.create('https://h.liepin.com/job/showlistpage','测试岗位');case['job_sourcing']={'greeting':'您好','search_preset':{'fixed':{},'note':'x'},'must_have_drafts':[{'id':'d'}]};m.cases.save(case)
+        definition={'revision':1,'config':{'engine':'liepin_sourcing','name':'t','case_ids':[case['id']]},'planning_context':{'revision':0}}
+        m.planning.definition=lambda key:definition
+        data={'revision':1,'config':definition['config'],'planning_context_revision':0,'runtime':'deepseek-harness@0.2.2rc2','prompt':planning_prompt(definition['config']),
+              'cases':[{'id':case['id'],'revision':case.get('config_revision',0),'facts':case.get('anonymous_job'),'execution':case.get('execution',{}),'sourcing':{'greeting':'您好','search_preset':{'fixed':{},'note':'x'}}}]}
+        old=hashlib.sha256(json.dumps(data,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+        for ident,sig in (('old',old),('new',tp.planning_signature(definition,[case])),('other','x')):m.db.put('plan',ident,{'id':ident,'task_id':'t','signature':sig})
+        assert {p['id']:p['stale'] for p in m.task_plan_records()}=={'old':False,'new':False,'other':True}
+    finally:m.close()

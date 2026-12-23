@@ -1880,7 +1880,7 @@ class Workbench:
 
     def task_plan_records(self,loaded=None):
         """loaded：调用方已经读好的岗位列表（12-12：状态快照传进来，不再从库里重读一遍，线上约 1 秒）；只读使用。"""
-        from .task_planning import planning_signature
+        from .task_planning import accepted_signatures
         records=[];known={c['id']:c for c in loaded or ()}
         # 同一次调用内按任务复用当前签名：一个任务可有数十条历史计划，
         # 逐条重新加载大体积岗位文档会长时间占用事件循环，阻塞浏览器操作。
@@ -1892,8 +1892,8 @@ class Workbench:
                 if key not in signatures:
                     definition=self.planning.definition(key)
                     cases=[known[cid] if cid in known else self.cases.load(cid) for cid in definition['config'].get('case_ids',[])]
-                    signatures[key]=planning_signature(definition,cases)
-                item['stale']=p.get('signature')!=signatures[key]
+                    signatures[key]=accepted_signatures(definition,cases)
+                item['stale']=p.get('signature') not in signatures[key]
             except (KeyError,FileNotFoundError):item['stale']=True
             records.append(item)
         return records

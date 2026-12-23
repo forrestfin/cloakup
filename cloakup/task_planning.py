@@ -6,18 +6,45 @@ from .platform import PLAN_SCHEMA
 from .recruiting_ai import checked_brief,APPROVED_HOST
 from .prompts import planning_prompt
 from .sourcing import SourcingError
+from .job_sourcing import DRAFTS,LOCAL_KEYS
 
 
-def _sourcing(case):
+def _sourcing(case,legacy=False):
     # 11-30 Task 4 fix round 1：JD 必须项草稿（must_have_drafts）等管理员核对，不是执行配置；不进签名，重读 JD 不让计划过期。
+    # 12-22 issue #75：岗位页的搜索条件、备用招呼语同样只存在本机岗位上、不送进计划，也不进签名；原来管理员一改搜索条件，计划就过期，首聊和来信答复全被挡下。
+    # legacy：旧签法（只去掉必须项草稿），只用来认更新前签的计划。
     value=case.get('job_sourcing')
-    return {k:v for k,v in value.items() if k!='must_have_drafts'} if isinstance(value,dict) else value
+    return {k:v for k,v in value.items() if k not in ((DRAFTS,) if legacy else LOCAL_KEYS)} if isinstance(value,dict) else value
 
 
-def planning_signature(definition,cases):
+def accepted_signatures(definition,cases):
+    """计划签名是其中之一就没过期：现在的签法；岗位上有本机设置时另认更新前的旧签法，免得更新后原来有效的计划反而过期。"""
+    out={planning_signature(definition,cases)}
+    if any(set(c.get('job_sourcing') or {})&(set(LOCAL_KEYS)-{DRAFTS}) for c in cases):out.add(planning_signature(definition,cases,legacy=True))
+    return out
+
+
+# decision_runtime.plan_context 认的计划来源；挡下来信答复时写的原因（decision_runtime）以这几个字开头。
+PLAN_ORIGINS=('llm','validated_release','job_change')
+MISSING_HOLD='缺少当前有效的'
+
+
+def has_valid_plan(db,task_id,cases):
+    """attention 用：任务现在有没有有效计划（与 workbench.task_plan_records、decision_runtime.plan_context 同一口径）；cases 是已读好的全部岗位。"""
+    try:definition=db.get('task',task_id)
+    except FileNotFoundError:return False
+    try:revision=db.get('planning_dialogue',task_id)['revision']
+    except FileNotFoundError:revision=0
+    known={c['id']:c for c in cases};ids=definition['config'].get('case_ids',[])
+    if any(cid not in known for cid in ids):return False
+    accepted=accepted_signatures({**definition,'planning_context':{'revision':revision}},[known[cid] for cid in ids])
+    return any(p.get('task_id')==task_id and p.get('origin') in PLAN_ORIGINS and p.get('signature') in accepted for p in db.list('plan'))
+
+
+def planning_signature(definition,cases,legacy=False):
     data={'revision':definition['revision'],'config':definition['config'],
           'planning_context_revision':definition.get('planning_context',{}).get('revision',0),'runtime':'deepseek-harness@0.2.2rc2','prompt':planning_prompt(definition['config']),
-          'cases':[{'id':c['id'],'revision':c.get('config_revision',0),'facts':c.get('anonymous_job'),'execution':c.get('execution',{}),'sourcing':_sourcing(c)} for c in cases]}
+          'cases':[{'id':c['id'],'revision':c.get('config_revision',0),'facts':c.get('anonymous_job'),'execution':c.get('execution',{}),'sourcing':_sourcing(c,legacy)} for c in cases]}
     return hashlib.sha256(json.dumps(data,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 
 
