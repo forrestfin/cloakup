@@ -1070,3 +1070,28 @@ async def test_fixed_contact_setup_releases_the_job_the_same_day_12_16(liepin_en
     case = env.case();case.pop('first_contact_hold');env.store.save(case)
     assert ap._release_setup_parked(env.m, job, day, [env.case_id, 'x']) == ['x'] and job['outreach_exhausted'] == {day: ['x']}  # 别的原因让出的岗位不动
     assert ap._release_setup_parked(env.m, job, day, [env.case_id]) == [env.case_id]  # 只解除一次
+
+
+def test_question_waiting_for_the_admin_is_not_reopened_against_the_current_understanding_12_23():
+    # 12-23 BOSS 现场（高端猎聘交付达人 候选人 25 问远程怎么安排）：静态匹配在 JD 里找到“远程”就算能答，每轮把已处理的问题重新打开；
+    # Harness 看过同一份资料判断缺具体说明、转管理员。两天里来回 19 次，每次只等约 5 分钟，之后一直算“来信没回”，新开聊停了约 100 分钟。
+    # 同一份资料下以当前有效的对话理解为准；资料（FAQ、事实）变了，理解过期，照旧重新打开。
+    import time as _t
+    from cloakup.conversation_semantics import fingerprint
+    q = {'external_id': 'q', 'text': '薪资结构是什么？', 'observed_at': _t.time() - 3600}
+    person = {'id': 'p', 'status': 'waiting_reply', 'inbox': [q], 'conversation': {'chat_id': '1-0', 'receiver': '候选人'}, 'pending_question_id': 'q', 'handled_reply_id': 'q',
+              'outbox': [{'status': 'sent', 'approval_actor': 'automation', 'decision': {'reply_id': 'q', 'reason': '需顾问核实'}, 'receipt': {'message_id': 'o'}}]}
+    case = {'id': 'c', 'config_revision': 1, 'candidates': {'p': person}, 'execution': {}, 'job': {'label': '测试职位A', 'revision': 1},
+            'confirmed_facts': [], 'faq': [{'question': q['text'], 'answer': '底薪加提成', 'variants': [], 'enabled': True}]}
+    store = NS(load=lambda cid: case, save=lambda c: None, audit=lambda *a, **k: None)
+    snap = {'messages': [{'external_id': 'q', 'direction': 'in', 'text': q['text']}, {'external_id': 'o', 'direction': 'out', 'text': '我确认后回复您'}]}
+    assert ap.can_revisit_question(case, person)  # 没有理解结果时照旧按静态匹配
+    person['conversation_semantics'] = {'state_key': fingerprint(case, person), 'answer': {'action': 'defer'}}
+    assert not ap.can_revisit_question(case, person)
+    ap.revisit_question(store, case, person, snap)
+    assert person['handled_reply_id'] == 'q' and not ap._reply_backlog(NS(cases=store), ['c'])
+    person['conversation_semantics']['answer']['action'] = 'answer'
+    assert ap.can_revisit_question(case, person)
+    person['conversation_semantics']['answer']['action'] = 'defer'
+    case['faq'][0]['answer'] = '底薪加提成，按月结算'  # 管理员补了答案：理解过期
+    assert ap.can_revisit_question(case, person)

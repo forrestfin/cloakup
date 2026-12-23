@@ -226,3 +226,29 @@ async def test_missing_edit_control_logs_the_row_control_shapes_12_20(monkeypatc
  with pytest.raises(gp.GreetingUnavailable,match='唯一的编辑控件'):await gp.synchronize(NS(page=NS(frames=[])),'招聘顾问','新话术',before,AsyncMock(),lambda:None)
  click.assert_not_awaited()
  assert logged==[{'type':'greeting_controls','step':'edit_missing','actor':'executor','platform':'boss','labels':0,'shapes':shapes}]
+
+
+def _greeting_page(*jobs,icons='<div class="popover"><i class="iboss-edit"></i></div><div class="popover"><i class="iboss-delete"></i></div>',extra=''):
+ # 12-23 现场结构（greeting_controls 日志）：编辑、删除图标与 .job-content 并列在同一条里，不在行内；没有文字、没有 title。
+ item=lambda title:'<div class="item"><div class="job-content"><div class="job-name"><span class="text-ellipsis">'+title+'</span></div><div class="job-greeting">你好</div></div><div class="ops">'+icons+'</div></div>'
+ return '<html><body>'+extra+'<div class="list">'+''.join(item(j) for j in jobs)+'</div></body></html>'
+
+
+def _rows(html):
+ from tests.liepin_dom import run
+ # 假 DOM 不支持 :nth-of-type，这里用临时 id 让脚本生成的路径可以直接对照点到的是哪个控件。
+ return run('setup(V.html,V.url);globalThis.CSS={escape:s=>s};let n=0;for(const e of document.querySelectorAll("i")){const id=e.getAttribute("class")+"-"+(++n);e.attrs.id=id;e.id=id}'
+            'return eval(V.js).map(r=>({title:r.title,edit_path:r.edit_path}));',html=html,js=gp.READ_ROWS,url='https://www.zhipin.com/web/frame/info/set/greeting')
+
+
+def test_edit_icon_beside_the_row_is_found_and_never_the_delete_icon_12_23():
+ # 12-21 起每天 5–7 次“未找到本岗位唯一的编辑控件”：新版图标是 i.iboss-edit，且在行外。每行各认自己的，删除图标永不选。
+ assert _rows(_greeting_page('甲岗位','乙岗位'))==[{'title':'甲岗位','edit_path':'#iboss-edit-1'},{'title':'乙岗位','edit_path':'#iboss-edit-3'}]
+ assert _rows(_greeting_page('甲岗位'))==[{'title':'甲岗位','edit_path':'#iboss-edit-1'}]
+
+
+def test_edit_icon_is_refused_when_missing_ambiguous_or_outside_the_item_12_23():
+ # 只有删除图标、一条里两个编辑图标：不选。只有一个岗位时也不能一路找到页面别处（如通用招呼语）的编辑图标。
+ assert _rows(_greeting_page('甲岗位',icons='<i class="iboss-delete"></i>'))[0]['edit_path'] is None
+ assert _rows(_greeting_page('甲岗位',icons='<i class="iboss-edit"></i><i class="iboss-edit"></i>'))[0]['edit_path'] is None
+ assert _rows(_greeting_page('甲岗位',icons='',extra='<div class="greeting-header"><span class="ui-switch ui-switch-checked"></span></div><div class="common"><i class="iboss-edit"></i></div>'))[0]['edit_path'] is None

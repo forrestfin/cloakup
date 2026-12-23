@@ -234,6 +234,12 @@ def can_revisit_question(case,candidate):
     question=next((m for m in incoming if m['external_id']==candidate.get('pending_question_id')),None)
     if not question or answer_question(case,question['text'])['action']!='answer':return False
     if incoming[-1]!=question and not incoming[-1].get('resume') and '点击预览附件简历' not in incoming[-1]['text']:return False
+    # 12-23 现场（候选人 25 问远程怎么安排）：静态匹配在 JD 里找到“远程”就算能答，同一份资料 Harness 判断缺具体说明、转管理员，
+    # 每轮“重新打开 → 又转管理员”来回，一直算“来信没回”、挡住新开聊。理解结果仍有效时以它为准；FAQ、事实一变就过期，照旧重新打开。
+    from .conversation_semantics import current as semantic_current
+    from .decision_runtime import reply_target
+    semantic=semantic_current(case,candidate)
+    if semantic and semantic['answer']['action']=='defer' and (reply_target(candidate,case.get('platform') or 'boss') or {}).get('external_id')==question['external_id']:return False
     if candidate.get('planning_answer_ready',{}).get('reply_id')==question['external_id']:return True
     return any(m['status']=='sent' and m.get('decision',{}).get('reply_id')==question['external_id'] and
                (m.get('decision',{}).get('reason')=='需顾问核实' or m.get('decision',{}).get('answer_route',{}).get('action')=='defer') for m in candidate.get('outbox',[]))

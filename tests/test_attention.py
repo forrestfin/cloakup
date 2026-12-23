@@ -1745,3 +1745,13 @@ def test_blocked_outreach_todo_says_why_issue75_12_22(tmp_path):
     run={'id':'r1','status':'running','account_runner':True,'created':2,'outreach_deferrals':{today:{'a':3}},'outreach_deferral_reasons':{today:{'a':'城市没有选上，没有搜索'}}}
     [todo]=[t for t in s.reconcile([run],[_job_case('a','数据顾问')]) if t['kind']=='job_outreach_blocked']
     assert '城市没有选上，没有搜索' in todo['detail'] and '推荐牛人' not in todo['detail']
+
+
+def test_question_todo_says_the_note_is_not_an_answer_12_23():
+    # 12-23 现场：管理员把答案写进了“处理说明”，待办关了，答案没进岗位常见问题，候选人一直没收到回答。
+    # 问题类待办：回答表单默认展开，处理说明写明只作内部记录、不会回复候选人，占位文字不再叫人“填写已确认的信息”。
+    from pathlib import Path
+    js=(Path(__file__).parents[1]/'cloakup'/'web'/'platform.js').read_text()
+    assert '<details class="advanced" open><summary>回答并加入岗位常见问题</summary>' in js
+    assert "t.kind==='question'?'处理说明（只作内部记录，不会回复候选人）':'处理说明'" in js
+    assert "t.kind==='question'?'例如：已由顾问在平台上回复。要让系统回复，请填上面的“回答并加入岗位常见问题”'" in js

@@ -31,7 +31,7 @@ function matchCompound(e,s){let i=0;
  while(i<s.length){const r=s.slice(i);let m;
   if(m=r.match(/^\.([\w-]+)/)){if(!e.classList.includes(m[1]))return false}
   else if(m=r.match(/^#([\w-]+)/)){if(e.getAttribute('id')!==m[1])return false}
-  else if(m=r.match(/^\[([\w-]+)(?:([~*^$]?=)"([^"]*)")?\]/)){const v=e.getAttribute(m[1]);if(v==null)return false;
+  else if(m=r.match(/^\[([\w-]+)(?:([~*^$]?=)"?([^"\]]*)"?)?\]/)){const v=e.getAttribute(m[1]);if(v==null)return false;
    if(m[2]==='='&&v!==m[3])return false;if(m[2]==='*='&&!v.includes(m[3]))return false;if(m[2]==='^='&&!v.startsWith(m[3]))return false;
    if(m[2]==='$='&&!v.endsWith(m[3]))return false;if(m[2]==='~='&&!v.split(/\s+/).includes(m[3]))return false}
   else if(r.startsWith(':not(')){let d=0,j=0;for(;j<r.length;j++){if(r[j]==='(')d++;if(r[j]===')'){d--;if(!d)break}}
@@ -46,6 +46,8 @@ function hiddenSelf(e){return e.attrs.hidden!=null||e.classList.includes('hide')
 function mk(tag,attrs){const e={nodeType:1,tagName:tag.toUpperCase(),attrs,children:[],parent:null,isConnected:true};
  e.classList=(attrs.class||'').split(/\s+/).filter(Boolean);
  e.getAttribute=n=>n in e.attrs?e.attrs[n]:null;e.hasAttribute=n=>n in e.attrs;e.getAttributeNames=()=>Object.keys(e.attrs);
+ e.contains=n=>{for(;n;n=n.parent)if(n===e)return true;return false};
+ Object.defineProperty(e,'attributes',{get(){return Object.keys(e.attrs).map(name=>({name}))}});
  Object.defineProperty(e,'childNodes',{get(){return e.children}});
  Object.defineProperty(e,'parentElement',{get(){return e.parent&&e.parent.nodeType===1?e.parent:null}});
  Object.defineProperty(e,'textContent',{get(){return e.children.map(c=>c.nodeType===3?c.text:c.textContent).join('')}});
