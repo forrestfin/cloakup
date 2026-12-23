@@ -32,6 +32,7 @@
 - `cloakup/workbench.py`：HTTP 服务、任务管理、重启恢复；`boss_*.py`：BOSS 页面适配；`logbook.py`：结构化日志
 - `cloakup/browser_isolation.py`：平台浏览器隔离校验（资料目录不共用、指纹种子不相同，新目录预写种子；不通过拒绝启动并生成待办，2026-12-09）
 - `cloakup/process_dirs.py`：模型调用和隔离验收留下的过程目录（`harness/runtimes`、`harness/calls`、`agent-lab`、`scenario-simulation`）只留 7 天，`cloakup web` 启动时一次、之后约每天一次（2026-12-09，之前从不清理，7 天涨约 15GB）；Windows 上部署目录不在系统盘时 `harness/runtimes` 放在 `%LOCALAPPDATA%\cloakup\harness`（`harness_runtime.runtime_root`，可用 `CLOAKUP_HARNESS_RUNTIME_ROOT` 覆盖；12-20 issue #52，D: 盘上 koffi.node 加载失败）
+- `cloakup/todo_scene.py`：待办现场截图（12-22 issue #41 管理员确认，目前只有猎聘卡片转人工 `liepin_manual_card`）：转人工时只截会话区，存 `runs/todo-scenes/`，只在工作台待办里看（`GET /api/attention/<待办>/scene`），不进飞书通知、日报和模型，满 7 天由每日清理删除；截图失败只在待办上写明，不影响转人工
 - `tests/test_<模块>.py`：与模块一一对应
 - 菜单 → 页面 → 代码对照：docs/workbench-map.md
 

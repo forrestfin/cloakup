@@ -907,7 +907,7 @@ class AttentionStore:
                         '已做：系统没有自动回复，也没有点卡片上的任何按钮（不同意交换联系方式）；此待办关闭前不会自动回复这位候选人。'
                         '需要：请在猎聘打开和这位候选人的会话查看：是附件简历就请人工查看并下载归档；是交换联系方式请求或其他卡片就由顾问处理。'
                         '处理完在这里写一句说明关闭，系统随后恢复对这位候选人的自动处理（这条卡片本身不再自动回复）。',
-                        message_id=review.get('message_id'),**refs)
+                        message_id=review.get('message_id'),**{k:review[k] for k in ('scene_id','scene_at','scene_failed') if k in review},**refs)
                 # 对话因隐私规则暂缓时，候选人来信不会自动回复：必须让管理员看到，由顾问在平台接续。
                 from .decision_runtime import is_privacy_hold
                 if is_privacy_hold(c.get('decision_hold')) and c.get('status') not in ('closed','do_not_contact'):

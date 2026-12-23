@@ -3167,6 +3167,9 @@ def make_server(manager: Workbench, port: int = 8765):
                     if not any(r.get('screenshot_id')==screenshot_id for r in run.get('selection_recovery',{}).values()):
                         raise FileNotFoundError()
                     self.send((manager.data / run_id / f'incident-{screenshot_id}.jpg').read_bytes(),kind='image/jpeg')
+                elif re.fullmatch(r'/api/attention/[a-f0-9]{32}/scene',path):
+                    from .todo_scene import read as read_scene  # 12-22 issue #41：待办现场截图，只在本机工作台给看
+                    self.send(read_scene(manager.root,manager.db.get('attention',path.split('/')[3])),kind='image/jpeg')
                 elif re.fullmatch(r"/api/runs/[a-f0-9]{32}/screenshot", path):
                     p = manager.data / path.split("/")[3] / "latest.jpg"
                     self.send(p.read_bytes(), kind="image/jpeg")

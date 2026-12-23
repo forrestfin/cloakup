@@ -14,6 +14,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import todo_scene
+
 KINDS = ('harness/runtimes', 'harness/calls', 'agent-lab', 'scenario-simulation')
 LIVE_KINDS = ('harness/runtimes',)  # 本进程可能还在用的
 KEEP_DAYS = 7
@@ -83,6 +85,10 @@ def start(root) -> threading.Thread:
             except Exception as exc:
                 from .logbook import log
                 log('error', type='process_dirs_pruned', actor='system', reason='retention', error=type(exc).__name__)
+            try:todo_scene.prune(root)  # 12-22 issue #41：待办现场截图同样只留 7 天
+            except Exception as exc:
+                from .logbook import log
+                log('error', type='todo_scenes_pruned', actor='system', reason='retention', error=type(exc).__name__)
             time.sleep(jitter(INTERVAL))
 
     thread = threading.Thread(target=loop, name='process-dirs-prune', daemon=True);thread.start()
