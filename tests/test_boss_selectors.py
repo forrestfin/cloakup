@@ -62,6 +62,7 @@ def test_inject_rejects_unknown_names():
 # 11-28 外挂警告加固 Fix round 1：记录器移到单独的 risk_flash（RISK_FLASH_JS），RISK_NOTICE_JS 改为多个命中时报硬风控，三项哈希再次更新（选择器写法未变）。
 # 11-28 外挂警告加固 Fix round 2：记录器先用 textContent 快速过滤，内嵌它的 RECOVERY_GUARD_JS、HEALTH_JS 哈希更新（选择器写法未变）。
 # 12-20：greeting_policy.READ_ROWS 每行另带 control_shapes（行附近控件的标签、类名、尺寸，只读诊断），哈希更新（选择器写法未变）。
+# 12-23：READ_ROWS 认新版编辑图标 .iboss-edit，并在行外、仍只属于本岗位的范围里找（beside），哈希更新。
 ORIGINAL = {
  ('boss_chat','ROWS_JS'):'ff8f63bd277171e0',('boss_chat','IDENTITY_READER_JS'):'be4758d0b65a1fa1',('boss_chat','IDENTITY_JS'):'bb99d7217b7c20e7',
  ('boss_chat','MESSAGE_STATUS_JS'):'a43f3eb870170806',('boss_chat','SNAPSHOT_JS'):'ab839ae10977b241',('boss_chat','RECOVERY_GUARD_JS'):'9ccdb8d73a3d8fa9',
@@ -71,7 +72,7 @@ ORIGINAL = {
  ('boss_recommend','SWITCH_LABEL'):'d1b319ea3e017571',('boss_recommend','CARD_IDS'):'1d766d5e1edf3a75',('boss_recommend','CARDS_JS'):'2000a19e436fedf4',
  ('boss_recommend','FILTER_ACTIVE_JS'):'bb78e9b661adb8fc',('boss_recommend','GREETING_ENABLED_JS'):'25aed89d82622da3',('boss_recommend','GREETING_ROWS_JS'):'a35410ad9213f870',
  ('boss_contact','GREETING_ENABLED_JS'):'25aed89d82622da3',('boss_contact','GREETING_RADIO_JS'):'b56c6d9dbfea2889',
- ('greeting_policy','READ_ROWS'):'bb71aaadb409b661',('greeting_policy','GREETING_ENABLED_JS'):'25aed89d82622da3',('greeting_policy','SELECTED_JOB_JS'):'a3efeda85fa58e77',('greeting_policy','GREETING_READY_JS'):'20824e24540f0035',
+ ('greeting_policy','READ_ROWS'):'d8d4fc788ea19af4',('greeting_policy','GREETING_ENABLED_JS'):'25aed89d82622da3',('greeting_policy','SELECTED_JOB_JS'):'a3efeda85fa58e77',('greeting_policy','GREETING_READY_JS'):'20824e24540f0035',
  ('boss_contact_consent','INSPECT_JS'):'17e796a4b06cfa8d',('resume_archive','PREVIEW_DOWNLOAD_JS'):'77f390f8ce1ea49d',('resume_capture','RESUME_TEXT_JS'):'0b5d7c7349747891',('workbench','MENU_PROBE_JS'):'2782fb8f1fba8070',
  ('boss_jobs','OPTIONS_JS'):'70bea803968713e7',('boss_jobs','ROWS_JS'):'d6e5d6cc2fb6a900',('boss_resume','CONTROLS_JS'):'a6a5a14d515b9430',('boss_requests','INSPECT_JS'):'464c7ede8fb30f89',
 }

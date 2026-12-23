@@ -96,7 +96,7 @@ REGISTRY = {
     'resume.dialog': {'selector': '.resume-dialog,.geek-resume,.resume-content,.online-resume,.resume-container,.resume-detail,.resume-box', 'page': 'chat', 'use': 'read', 'label': '在线简历弹层', 'invariants': {}, 'never_replace': True},
     'chat.row_raw': {'selector': '.geek-item[data-id]', 'page': 'chat', 'use': 'read', 'label': '沟通列表行（诊断用，含分组行）', 'invariants': {}},
     'consent.button': {'selector': 'button,a,[role="button"],[class*="btn"]', 'page': 'chat', 'use': 'send', 'label': '交换微信／电话申请的同意按钮', 'invariants': {}},
-    'greeting.edit_icon': {'selector': '.icon-edit,.edit-icon,.edit-btn', 'page': 'greeting', 'use': 'send', 'label': '招呼语行里的编辑图标', 'invariants': {}},
+    'greeting.edit_icon': {'selector': '.icon-edit,.edit-icon,.edit-btn,.iboss-edit', 'page': 'greeting', 'use': 'send', 'label': '招呼语行里的编辑图标', 'invariants': {}},
     'greeting.row_control': {'selector': 'button,a,i,span,[role=button]', 'page': 'greeting', 'use': 'send', 'label': '招呼语行里的编辑入口', 'invariants': {}},
     # ---- 跨页面 ----
     'areas.candidate': {'selector': '.geek-item,.chat-conversation,.message-item,.chat-message-list,.candidate-card-wrap,[data-geekid]', 'page': 'any', 'use': 'read', 'label': '候选人区域（风险提示与菜单识别时排除）', 'invariants': {}},
