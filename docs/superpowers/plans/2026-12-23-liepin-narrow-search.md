@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 猎聘每次搜索先用收紧的条件，结果超过 500 人时先收紧重搜一次再看人，管理员可固定城市和公司。
+**Goal:** 猎聘每次搜索先用收紧的条件，结果超过 500 人时先收紧重搜一次再看人；找人页支持的条件（年龄、性别除外）都能由管理员设置。
 
-**Architecture:** `liepin_search_plan.py` 用“档位”（−2 到 +1）替换按连续次数收紧的 `LADDER`／`LOOSEN`，档位由上一次搜索的结果数推出、随 `search_run` 审计保存。`liepin_search.open_list` 在读卡片前判断要不要重搜。岗位页的固定条件多两个字段，保存流程不变。
+**Architecture:** `liepin_search_plan.py` 用“档位”（−2 到 +1）替换按连续次数收紧的 `LADDER`／`LOOSEN`，档位由上一次搜索的结果数推出、随 `search_run` 审计保存。`liepin_search.open_list` 在读卡片前判断要不要重搜。岗位页的固定条件增加字段，选项由一条维护代办从页面读回，保存流程不变。
 
 **Tech Stack:** Python 3.12、jsonschema、pytest；前端原生 JS（测试用 node）。
 
@@ -16,6 +16,7 @@
 - 每批最多搜 2 次（`MAX_SEARCHES = 2` 不变），收紧重搜与 0 人放宽合计。
 - 重搜前本小时和今天的页面操作都要剩至少 50 次；整页跳转沿用 `SEARCH_NAV_NEED + DETAIL_NAV_NEED`。
 - 管理员固定的字段，任何档位都不改。
+- 选项文字只从页面读取，不写死在代码里；年龄、性别的选项也不读。
 - 代码、提示词不写任何岗位或行业的词；年龄、性别永不作条件。
 - 送模型的岗位资料先经 `redact`；不送候选人信息。
 - 不改首聊额度、必须项初筛、话术、BOSS 找人；不新增依赖。
@@ -28,7 +29,8 @@
 2. 工作地点只写“武汉”：城市要能到模型。→ Task 1 `test_plain_city_location_reaches_the_model_12_23`
 3. 上线后第一批，历史里只有没有档位的 3000+ 旧记录：从 0 档开始，不报错。→ Task 1 `test_next_level_12_23`
 4. 管理员在城市框填“武汉、长沙”或“武汉市”：前者拒绝并说明，后者按“武汉”保存。→ Task 3 `test_preset_city_is_one_plain_name_12_23`
-5. 收紧重搜后变成 0 人：这一批正常结束，不搜第 3 次，下一批降档。→ Task 2 `test_retry_that_finds_nobody_ends_the_batch_12_23`
+5. 管理员取消固定的期望城市，下一批正好沿用上次条件：不能残留。→ Task 5 `test_reused_conditions_drop_unfixed_admin_fields_12_23`
+6. 收紧重搜后变成 0 人：这一批正常结束，不搜第 3 次，下一批降档。→ Task 2 `test_retry_that_finds_nobody_ends_the_batch_12_23`
 
 ---
 
@@ -267,7 +269,113 @@ async def test_fixed_city_and_companies_override_the_model_12_23():
 
 ---
 
-### Task 4: 文档与整体核对
+### Task 4: 从页面读回条件选项
+
+**Files:**
+- Modify: `cloakup/liepin_selectors.py`、`cloakup/liepin_search.py`、`cloakup/browser_errands.py`、`cloakup/workbench.py`（接口与状态）、`cloakup/web/agents.js`、`cloakup/web/platform.js:295-296`（代办名称与列表）
+- Test: `tests/test_liepin_search.py`、`tests/test_browser_errands.py`、`tests/test_web_platform.py`
+
+**Interfaces:**
+- Produces:
+  - 定位：`search.school`（`.search-filter .sfilter-additional`）、`search.enrollment`（`.sfilter-edu .edu-tz-select`，可点）、`search.enrollment_value`（其 `.ant-select-selection-item`）
+  - `liepin_search.read_options(session) -> dict[str, list[str]]`，键取自 `OPTION_FIELDS = ('city', 'expected_city', 'enrollment', 'school', 'active', 'job_hop')`；读不到的键不出现
+  - `liepin_search_plan.options(db) -> dict`：读文档 `('liepin_search_options', 'liepin')`，形如 `{'at': float, 'fields': {...}, 'missing': [...]}`；没有返回 `{}`
+  - 代办 `kind='search_options'`，`browser_errands.request_search_options(manager, body) -> dict`；接口 `POST /api/platform-search-options`，body `{'platform': 'liepin'}`；工作台状态带 `liepin_search_options`
+
+- [ ] **Step 1: 写失败测试**
+  - `test_read_options_never_searches_or_picks_12_23`：用 `search.html` 夹具，`OPTIONS` 加统招下拉的选项；同类名的两个 `sfilter-other-select` 按行标题区分，活跃度和跳槽频率给不同选项。断言：六个键的文字与页面一致且不含“不限”；`navs` 只有 1 次；点击里没有“搜索”、没有任何选项、没有 `sexSelectStyle` 和 `age-box`；每个展开的下拉之后都有一次 `Escape`；结束后只剩沟通页标签页。
+  - `test_read_options_keeps_going_when_one_dropdown_is_covered_12_23`：一个下拉被盖住时，结果少这个键，其余照读。
+  - `test_search_options_errand_saves_and_keeps_missing_fields_12_23`（`test_browser_errands.py`，照 `test_jd_read_errand_for_an_already_bound_job` 的写法）：保存 `at`、`fields`、`missing`；第二次缺一项时该项保留旧值并进 `missing`；已有一条在排队时再登记抛 `ValueError('已有读取搜索条件选项的代办等待执行')`；`platform='boss'` 拒绝；登录失效照常按页面级问题停下。
+  - 现有两处对 `READ_KINDS`、`MAINTENANCE_KINDS` 的断言加 `'search_options'`。
+
+- [ ] **Step 2: 确认失败**：`.venv/bin/python -m pytest tests/test_liepin_search.py tests/test_browser_errands.py tests/test_web_platform.py -q`
+
+- [ ] **Step 3: 实现**
+  - `read_options`：`_room(session, SEARCH_NAV_NEED)` → `_goto(..., tab=True)` → `_settle_form` → `FORM_JS` 读一排选项（城市两行按顺序、院校），再逐个展开三个下拉读 `search.dropdown_option` 后按 Esc。`_Covered` 只跳过这一项。结束（包括出错）用 `close_list` 收尾，页面级问题留给人看，照它现有的 `keep_problem` 规则。
+  - 代办归入 `READ_KINDS`（因此也是维护代办，时段外可做；冷静期、风险、休息、页面预算照旧拦），路由和派发照 `request_jd_read`，不需要岗位。
+  - 岗位页“猎聘搜索条件”区加按钮“读取猎聘选项”，显示上次读取时间和没读到的项；排队时按钮停用。
+
+- [ ] **Step 4: 确认通过**：同 Step 2 命令。
+- [ ] **Step 5: 提交**：`git commit -m "Read the Liepin search options from the page"`
+
+---
+
+### Task 5: 设置并填写期望城市、统招、院校、活跃度、跳槽频率
+
+**Files:**
+- Modify: `cloakup/liepin_search_plan.py`、`cloakup/liepin_search.py`（`FORM_JS`、`MEMORY_JS`、`_fill_form`、`_fill_checked`、`_not_applied`）、`cloakup/job_changes.py:90-95`、`cloakup/web/agents.js`、`cloakup/web/sourcing.js:60`（演练条件文字）
+- Test: `tests/test_liepin_search_plan.py`、`tests/test_liepin_search.py`、`tests/test_job_changes.py`、`tests/test_web_platform.py`
+
+**Interfaces:**
+- Consumes: `options(db)`（Task 4）、`PRESET_FIELDS`（Task 3）
+- Produces:
+  - `ADMIN_FIELDS = ('expected_city', 'enrollment', 'school', 'job_hop')`，都是选项文字；追加进 `PRESET_FIELDS`
+  - `CONDITION_SCHEMA`：`SEARCH_SCHEMA` 加这四个可选字段；`checked` 用它。送模型的仍是 `SEARCH_SCHEMA`，模型给不出这四项，旧审计仍合格
+  - `checked_preset(value, options=None) -> dict`：保存入口传 `options(db)`；读取已存预设时不传，只查格式
+
+- [ ] **Step 1: 写失败测试**
+
+```python
+OPTS = {'at': 1.0, 'fields': {'city': ['武汉'], 'expected_city': ['武汉'], 'enrollment': ['选项甲'], 'active': ['选项乙'], 'job_hop': ['选项丙']}, 'missing': ['school']}
+
+
+def test_admin_fields_must_be_page_options_12_23():
+    ok = {'expected_city': '武汉', 'enrollment': '选项甲', 'active': '选项乙', 'job_hop': '选项丙'}
+    assert sp.checked_preset({'fixed': ok, 'note': ''}, OPTS)['fixed'] == ok
+    for bad in ({'enrollment': '没有这项'}, {'active': '活跃'}, {'city': '宁德'}):
+        with pytest.raises(ValueError, match='不在猎聘的选项里'):sp.checked_preset({'fixed': bad, 'note': ''}, OPTS)
+    for options in ({}, OPTS):
+        with pytest.raises(ValueError, match='请先读取猎聘选项'):sp.checked_preset({'fixed': {'school': '选项丁'}, 'note': ''}, options)
+    assert sp.checked_preset({'fixed': {'city': '宁德'}, 'note': ''}, {})['fixed'] == {'city': '宁德'}   # 没读过选项：城市照旧可填
+
+
+def test_reused_conditions_drop_unfixed_admin_fields_12_23():
+    last = {'conditions': {**GOOD, 'expected_city': '武汉'}, 'total': 200, 'passed': 2, 'reviewed': 3}
+    assert sp.reusable({'job_sourcing': {}}, [last]) == GOOD
+    fixed = {'job_sourcing': {'search_preset': {'fixed': {'expected_city': '武汉'}, 'note': ''}}}
+    assert sp.reusable(fixed, [last]) == {**GOOD, 'expected_city': '武汉'}
+```
+
+  - `test_model_activity_outside_the_page_options_is_dropped_12_23`：`manager.db` 有 `OPTS` 时载荷带 `active_options == ['选项乙']`；模型给“活跃”则结果 `active is None`，给“选项乙”保留；没有选项时载荷不带这个键、行为不变。
+  - `test_admin_conditions_are_filled_on_the_page_12_23`（`test_liepin_search.py`）：四项都选上；期望城市点的是第二行城市；下拉按行标题点对；审计 `applied` 含四项、`not_applied` 不含。
+  - `test_expected_city_that_cannot_be_picked_never_searches_12_23`：照 `..._issue75_12_22` 两个城市测试，期望城市没选上就不点“搜索”，错误写明是期望城市。
+  - `test_missing_school_option_is_recorded_and_the_search_goes_on_12_23`：`skipped` 与 `not_applied` 含 `school`，照常读卡片。
+  - `test_job_changes.py`：没读过选项时设院校被拒绝；存入 `OPTS` 后设统招成功并在安全点生效。
+  - `test_web_platform.py`：有选项时五项是下拉、旧的活跃度文字框不再出现；没有选项时五项停用并提示先读取；已存但不在选项里的旧活跃度显示为“（猎聘上没有这一项，请重选）”。
+
+- [ ] **Step 2: 确认失败**：`.venv/bin/python -m pytest tests/test_liepin_search_plan.py tests/test_liepin_search.py tests/test_job_changes.py tests/test_web_platform.py -q`
+
+- [ ] **Step 3: 实现**
+  - `FORM_JS`、`MEMORY_JS` 现在把两行城市混在一起或只读第一行：`city` 只取第一行，另加 `expected_city`、`school`、`enrollment`、`job_hop`。活跃度、跳槽频率按行标题取，不按顺序。
+  - `_fill_form` 复用现有点选项和 `_choose` 的写法，每项包在 `guarded` 里。`_fill_checked` 把目前城市的核对和重填同样用于期望城市。
+  - 界面名称依次为：期望城市、统招要求、院校要求、活跃度、跳槽频率。
+  - `search_run` 审计已有 `not_applied`，岗位页“最近几次实际条件”把它显示为“没生效：…”（`recent_searches` 带出这个字段）。
+
+- [ ] **Step 4: 确认通过**：同 Step 2 命令。
+- [ ] **Step 5: 提交**：`git commit -m "Let the admin set the remaining Liepin search conditions"`
+
+---
+
+### Task 6: 采集行业、当前职位、其他城市的弹层
+
+**Files:**
+- Modify: `cloakup/liepin_probe.py`（`SKELETON_JS`、`_clean`）
+- Test: `tests/test_liepin_probe.py`
+
+**Interfaces:**
+- Produces: 找人页的骨架节点在条件区和弹层内多 `option: str`（最多 20 字）；其他页面和结果列表不变
+
+- [ ] **Step 1: 写失败测试** `test_search_page_capture_keeps_option_texts_but_no_people_12_23`：找人页夹具插入一个打开的 `.ant-modal` 和一个 `.antd-lp-city`，各含选项文字。断言：选项文字在 `option` 里；结果列表里的姓名、公司、年龄都不在输出；年龄、性别区域没有 `option`；同样的弹层放在沟通页时不留文字。
+- [ ] **Step 2: 确认失败**：`.venv/bin/python -m pytest tests/test_liepin_probe.py -q`
+- [ ] **Step 3: 实现**：只在路径为找人页时，对 `.search-filter`、`.ant-modal`、`.ant-popover`、`.ant-select-dropdown`、`.antd-lp-city` 内的节点留自身文字；在 `.result-list`、`.age-box`、`.sexSelectStyle` 内一律不留。Python 侧 `_clean` 再按路径和长度挡一次。
+- [ ] **Step 4: 确认通过**：同 Step 2 命令。
+- [ ] **Step 5: 提交**：`git commit -m "Keep option texts when capturing the Liepin search form"`
+
+采集要管理员在猎聘那台机器上做：暂停猎聘任务，在找人页依次手动展开“当前行业”“当前职位”“其他城市”，每展开一个调用一次 `POST /api/platform-probe`。拿到三份结构后另写计划接入，本计划不填这三项。
+
+---
+
+### Task 7: 文档与整体核对
 
 **Files:**
 - Modify: `CLAUDE.md`、`docs/robot-behaviour-measures.md:71`、`docs/workbench-map.md:33`
@@ -276,7 +384,8 @@ async def test_fixed_city_and_companies_override_the_model_12_23():
   - `CLAUDE.md`“找人收窄”一条：换成档位规则、超过 500 人当批重搜一次、50 次页面操作的门槛、四种不重搜的原因，注明 2026-12-23 管理员确认并取代 12-04 的“每批最多搜一次”。
   - `CLAUDE.md`“猎聘页面操作少花在没结果的事上”一条：不接着看的原因加 `too_wide`。
   - `docs/robot-behaviour-measures.md`：第 71 行更新做法，写明重搜一次约 19 次页面操作。
-  - `docs/workbench-map.md`：固定条件加城市、公司名称。
+  - `docs/workbench-map.md`：固定条件列全，写明“读取猎聘选项”按钮和代办 `search_options`。
+  - `CLAUDE.md` 约束 7：猎聘“定搜索条件”另送绑定职位的工作地点和活跃度选项文字；岗位维护代办清单加“读搜索条件选项”。
 
 - [ ] **Step 2: 全量核对**：`.venv/bin/python -m pytest tests -q` 全部通过；`.venv/bin/ruff check .` 无报错；`grep -rn "LADDER\|LOOSEN\|ACTIVE_RECENT" cloakup tests` 无结果。
 
@@ -287,5 +396,5 @@ async def test_fixed_city_and_companies_override_the_model_12_23():
 ## 上线（代码合入后，由管理员决定时间，不属于上面的任务）
 
 1. 在猎聘那台机器上更新代码；更新会中断任务，猎聘版本需重新验收发布，由系统自动进行。
-2. 首批首聊前，在岗位页点“演练一批”，核对实际条件和结果数。演练不发消息。
+2. 点“读取猎聘选项”，核对选项文字，再设固定条件。首批首聊前，在岗位页点“演练一批”，核对实际条件和结果数。演练不发消息。
 3. 看两天 `liepin_search` 日志：每批最后一次搜索的 `total` 是否在 500 以内、`narrow_skipped` 的原因、当天页面操作何时用完。日报的“结果人数中位”会把重搜前的那次也算进去，偏高，不能单独作依据。
