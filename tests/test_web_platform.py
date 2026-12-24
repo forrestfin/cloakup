@@ -655,3 +655,17 @@ assert(JSON.stringify(call[1].search_preset.fixed)==='{}','empty fields sent '+J
 let error='';guarded=async fn=>{try{await fn();}catch(e){error=e.message;}};
 for(const bad of ['甲、乙、丙、丁、戊、己','长'.repeat(21)]){error='';await submit({companies_scope:'current',companies_words:bad});assert(error&&!calls.length,'bad companies accepted: '+bad);}
 ''', with_agents=True)
+
+
+def test_search_preset_panel_reads_options_from_the_page_12_23():
+    # 12-23：猎聘搜索条件区“读取猎聘选项”：显示上次读取时间和没读到的项，排队时停用；排队名称写明是读取选项。
+    run_js(r'''
+state.definitions[1].config.case_ids=['cl'];const c=state.cases[1];
+let html=searchPresetPanel(c);assert(html.includes('读取猎聘选项')&&!el(html,'data-sp-options').disabled&&html.includes('还没有读取过'),html);
+state.liepin_search_options={at:1700000000,fields:{},missing:['school','job_hop']};
+html=searchPresetPanel(c);assert(html.includes('T1700000000')&&html.includes('院校要求')&&html.includes('跳槽频率'),html);
+await click(el(html,'data-sp-options'));assert(calls.some(x=>x[0]==='/api/platform-search-options'&&x[1].platform==='liepin'),JSON.stringify(calls));
+state.liepin_search_options={pending:true,waiting:'<b>时段外'};
+html=searchPresetPanel(c);assert(el(html,'data-sp-options').disabled&&html.includes('&lt;b&gt;时段外')&&!html.includes('<b>时段外'),html);
+const q=errandQueue([{kind:'search_options',status:'pending'}]);assert(q.waiting.length===1&&errandName(q.waiting[0])==='读取猎聘搜索条件选项',JSON.stringify(q));
+''',with_agents=True)

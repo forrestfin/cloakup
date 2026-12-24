@@ -30,9 +30,9 @@ from .pacing import jitter
 KIND = 'browser_errand'
 LIST = 'boss_job_list'
 LIST_ID = 'boss'
-KINDS = {'job_list': '读取 BOSS 岗位列表', 'job_bind': '绑定岗位', 'jd_read': '读取职位 JD', 'outreach_rehearsal': '首聊演练'}
+KINDS = {'job_list': '读取 BOSS 岗位列表', 'job_bind': '绑定岗位', 'jd_read': '读取职位 JD', 'search_options': '读取猎聘搜索条件选项', 'outreach_rehearsal': '首聊演练'}
 # 只读接入的平台只做这几类：都只读页面、写本地。
-READ_KINDS = {'job_list', 'job_bind', 'jd_read'}
+READ_KINDS = {'job_list', 'job_bind', 'jd_read', 'search_options'}
 # 12-06 管理员：加入岗位（读职位列表、绑定职位、读 JD）非常低频、由管理员发起、属于维护，任何时候都可以做，不受执行时段限制；
 # 冷静期、未确认的风险提示与页面问题暂停、执行器休息、页面操作预算照旧拦。首聊演练不是维护，仍只在执行时段内做。
 MAINTENANCE_KINDS = set(READ_KINDS)
@@ -89,7 +89,7 @@ def label(record):
     return (name or KINDS.get(record['kind'], record['kind'])) + ('「' + record['title'] + '」' if record.get('title') else '')
 
 
-PLATFORM_STEPS = {'job_list': '读取职位列表', 'job_bind': '重读职位列表、记下绑定并读取 JD', 'jd_read': '读取职位详情（JD）', REHEARSAL: '搜索、打开详情、初筛与 Harness 决定（不开聊、不发送，不占首聊额度）'}
+PLATFORM_STEPS = {'job_list': '读取职位列表', 'job_bind': '重读职位列表、记下绑定并读取 JD', 'jd_read': '读取职位详情（JD）', 'search_options': '读取找人页条件选项（只展开下拉，不选、不搜索）', REHEARSAL: '搜索、打开详情、初筛与 Harness 决定（不开聊、不发送，不占首聊额度）'}
 
 
 def step_of(record):
@@ -451,6 +451,24 @@ async def request_rehearsal(manager, body):
     return manager.db.get(KIND, record['id'])
 
 
+async def request_search_options(manager, body):
+    """登记一次读取猎聘找人页的条件选项（岗位页固定条件用）。不需要岗位；只展开下拉读文字，不选、不搜索、写本地。"""
+    if _platform(body) != 'liepin':raise ValueError('只有猎聘有搜索条件选项可读')
+    route = _route(manager, 'liepin')
+    if any(r['kind'] == 'search_options' for r in _open(manager.db)):raise ValueError('已有读取搜索条件选项的代办等待执行')
+    record = _new(manager, 'search_options', platform='liepin')
+    await _dispatch(manager, route, [record], 'liepin')
+    return manager.db.get(KIND, record['id'])
+
+
+def search_options_view(db):
+    """工作台状态里的 liepin_search_options：上次读到的选项，有代办在排队或执行时另带 pending（和没开始的原因 waiting）。"""
+    from .liepin_search_plan import options
+    open_ = [r for r in _open(db) if r['kind'] == 'search_options']
+    if not open_:return options(db)
+    return {**options(db), 'pending': True, **({'waiting': open_[0]['waiting']['reason']} if open_[0].get('waiting') else {})}
+
+
 def rehearsal_view(manager, case_id, limit=10):
     """11-30 猎聘外联演练 Task 7：岗位页“首聊演练”区。从岗位完整审计里取最近 limit 批 outreach_rehearsal（新的在前），加上本岗位排队中的演练代办
     和最近一次没做成的（开批前检查不满足时不写审计，原因只在代办里）。每位候选人只给编号（岗位候选人顺序），不带姓名或平台标识以外的资料。"""
@@ -686,6 +704,7 @@ async def _run_platform(manager, session, record):
         jd = await _read_jd(manager, session, case, record, strict=True)
         result = {'case_id': case['id'], 'jd_read': True, 'lines': jd['lines']}
         return result, '岗位「' + str(case.get('job', {}).get('label') or case['id'][:8]) + '」已读取 JD（' + str(jd['lines']) + ' 行）' + await _draft_must_haves(manager, case, record, result)
+    if record['kind'] == 'search_options':return await _read_search_options(manager, session, record)
     outcome = await _pages(session).read_published(session)
     manager.db.put(LIST, platform, {'id': platform, **outcome, 'errand_id': record['id']})
     if record['kind'] == 'job_list':
@@ -711,6 +730,19 @@ async def _run_platform(manager, session, record):
     if jd['ok']:return result, summary + '，已读取 JD（' + str(jd['lines']) + ' 行）' + await _draft_must_haves(manager, case, record, result)
     result['jd_note'] = JD_MISSING + '（' + jd['error'][:80] + '）'
     return result, summary + '；' + result['jd_note']
+
+
+async def _read_search_options(manager, session, record):
+    """读找人页条件选项并保存；这次没读到的项保留上次的值、记进 missing。"""
+    from .liepin_search import OPTION_FIELDS
+    from .liepin_search_plan import OPTIONS_KIND, options
+    from .sourcing_platform import adapter_of
+    platform = platform_of(record)
+    fields = await adapter_of(session).recommend.read_options(session)
+    missing = [k for k in OPTION_FIELDS if not fields.get(k)]
+    manager.db.put(OPTIONS_KIND, platform, {'id': platform, 'at': time.time(), 'fields': {**(options(manager.db).get('fields') or {}), **fields}, 'missing': missing})
+    log('state', type='browser_errand', step='search_options_read', errand_id=record['id'], platform=platform, actor='admin', reason='读取找人页条件选项', read=sorted(fields), missing=missing)
+    return {'read': len(fields), 'missing': missing}, '读到 ' + str(len(fields)) + ' 项条件的选项' + ('，' + str(len(missing)) + ' 项没读到' if missing else '')
 
 
 async def _read_jd(manager, session, case, record, strict=False):

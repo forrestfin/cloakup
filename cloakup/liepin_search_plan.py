@@ -100,6 +100,15 @@ def checked_preset(value) -> dict:
     return {'fixed': {k: fixed[k] for k in PRESET_FIELDS if k in fixed and fixed[k] is not None}, 'note': note.strip()}
 
 
+# 12-23：找人页上读回的条件选项（浏览器代办 search_options 写入，browser_errands）：{'at', 'fields': {键: [选项文字]}, 'missing': [这次没读到的键]}。
+OPTIONS_KIND = 'liepin_search_options'
+
+
+def options(db) -> dict:
+    try:return db.get(OPTIONS_KIND, 'liepin')
+    except FileNotFoundError:return {}
+
+
 def _preset(case) -> dict:
     try: return checked_preset(((case.get('job_sourcing') or {}).get('search_preset')))
     except ValueError: return {'fixed': {}, 'note': ''}  # 存下的预设不合格（不该发生）：当作没设，照常由模型定

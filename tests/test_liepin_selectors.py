@@ -52,7 +52,7 @@ def test_selectors_hold_no_job_or_industry_words():
     # 11-30 外联演练 Task 5b：找人页、简历详情、打招呼语。
     ('search.form', 'search.html', 1), ('search.keyword', 'search.html', 1), ('search.submit', 'search.html', 1), ('search.title_box', 'search.html', 1),
     ('search.company_box', 'search.html', 1), ('search.city', 'search.html', 2), ('search.years', 'search.html', 1), ('search.education', 'search.html', 1),
-    ('search.other_item', 'search.html', 4), ('search.age', 'search.html', 1), ('search.gender', 'search.html', 1), ('search.save_condition', 'search.html', 1),
+    ('search.other_item', 'search.html', 4), ('search.school', 'search.html', 1), ('search.enrollment', 'search.html', 1), ('search.enrollment_value', 'search.html', 1), ('search.age', 'search.html', 1), ('search.gender', 'search.html', 1), ('search.save_condition', 'search.html', 1),
     ('search.hide_viewed', 'search.html', 1), ('search.hide_chat', 'search.html', 1), ('search.total', 'search.html', 1), ('search.card', 'search.html', 4),
     ('search.card_name', 'search.html', 4), ('search.card_button', 'search.html', 4), ('resume.root', 'resume.html', 1), ('resume.section', 'resume.html', 5),
     ('resume.actions', 'resume.html', 11), ('greeting.tab', 'greetings.html', 5), ('greeting.section', 'greetings.html', 3), ('greeting.selected', 'greetings.html', 1),

@@ -42,7 +42,6 @@ RECOMMEND_URL = SEARCH_URL
 RESUME_PATH = '/resume/showresumedetail'
 GREETING_PATH = '/im/mycommonlanguage'
 GREETING_URL = 'https://' + HOST + GREETING_PATH + '?sayhi=true'
-SEARCH_MAX_RESULTS = 500
 MAX_SEARCHES = 2
 # 打开一份详情前整页跳转至少还剩：打开详情 1 次 + 批次结束回沟通页 1 次。
 DETAIL_NAV_NEED = 2
@@ -62,6 +61,10 @@ SCOPE = {'all': '全部', 'current': '目前', 'past': '过往'}
 CUSTOM_YEARS = '自定义'
 BY_JOB_TAB = '按职位设置'
 ACTIVE_TITLE = '活跃度'
+HOP_TITLE = '跳槽频率'
+# 12-23：岗位页固定条件的选项从页面读回（read_options）；“不限”不是一个选项。年龄、性别不读。
+OPTION_FIELDS = ('city', 'expected_city', 'enrollment', 'school', 'active', 'job_hop')
+UNLIMITED = '不限'
 # 促销弹窗的固定界面用词：要有“立即抢”，且有“折”或“券”。
 PROMO_ACTION, PROMO_MARKS = '立即抢', ('折', '券')
 # 点击目标的文字里出现这些写入／付费按钮用词就不点（与登记表的写入类条目一起把关）。
@@ -78,6 +81,8 @@ _IDENT = r'''const ID=/^[A-Za-z0-9_-]{6,80}$/;
  const ext=e=>{try{const x=JSON.parse(decodeURIComponent(e.getAttribute('data-tlg-ext')||''));return x&&typeof x==='object'?x:{}}catch(_){return {}}};
  const ident=e=>{const x=ext(e);for(const k of Object.keys(x))if(/^res_?id_?encode$/i.test(k)&&typeof x[k]==='string'&&ID.test(x[k]))return [x[k],'ext'];
   for(const k of String(e.getAttribute('class')||'').split(/\s+/)){const m=k.match(/^r-(.+)$/);if(m&&ID.test(m[1]))return [m[1],'class']}return ['',''];};'''
+DROPDOWN_JS = 'Array.from(document.querySelectorAll(' + json.dumps(selector('search.dropdown_option')) + ')).map(e=>String(e.getAttribute("title")||e.innerText||"").replace(/\\s+/g,""))'
+
 # 点击／输入目标：chain 是 [[css, nth|null], ...]，逐级在上一级里找；只有恰好一个目标、且不在禁区、文字不含写入用词才 safe。
 # row：目标所在结果卡片行的标识（不在卡片里为 null），点卡片时据此当场核对点的是哪一位（fix round 1）。
 # exact：给了 want 时，目标文字去掉空白与不可见字符后是否与 want 全等（12-02 第 3b 批 Task 4：开聊按钮、打招呼语单选按文字全等点）。
@@ -97,6 +102,7 @@ FORM_JS = inject(r'''(()=>{''' + _T + r'''const vals=s=>Array.from(document.quer
  return {ready:!!document.querySelector('@@search.form@@')&&!!document.querySelector('@@search.keyword@@'),loading:!!document.querySelector('@@search.loading@@'),mode:t(document.querySelector('@@search.keyword_mode_value@@')),
   chips:vals('@@search.chips@@').length,city:cities.length?Array.from(cities[0].querySelectorAll('@@search.tag@@')).map(e=>t(e)):[],
   city_selected:cities.length?Array.from(cities[0].querySelectorAll('@@search.tag@@')).filter(e=>/(^|\s)selected(\s|$)/.test(e.getAttribute('class')||'')).map(e=>t(e)):[],
+  expected_city:cities.length>1?Array.from(cities[1].querySelectorAll('@@search.tag@@')).map(e=>t(e)):[],school:opts('@@search.school@@').map(o=>o.text),
   years:opts('@@search.years@@'),education:opts('@@search.education@@'),other}})()''')
 # 12-11 采集（沿用结果列表方案第 0 步）：页面上现在留着的条件（标签文字、关键词框、已选的城市／年限／学历、活跃度）和结果区状态。只读。
 # 这些都是我们自己填进去的搜索条件，不含候选人信息；标签最多 12 个、每个最多 30 字。
@@ -565,7 +571,7 @@ async def _choose(session, page, select_chain, want, *, contains=False):
     """antd 下拉：点开，点文字为 want（contains 时包含 want）的那一项；没有这一项按 Esc 收起，返回 False。"""
     await _click(session, page, SEARCH_PATH, select_chain)
     await _pause(.7, .3, 2.0)
-    texts = await _read(page, SEARCH_PATH, 'Array.from(document.querySelectorAll(' + json.dumps(selector('search.dropdown_option')) + ')).map(e=>String(e.getAttribute("title")||e.innerText||"").replace(/\\s+/g,""))')
+    texts = await _read(page, SEARCH_PATH, DROPDOWN_JS)
     hit = [i for i, x in enumerate(texts or []) if (want in x if contains else x == want)]
     if len(hit) != 1:
         await session._act('key', lambda: page.keyboard.press('Escape'))
@@ -702,6 +708,46 @@ async def _fill_form(session, page, conditions):
                 if form['other'][rows[0]].get('value') != active and not await _choose(session, page, [('search.other_item', rows[0]), ('search.item_select', None)], active):skipped.append('active')
             except _Covered:skipped.append('active')
     return skipped
+
+
+def _plain(texts):
+    return [x for x in dict.fromkeys(texts or []) if x and x != UNLIMITED]
+
+
+async def _options(session, page):
+    """读找人页上六个条件的选项文字：两行城市、院校直接读标签（“不限”“其他城市”不是标签或单独去掉）；三个下拉逐个展开读、按 Esc 收起。
+    读不到的键不出现；某个下拉被浮层盖住只跳过这一项。"""
+    form = await _settle_form(page)
+    if not isinstance(form, dict) or not form.get('ready'):raise _item('猎聘找人页条件区没有画出来，未读取选项')
+    found = {k: _plain(form.get(k)) for k in ('city', 'expected_city', 'school')}
+    rows = {o.get('title'): i for i, o in enumerate(form.get('other') or []) if o.get('select') and o.get('visible')}
+    chains = {'enrollment': [('search.enrollment', None)]}
+    for field, title in (('active', ACTIVE_TITLE), ('job_hop', HOP_TITLE)):
+        if title in rows:chains[field] = [('search.other_item', rows[title]), ('search.item_select', None)]
+    for field, chain in chains.items():
+        try:await _click(session, page, SEARCH_PATH, chain)
+        except _Covered:continue
+        await _pause(.7, .3, 2.0)
+        found[field] = _plain(await _read(page, SEARCH_PATH, DROPDOWN_JS))
+        await session._act('key', lambda: page.keyboard.press('Escape'));await _pause(.5, .2, 1.5)
+    return {k: found[k] for k in OPTION_FIELDS if found.get(k)}
+
+
+async def read_options(session) -> dict:
+    """12-23 维护代办：打开找人页读条件选项（OPTION_FIELDS），不选任何一项、不点搜索。结束（含出错）关掉找人标签页；
+    页面级问题原样留给人看。没有沟通页标签页、只能在当前标签页打开时，读完回沟通页。"""
+    _room(session, SEARCH_NAV_NEED)
+    session._liepin_search = None  # 上一批留着接着看的列表会被这次打开覆盖
+    page_level = False
+    try:
+        page = await _goto(session, SEARCH_URL, SEARCH_PATH, tab=True)
+        return await _options(session, page)
+    except BaseException as exc:
+        page_level = liepin_jobs._page_level(exc);raise
+    finally:
+        await close_list(session, 'options_read', keep=page_level, keep_problem=True)
+        if not page_level and _tab(session) is None and _chat_tab(session) is None and _on(session.page, SEARCH_PATH):
+            await _wind_down(session, lambda: liepin_jobs._back(session))
 
 
 def _loaded(value):
@@ -1142,7 +1188,7 @@ recommend = SimpleNamespace(
     open_list=open_list, open_profile=open_profile, verify_list=verify_list, switch_job=liepin_readonly._refuse_async,
     read_cards=read_cards, close_profile=close_profile, greeting_reusable=greeting_reusable,
     job_identity=liepin_readonly._job_identity, card_fingerprint=card_fingerprint, checked_filters=liepin_readonly._refuse,
-    back_to_chat=back_to_chat, read_greetings=read_greetings, reset=reset, close_detail=close_detail,
+    read_options=read_options, back_to_chat=back_to_chat, read_greetings=read_greetings, reset=reset, close_detail=close_detail,
     # 12-13：接着看上一批列表的三个入口要登记在这里，执行器只认这份清单（12-12 漏登记，上线后一批都没接上）。
     continuable=continuable, finish=finish, continued=continued,
     # 12-13 日报：找人页单独一个标签页；批次结束切回沟通页（park），每轮开工前看一眼或关掉（tend），暂停、休息、时段结束、退出时关掉（close_list）。

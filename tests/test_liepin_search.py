@@ -25,7 +25,7 @@ WRITE_WORDS = ('立即沟通', '继续沟通', '立即开聊', '超级聊聊', '
 TARGET_JS = r'''setup(V.html,V.url);let set=[document];for(const [css,n] of V.chain){const next=[];for(const p of set)for(const e of Array.from(p.querySelectorAll(css)))if(!next.includes(e))next.push(e);set=n==null?next:(next[n]?[next[n]]:[])}
  if(set.length!==1)return {count:set.length};const e=set[0];const tr=e.closest('tr');const sel=e.closest('.ant-select');
  return {count:1,text:String(e.innerText||'').replace(/\s+/g,''),cls:e.getAttribute('class')||'',tag:e.tagName,row:tr?tr.getAttribute('class'):null,select:sel?sel.getAttribute('class'):null,
-  forbidden:!!e.closest(V.forbid)||!!e.querySelector(V.forbid)}'''
+  forbidden:!!e.closest(V.forbid)||!!e.querySelector(V.forbid),title:e.closest('.search-item')?String((e.closest('.search-item').querySelector('.search-item-title')||{}).innerText||''):''}'''
 
 
 class Ctx:
@@ -1160,3 +1160,55 @@ async def test_search_audit_records_what_the_page_actually_applied_issue75_12_22
     [(kind, kw)] = audits
     assert kind == 'search_run' and kw['conditions'] == COND and kw['applied']['city'] == [COND['city']] and kw['applied']['total'] == 128
     assert kw['not_applied'] == ['keywords']  # 替身换结果时不留关键词：页面上没有，就如实标出来
+
+
+# 12-23 现场：岗位页固定条件要能从找人页的选项里挑。只读页面上的选项文字：不选任何一项、不点搜索，年龄、性别不碰。
+ENROLLMENT, ACTIVE, HOPS = ['不限', '示例统招甲', '示例统招乙'], ['不限', '今天活跃', '3天内活跃'], ['不限', '示例跳槽甲', '示例跳槽乙']
+
+
+def option_clicks(page, info):
+    """按下拉所在行区分选项：两个 sfilter-other-select 同类名，看行标题。"""
+    select = str(info['select']);title = info['title'].strip()
+    options = ENROLLMENT if 'edu-tz-select' in select else {'活跃度': ACTIVE, '跳槽频率': HOPS}[title]
+    dd = '<div class="ant-select-dropdown">' + ''.join('<div class="ant-select-item ant-select-item-option" title="%s">%s</div>' % (o, o) for o in options) + '</div><!--/DD-->'
+    page.html = page.html.replace('<!--DROPDOWN-->', dd + '<!--DROPDOWN-->')
+
+
+def options_session(**kw):
+    s = Session(**kw);s.clicks[ls.SEARCH_URL] = option_clicks;return s
+
+
+EXPECTED = {'city': ['示例城市甲', '示例城市乙', '示例城市丙', '示例城市丁'], 'expected_city': ['示例城市甲', '示例城市乙', '示例城市丙', '示例城市丁'],
+            'enrollment': ENROLLMENT[1:], 'school': ['示例院校甲', '示例院校乙'], 'active': ACTIVE[1:], 'job_hop': HOPS[1:]}
+
+
+async def test_read_options_never_searches_or_picks_12_23():
+    s = options_session()
+    assert await ls.read_options(s) == EXPECTED and set(EXPECTED) == set(ls.OPTION_FIELDS)
+    assert s.navs == [ls.SEARCH_URL]
+    clicks = s.context.clicks
+    assert len(clicks) == 3 and all('ant-select' in c['cls'] and 'ant-select-item-option' not in c['cls'] for c in clicks)
+    assert not any('search-btn' in c['cls'] or 'sexSelectStyle' in str(c['select']) or 'age' in c['cls'] or c['forbidden'] for c in clicks) and s.context.fills == []
+    assert all(s.kinds[i + 1] == 'key' for i, k in enumerate(s.kinds) if k == 'click') and s.context.keys == ['Escape'] * 3
+    assert s.context.pages == [s.page] and liepin_chat.is_chat_page(s.page)
+
+
+async def test_read_options_keeps_going_when_one_dropdown_is_covered_12_23():
+    s = options_session();go = s.navigate
+    async def navigate(url):
+        await go(url);s.page.cover, s.page.cover_escapes = {'.edu-tz-select'}, False
+    s.navigate = navigate
+    assert await ls.read_options(s) == {k: v for k, v in EXPECTED.items() if k != 'enrollment'}
+    assert liepin_chat.is_chat_page(s.page) and len(s.context.pages) == 1
+
+
+async def test_read_options_goes_back_to_chat_without_a_chat_tab_12_23():
+    # 直接运行的代办：浏览器里没有沟通页标签页时在当前标签页打开，读完回沟通页。
+    s = options_session();s.page.url = 'https://h.liepin.com/job/showlistpage';s.page.html = fixture('jobs.html')
+    assert await ls.read_options(s) == EXPECTED and s.navs == [ls.SEARCH_URL, liepin_chat.CHAT_URL]
+
+
+async def test_read_options_leaves_the_tab_for_the_admin_on_a_page_problem_12_23():
+    s = options_session(pages={ls.SEARCH_URL: lambda: fixture('unknown_dialog.html')})
+    with pytest.raises(SourcingError) as raised:await ls.read_options(s)
+    assert raised.value.error_level == 'page' and len(s.context.pages) == 2 and liepin_chat.is_chat_page(s.page)
