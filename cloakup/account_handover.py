@@ -153,7 +153,8 @@ def refusals(manager,platform:str,*,abandon_resumes:bool=False,now:float|None=No
     if any(t.get('kind')=='platform_risk_suspect' and t.get('status')!='resolved' and (t.get('platform') or 'boss')==platform for t in db.list('attention')):
         add('risk_suspect',f'{label}页面出现过疑似风险提示的字样，待办还没关闭。请先看一眼平台账号状态并关闭该待办，再交接账号。')
     members=[m for m in manager.account_execution.members() if m.get('environment_id',BOSS_ENV)==A.environment_id]
-    if any(autopilot.risk_notice_holds_outreach(m,now) for m in members):add('risk_hold',f'{label}账号在平台风险提示后的暂停首聊期内。请等恢复期过去后再交接账号。')
+    # 12-24：登录失效、要求验证不拦交接——换新账号正是处理办法之一；真正的风险提示照旧要先过恢复期。
+    if any(autopilot.risk_notice_holds_outreach(m,now) for m in members if access.risk_record_level(m.get('platform_risk'))!='access'):add('risk_hold',f'{label}账号在平台风险提示后的暂停首聊期内。请等恢复期过去后再交接账号。')
     sending=sum(1 for c in manager.cases.list() if (c.get('platform') or 'boss')==platform for p in (c.get('candidates') or {}).values() for m in p.get('outbox') or [] if m.get('status')=='sending')
     if sending:add('sending',f'{label}还有 {sending} 条消息处于发送中。请等回执核验完成后再交接账号。',sending)
     busy=sp.busy_on(manager,platform)

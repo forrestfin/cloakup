@@ -243,7 +243,11 @@ def failure(manager, job, case, exc=None, *, block_reason=None):
         else:
             record.update(status='deferred', failures=[], chat_attempts={}, next_check_at=None,
                           reason='单条会话暂时打不开，已先放下这一条并继续其他会话；稍后只读复核')
-    if blocked and not isolatable and member:
+    # 12-24 issue #86：BOSS 登录失效、要求验证按账号异常停下（只能管理员恢复、本次运行结束），不等满 3 次，也不走“会话核验未通过”的暂停。
+    code = block_reason or (getattr(exc, 'diagnostics', None) or {}).get('reason')
+    stop = getattr(manager, 'access_problem_stop', None)
+    stopped = bool(stop and code in ('login_required', 'verification_required') and stop(job, code))
+    if blocked and not isolatable and member and not stopped:
         manager.account_execution.set_task(member['id'], member['case_ids'], 'paused',
                                            reason=f"selection_blocked:{block_reason or (record.get('diagnostics') or {}).get('reason') or 'unknown'}")
     from .logbook import log

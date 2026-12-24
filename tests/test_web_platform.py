@@ -451,24 +451,21 @@ def app_interaction_js():
 
 
 def test_login_panels_and_todos_point_to_the_right_platform_without_vnc():
-    # 12-09 终审 #1–#3：Windows 专用机没有画面（browser_url 为 null）时，等待登录面板、“登录并恢复此任务”旁、登录／校验待办都不出 6080／vnc.html，
+    # 12-09 终审 #1–#3：Windows 专用机没有画面（browser_url 为 null）时，“登录并恢复此任务”旁、登录／校验待办都不出 6080／vnc.html，
     # 改为该平台在专用机桌面上的窗口；猎聘的待办指向猎聘窗口，不指向 BOSS。
     run_js(app_interaction_js() + r'''
 const bh='专用机桌面上左侧的BOSS浏览器窗口',lh='专用机桌面上右侧的猎聘浏览器窗口';
 Object.assign(boss,{browser_url:null,browser_hint:bh});Object.assign(liepin,{browser_url:null,browser_hint:lh});
 const base={id:'r1',task_id:'tb',status:'waiting',created:1,phase:'readiness',params:{},phases:[],task_snapshot:{revision:1,config:{name:'n',scenario:'s'}}};
-const access={...base,interaction:{id:'q1',kind:'browser_access',reason:'login',prompt:'p'}};
-const panel=interaction(access),run=platformRun({...base,status:'failed',can_recover_login:true});
-for(const h of [panel,run])assert(!h.includes('6080')&&!h.includes('vnc.html')&&!h.includes('Docker'),'still noVNC/Docker: '+h);
-assert(panel.includes(bh)&&run.includes(bh),'missing BOSS desk hint');
-assert(interaction({...access,params:{platform:'liepin'}}).includes(lh),'liepin login panel not pointing to liepin window');
-assert(interaction({...access,interaction:{...access.interaction,label:'猎聘'}}).includes('<h2>等待登录 猎聘</h2>')&&panel.includes('<h2>等待登录 BOSS</h2>'),'login heading not per platform');
+const run=platformRun({...base,status:'failed',can_recover_login:true});
+for(const h of [run])assert(!h.includes('6080')&&!h.includes('vnc.html')&&!h.includes('Docker'),'still noVNC/Docker: '+h);
+assert(run.includes(bh),'missing BOSS desk hint');
 state.attention=[{id:'a2',kind:'login',platform:'liepin',title:'【猎聘】需要重新登录',detail:'d',status:'pending',created_at:1,history:[]}];
 let todo=attentionView();assert(todo.includes(lh)&&!todo.includes(bh),'liepin todo points to BOSS window');
 // Docker：有画面时给该平台自己的链接。
 Object.assign(boss,{browser_url:'http://127.0.0.1:8766/browser/boss/vnc.html'});Object.assign(liepin,{browser_url:'http://127.0.0.1:8766/browser/liepin/vnc.html'});
 todo=attentionView();assert(todo.includes('/browser/liepin/vnc.html')&&!todo.includes('/browser/boss/'),'liepin todo links BOSS view');
-const dock=interaction(access)+platformRun({...base,status:'failed',can_recover_login:true});
+const dock=platformRun({...base,status:'failed',can_recover_login:true});
 assert(dock.includes('href="http://127.0.0.1:8766/browser/boss/vnc.html"')&&!dock.includes('6080'),'docker link not the generated one');
 state.runtime='docker';state.runtime_status={browser_alive:true,task_id:'r9'};
 const envs=environmentsView()+taskControls({id:'r9',status:'running'},null);assert(!envs.includes('6080')&&envs.includes('/browser/boss/vnc.html'),'environment page still links 6080');

@@ -22,7 +22,7 @@ NUMBERS=('quota_used','quota_share','first_contacts_sent','incoming','replies_se
 ANSWERING=('sending','sent','delivery_unknown')  # 已发出或可能已发出的我方消息，算作“已回”
 AUDIT_TEXT={'resume_file_archived':'收到一份简历','candidate_opt_out':'候选人表示不考虑','consultant_handoff':'转顾问接续'}
 TODO_LIMIT,ACTIVITY_LIMIT,DETAIL_LIMIT=5,10,120
-PAUSE_KINDS=('browser_health','execution','execution_recovery','login','verification','task_not_validated')  # 会暂停任务的待办；系统暂停的原因只取这几类
+PAUSE_KINDS=('browser_health','execution','execution_recovery','login','verification','platform_risk_notice','task_not_validated')  # 会暂停任务的待办；系统暂停的原因只取这几类
 ACCOUNT_KINDS=('login','verification')  # 按执行器 run_id 记录、没有 task_id；账号只有一个执行浏览器，对每个任务都算
 
 

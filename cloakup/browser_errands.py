@@ -208,8 +208,15 @@ def _platform_hold(manager, platform):
     """11-29 审阅修复 A4（BOSS 11-28 被警告后）：BOSS 以外的平台上，有任务在平台风险提示之后管理员还没恢复过，或正因页面问题
     （登录失效、平台验证、未发送的文字、看不懂的弹窗）暂停时，浏览器代办也不碰这个平台的页面。返回给管理员看的原因，放行返回 None。
     已停止、已完成的任务不算（它们不会再恢复，否则代办永远做不了）；BOSS 的代办规则不变。"""
-    if platform == 'boss':return None
     account = getattr(manager, 'account_execution', None)
+    if platform == 'boss':
+        # 12-24 issue #86：BOSS 账号异常还没由管理员恢复时，代办也不碰页面。没有可恢复的任务时不拦（否则代办永远做不了）。
+        from .account_incident import waiting_for_admin
+        db = getattr(account, 'db', None)
+        if db is None or not waiting_for_admin(db):return None
+        from .account_execution import BOSS_ENV
+        if not any(m.get('environment_id', BOSS_ENV) == BOSS_ENV and m.get('status') not in ('stopped', 'completed') for m in account.members()):return None
+        return '没有在 BOSS 上执行：BOSS 账号异常（登录失效、要求验证或风险提示）后管理员还没有恢复任务；请先登录 BOSS 查看账号状态，在任务页点“继续”'
     if account is None or not hasattr(account, 'members'):return None
     from .account_execution import BOSS_ENV
     from .attention import risk_unacknowledged
@@ -876,6 +883,10 @@ async def run_direct(manager, job, session):
     maintenance = _maintenance({r['kind'] for r in _queue(manager.db, 'boss') if r['id'] in snapshot}) and not _cooling(manager, 'boss')  # 12-06：岗位维护不受时段限制
     if not maintenance and not window_open(manager):
         return {'status': 'succeeded', 'summary': closed_text(manager) + '，未操作网站；' + str(len(snapshot)) + ' 条代办保持排队。', 'errand_ids': []}
+    held = _platform_hold(manager, 'boss')
+    if held:
+        _wait(manager, [r for r in _queue(manager.db, 'boss') if r['id'] in snapshot], held + '；代办保持排队', actor='system')
+        return {'status': 'succeeded', 'summary': held + '，未操作网站；' + str(len(snapshot)) + ' 条代办保持排队。', 'errand_ids': []}
     if budget_exhausted(manager, session):
         # 12-18：本小时的整页跳转或页面操作不够；原因与时刻写在代办上（界面显示），本小时的到点由系统接着做。
         reason = _hold_for_budget(manager, 'boss', session)

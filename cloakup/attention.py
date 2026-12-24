@@ -78,6 +78,24 @@ RISK_NEED={'general':'请在执行浏览器查看账号状态','hard':'建议先
 RISK_HOLD={'general':'恢复后今天不再首聊，只收件和回复，明天恢复正常首聊。','hard':'恢复后今天和明天都不首聊，只收件和回复，后天恢复正常首聊。'}
 
 
+# 12-24 issue #86：BOSS 的登录失效、要求验证、一般风险提示（一次“账号异常”）恢复后低速到次日 24 点。
+INCIDENT_HOLD=('恢复后先只读核对一轮，再低速运行到次日 24 点：不首聊、收件和回复都放慢，滚动补找漏掉的来信也暂停；这期间请每天人工登录 BOSS 看一遍来信，以免回复太晚。'
+               '多个 BOSS 任务要各自点“继续”。')
+
+
+def _incident_todo(db,member,risk,idle):
+    """BOSS 登录失效、要求人工验证的待办：发生了什么、第几次、要人做什么。返回 (标题, 正文)。"""
+    from .account_incident import current
+    from .daily_report import report_timezone
+    from datetime import datetime
+    doc=current(db);at=risk.get('at') or doc.get('last_seen_at') or time.time();count=doc.get('count') or 0
+    when=datetime.fromtimestamp(at,report_timezone()).strftime('%m-%d %H:%M')
+    what='BOSS '+str(risk.get('text') or '登录失效')+'（'+when+('，第 '+str(count)+' 次账号异常' if count else '')+'）'
+    return ('BOSS 账号异常，任务已停止' if not idle else 'BOSS 账号异常（当时任务没有在运行）',
+            what+('。系统已立即暂停 BOSS 任务并结束本次执行' if not idle else '，当时这个任务没有在运行。系统已停止当时的浏览器操作，任务保持原状态')+'，不会自动恢复；可能是平台踢下线，也可能只是登录过期，系统分不出来。'
+            '需要：'+_cooldown_note(db,risk)+browser_control()+'登录 BOSS，查看账号状态和平台通知，再到任务页点“继续”；'+INCIDENT_HOLD+'任务恢复运行后此待办自动关闭。')
+
+
 def _cooldown_note(db,risk,platform='boss'):
     """11-28 警告后降强度：硬风控待办写明冷静期到哪天结束（期间任何启动／恢复都被拒绝）；一般风控没有冷静期。
     11-29 Fix round 2：冷静期按账号算（access.cooldown_end：账号级记录和各任务成员记录里最晚的一个），后来的硬风控顺延后待办跟着写新日期；
@@ -330,19 +348,28 @@ class AttentionStore:
             last=(member.get('history') or [{}])[-1]
             if member.get('status')!='paused' or last.get('reason')!='platform_risk_notice':continue
             risk=member.get('platform_risk') or {};notice=risk.get('text') or '风险提示';level=risk_record_level(risk)
+            boss_low=level!='hard' and _env_platform(member)=='boss'
+            if level=='access':
+                title,detail=_incident_todo(self.db,member,risk,False)
+                add('platform_risk:'+member['id']+':'+str(last.get('at')),'platform_risk_notice',title,detail,
+                    task_id=member['id'],notice=notice,level=level,job_label='、'.join(filter(None,(case_labels.get(cid,'') for cid in member.get('case_ids',[])))));continue
             add('platform_risk:'+member['id']+':'+str(last.get('at')),'platform_risk_notice','平台出现风险提示，任务已停止',
                 'BOSS 页面出现“'+notice+'”提示'+RISK_KIND[level]+'。系统已立即暂停任务并停止本次执行，没有等提示消失后继续，也不会自动重启。'
-                '需要：'+_cooldown_note(self.db,risk,_env_platform(member))+RISK_NEED[level]+'，确认可以继续后手动恢复任务；'+RISK_HOLD[level]+'任务恢复运行后此待办自动关闭。',
+                '需要：'+_cooldown_note(self.db,risk,_env_platform(member))+RISK_NEED[level]+'，确认可以继续后手动恢复任务；'+(INCIDENT_HOLD if boss_low else RISK_HOLD[level])+'任务恢复运行后此待办自动关闭。',
                 task_id=member['id'],notice=notice,level=level,job_label='、'.join(filter(None,(case_labels.get(cid,'') for cid in member.get('case_ids',[])))))
         # 11-28 终审：风险提示出现时这个任务没有在运行（管理员暂停、待机）：状态没改，只记下提示（platform_risk.idle）。管理员恢复任务后自动解除。
         for member in members:
             risk=member.get('platform_risk') or {}
             if not risk.get('idle') or member.get('status') in ('stopped','completed') or (member.get('history') or [{}])[-1].get('reason')=='platform_risk_notice':continue
             if any(h.get('status')=='running' and h.get('at',0)>risk.get('at',0) for h in member.get('history') or []):continue
-            notice=risk.get('text') or '风险提示';level=risk_record_level(risk)
+            notice=risk.get('text') or '风险提示';level=risk_record_level(risk);boss_low=level!='hard' and _env_platform(member)=='boss'
+            if level=='access':
+                title,detail=_incident_todo(self.db,member,risk,True)
+                add('platform_risk_idle:'+member['id']+':'+str(risk.get('at')),'platform_risk_notice',title,detail,
+                    task_id=member['id'],notice=notice,level=level,job_label='、'.join(filter(None,(case_labels.get(cid,'') for cid in member.get('case_ids',[])))));continue
             add('platform_risk_idle:'+member['id']+':'+str(risk.get('at')),'platform_risk_notice','平台出现风险提示，已记录',
                 'BOSS 页面出现“'+notice+'”提示'+RISK_KIND[level]+'，当时这个任务没有在运行。系统已记下这次提示并停止了当时的浏览器操作，任务保持原状态，不会自动恢复。'
-                '需要：'+_cooldown_note(self.db,risk,_env_platform(member))+RISK_NEED[level]+'，确认可以继续后再恢复任务；'+RISK_HOLD[level]+'任务恢复运行后此待办自动关闭。',
+                '需要：'+_cooldown_note(self.db,risk,_env_platform(member))+RISK_NEED[level]+'，确认可以继续后再恢复任务；'+(INCIDENT_HOLD if boss_low else RISK_HOLD[level])+'任务恢复运行后此待办自动关闭。',
                 task_id=member['id'],notice=notice,level=level,job_label='、'.join(filter(None,(case_labels.get(cid,'') for cid in member.get('case_ids',[])))))
         # 11-29 Fix round 2：硬风控出现时没有可恢复的任务（都已停止／完成，或还没有任务）：成员记录上没处可记，上面两类待办都不会有，
         # 但账号级冷静期照记、启动照拒。账号在冷静期内而没有任务级风险待办时出一条账号级待办；冷静期结束（或有了任务级待办）后自动关闭。
@@ -392,9 +419,8 @@ class AttentionStore:
         for r in runs:
             key=r.get('task_id') or (r.get('mode','')+str(r.get('params',{}).get('case_id','')))
             q=r.get('interaction') or {}
-            if q.get('kind') in ('browser_access','browser_capacity'):
-                reason=q.get('reason','capacity')
-                add('access:'+r['id']+':'+reason,reason,'需要重新登录' if reason=='login' else '浏览器需要处理',q.get('prompt',''),run_id=r['id'])
+            if q.get('kind')=='browser_capacity':
+                add('access:'+r['id']+':capacity','capacity','浏览器需要处理',q.get('prompt',''),run_id=r['id'])
             elif q.get('kind') in ('reply','confirm'):
                 add('operator:'+r['id']+':'+str(q.get('id','current')),'operator','任务需要管理员处理',q.get('prompt','请打开关联任务补充信息或确认操作'),run_id=r['id'])
             elif r.get('status')=='failed' and r.get('params',{}).get('case_id') in active_cases and r.get('mode') in ('boss_contact','boss_recommend') and any(t in (r.get('error') or '') for t in ('未进行联系','请选择该候选人当前有效的首聊草稿')):

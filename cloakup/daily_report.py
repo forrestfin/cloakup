@@ -144,7 +144,7 @@ EVENT_RULES = [
     ('capacity', 'auto_recovered', ('kind', 'browser_ready')),
     ('greeting', 'outreach_held', ('msg', '仅暂停本岗位新增开聊')),
     ('greeting_unwritten', 'retry', ('msg', '首聊话术未能写入 BOSS')),
-    ('login', 'manual', ('kind', 'access_required')),
+    ('login', 'manual', ('kind', 'access_required')),  # 12-24 起不再产生（运行里不再原地等登录），留着认当天更新前的事件
     ('login', 'auto_recovered', ('kind', 'access_restored')),
     ('verification', 'manual', ('msg', '平台要求验证')),
     ('draft', 'manual', ('msg', '发现未发送的草稿')),
@@ -184,12 +184,17 @@ EVENT_RULES = [
     ('browser_errand', 'manual', ('msg', '条必须项草稿，请在岗位页核对后保存')),
     # 11-29 Fix round 2：排队的运行轮到时被账号级闸拦下（workbench._execute）。
     ('platform_risk', 'waiting', ('msg', '这次运行没有开始：没有在 BOSS 上执行：平台反自动化类警告后的冷静期')),
+    ('platform_risk', 'waiting', ('msg', '这次运行没有开始：没有在 BOSS 上执行：BOSS 账号 7 天内第二次出现账号异常')),
     ('executor_rest', 'waiting', ('msg', '这次运行没有开始：没有在 BOSS 上执行：执行器休息中')),
     # 11-29 猎聘第 2 批 Task 9：猎聘的同类事件（workbench 按平台显示名写）。
     ('platform_risk', 'waiting', ('msg', '这次运行没有开始：没有在 猎聘 上执行：平台反自动化类警告后的冷静期')),
     ('executor_rest', 'waiting', ('msg', '这次运行没有开始：没有在 猎聘 上执行：执行器休息中')),
     ('platform_risk', 'manual', ('msg', '当时没有在运行的任务')),
     ('platform_risk', 'stopped', ('msg', '平台出现风险提示')),
+    # 12-24 issue #86：BOSS 登录失效、要求验证按账号异常停下，管理员恢复后低速到次日 24 点。
+    ('platform_risk', 'stopped', ('msg', 'BOSS 账号异常：')),
+    ('platform_risk', 'auto_recovered', ('msg', 'BOSS 账号恢复后第一轮只读核对正常')),
+    ('platform_risk', 'outreach_held', ('msg', '管理员已在 BOSS 账号异常后恢复任务')),
     ('platform_risk', 'outreach_held', ('msg', '平台风险提示后恢复任务：今天不再首聊')),
     ('platform_risk', 'outreach_held', ('msg', '平台风险提示后恢复任务：这是反自动化类警告')),
     # 12-03 管理员破例（autopilot.RISK_HOLD_WAIVED_MESSAGE）：反自动化类警告后的第二个不首聊日提前结束。

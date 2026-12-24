@@ -15,7 +15,7 @@ import re
 import time
 
 from .autonomy import day_key, intent_labels, local_brief, next_step, compose_reply, trace_hash
-from .access import risk_record_level, state_risk
+from .access import ACCESS_NOTICES, access_notice, risk_level, risk_record_level, state_risk
 from .account_handover import handed_over, predates, unsettled
 from .llm import LLM
 from .pacing import jitter, lognormal, stable_fraction
@@ -24,7 +24,7 @@ from .sourcing import TERMINAL, page_level
 from .sourcing_platform import (ChatSelectionUnavailable, GreetingVerificationError, ObservationUnavailable, PlatformRiskNotice, ProfileChanged,
                                 SendAborted, SourcingError, adapter_for, adapter_of)
 from .account_execution import ACTION_HEADROOM, NAVIGATE_HEADROOM, ActionBudgetExhausted, _env_kw, poll_seconds
-from . import job_members, job_quota, outreach_level
+from . import account_incident, job_members, job_quota, outreach_level
 from .job_quota import attempted_on
 from .task_policy import effective_task
 
@@ -2456,6 +2456,7 @@ def outreach_day_facts(manager,platform,day):
     members=[m for m in manager.account_execution.members() if m.get('environment_id',BOSS_ENV)==A.environment_id]
     pauses=[h for m in members for h in m.get('history') or [] if h.get('actor')=='system' and h.get('status')=='paused']
     risk=(any(since(r.get('at')) or since(r.get('upgraded_at')) for r in [*((m.get('platform_risk') or {}) for m in members),doc(COOLDOWN_KIND,platform)])
+          or platform=='boss' and any(since(account_incident.current(db).get(k)) for k in ('at','last_seen_at'))  # 12-24：账号异常以账号记录为准，任务记录没了也算
           or any(h.get('reason')=='platform_risk_notice' and since(h.get('at')) for h in pauses) or str(doc('platform_risk_suspect',A.state_key).get('day') or '')>=day)
     prev=doc(outreach_level.KIND,platform).get('last_evaluated_day') or '';sent=unknown=prev_unknown=0
     for case in manager.cases.list():
@@ -2547,6 +2548,14 @@ async def read_platform_quota(manager,session,now=None):
     db.put(QUOTA_KIND,P.platform,doc)
     log('state',type='platform_quota',platform=P.platform,actor='executor',reason='zero_recheck' if zeros else 'daily_read',found=isinstance(quota,dict),remaining=doc['remaining'],zero_reads=doc.get('zero_reads'),recheck_at=doc.get('recheck_at'))
     return doc
+
+
+def _raise_access_problem(manager,P,problem):
+    """12-24 issue #86：BOSS 只读检查看到登录失效或要求验证（且这个环境登录成功过）：按账号异常处理，抛出 PlatformRiskNotice，由调用方停下任务。
+    其他原因、别的平台、从没登录过的环境什么都不做，照原来的页面问题处理。"""
+    if P.platform!='boss' or problem not in ACCESS_NOTICES.values():return
+    db=getattr(getattr(manager,'account_execution',None),'db',None)
+    if db is not None and account_incident.ever_logged_in(db):raise PlatformRiskNotice(access_notice(problem))
 
 
 async def check_page_health(session):
@@ -2764,6 +2773,7 @@ async def heal_paused_tasks(manager,job,session):
             problem=None if state.get('healthy') and not state.get('has_draft') else state.get('reason') or 'unhealthy'
             if state.get('has_draft'):problem='draft_present'
             if problem is None:problem=await _chat_guard(session)
+            _raise_access_problem(manager,P,problem)
         except asyncio.CancelledError:raise
         except PlatformRiskNotice as exc:
             # 自愈时看到平台风险提示：改为风险提示暂停（不再是 page_blocked），提示消失后也不由系统恢复；本次运行随之结束。
@@ -2916,7 +2926,9 @@ async def recheck_page_problem_pauses(manager,job,session):
         for member in healable:counts[member['id']]['checks']+=1
         save(member_checks=counts,checks=max(c['checks'] for c in counts.values()),day_checks=doc.get('day_checks',0)+1,last_at=now)
         log('state',type='page_problem_check',step='check',check=doc['checks'],day_checks=doc['day_checks'],task_ids=ids)
-        try:problem=await _chat_guard(session)
+        try:
+            problem=await _chat_guard(session)
+            _raise_access_problem(manager,P,problem)
         except asyncio.CancelledError:raise
         except PlatformRiskNotice as exc:
             # 改为风险提示暂停（之后不由系统恢复）。用的运行记录上已有风险提示时 platform_risk_stop 会直接返回：剩下的页面问题暂停这里补上。
@@ -2924,7 +2936,7 @@ async def recheck_page_problem_pauses(manager,job,session):
             if stop and job is not None:stop(job,exc.notice)
             for member in mine():
                 if not page_problem(member):continue
-                member['platform_risk']={'text':exc.notice,'at':time.time(),'run_id':(job or {}).get('id')};db.put('account_task',member['id'],member)
+                member['platform_risk']={'text':exc.notice,'at':time.time(),'run_id':(job or {}).get('id'),'level':risk_level(exc.notice)};db.put('account_task',member['id'],member)
                 account.set_task(member['id'],member['case_ids'],'paused',actor='system',reason='platform_risk_notice')
             log('state',type='page_problem_check',step='risk_notice',task_ids=ids,actor='system',reason='platform_risk_notice',notice=exc.notice)
             raise PlatformRiskNotice(exc.notice) from None
@@ -2981,7 +2993,8 @@ def _risk_stop(manager,job,notice,source=None):
 
 
 # 平台风险提示后管理员恢复任务、本轮不首聊时的事件（按级别）；文字同步 daily_report.EVENT_RULES。
-RISK_HOLD_MESSAGES={'general':'管理员已在平台风险提示后恢复任务：今天不再首聊，只收件和回复，明天恢复正常首聊',
+RISK_HOLD_MESSAGES={'access':'管理员已在 BOSS 账号异常后恢复任务：今天不再首聊，只收件和回复',
+    'general':'管理员已在平台风险提示后恢复任务：今天不再首聊，只收件和回复，明天恢复正常首聊',
     'hard':'管理员已在平台风险提示后恢复任务：这是反自动化类警告，今天和明天都不首聊，只收件和回复，后天恢复正常首聊'}
 RISK_HOLD_WAIVED_MESSAGE='管理员对今天破例：反自动化类警告后的第二个不首聊日提前结束，今天恢复首聊，额度和节奏照常；再出现风险提示仍立即停止'
 
@@ -3309,11 +3322,15 @@ async def run_account_executor(manager,job,session):
         # 11-29 猎聘第 2 批 Task 8：当天第一轮读一次平台额度（整页跳转余量够时；BOSS 没有额度读取，不做）。本批只记录。
         await read_platform_quota(manager,session)
         # 每轮开始前对当前 BOSS 页做一次只读健康检查；卡在加载等情况先自愈，掉登录、验证交给后续读取按原流程处理。没有页面自愈的平台不做。
-        if P.self_heal:await check_page_health(session)
+        if P.self_heal:
+            health=await check_page_health(session)
+            try:_raise_access_problem(manager,P,health.get('reason') if isinstance(health,dict) else None)
+            except PlatformRiskNotice as exc:_risk_stop(manager,job,exc.notice)
         # 安全点：其他任务在运行时，系统因页面打不开而暂停的任务同样按间隔自愈、恢复（规则与待机时相同）。
         await heal_paused_tasks_safely(manager,job,session)
         # 11-28 第三批 A：本轮列表只读一次、各岗位要滚出来的会话合并成一张清单滚一遍；本轮结束即作废。
         P.chat.begin_list_round(session,cycle,_round_reveal_targets(manager,job,ids,sync_due,env))
+        round_started=time.time();round_read=False
         inbox_waiting=False   # 12-03 回复优先：本轮有岗位的收件因页面操作预算暂缓时，本轮不开首聊批次
         # Paused memberships perform no browser operations, including reads.
         for cid in ids:
@@ -3350,7 +3367,7 @@ async def run_account_executor(manager,job,session):
                 # 不再因为“没打开过会话”判失败、第 3 次暂停整个任务。有具体待核会话时照旧要实际核验证据（目标缺失由 sync_and_follow 自己抛出）。
                 if recovery and count<1 and (recovery.get('failures') or [])[:1]:
                     raise ChatSelectionUnavailable('恢复后仍缺少实际会话核验证据',stage='recover_verify',reason='target_unverified')
-                selection_recovered(manager,job,cid)
+                selection_recovered(manager,job,cid);round_read=True
                 if first:
                     job['restart_readonly']=[k for k in job['restart_readonly'] if k!=cid];job['restart_readonly_tried']=[k for k in job.get('restart_readonly_tried') or [] if k!=cid];restart_pass=True
                     job['inbox_after_restart']={**(job.get('inbox_after_restart') or {}),cid:time.time()+INBOX_AFTER_RESTART_HOLD};job.pop('inbox_after_restart_noted',None);manager.persist(job)
@@ -3436,6 +3453,8 @@ async def run_account_executor(manager,job,session):
                 manager.event(job,'step','岗位读取待下轮核验：'+str(exc))
         job['params']['read_only']=False
         P.chat.end_list_round(session)
+        # 12-24 issue #86：管理员恢复后的第一轮正常做完，这次账号异常才算结束，从这时起低速到次日 24 点。
+        if round_read and hasattr(manager,'incident_round_done'):manager.incident_round_done(P.platform,round_started)
         # 还有没打开的简历接收申请时，先回到收件，本轮不新增开聊。只读接入的平台不同意接收、不首聊、不排开聊批次。
         if not (P.writes_enabled and P.outreach_enabled):pass  # 12-01 3a 设计 5.1：可写不等于可首聊
         elif job.get('inbound_resume_cases'):
