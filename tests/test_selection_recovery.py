@@ -902,7 +902,7 @@ async def test_heal_safely_skips_the_page_heal_without_budget_headroom(monkeypat
     monkeypatch.setattr(ap,'heal_paused_tasks',heal);monkeypatch.setattr(ap,'recheck_page_problem_pauses',recheck)
     manager=NS(account_execution=NS(action_budget=lambda now=None:{'exhausted':None},budget_headroom=lambda need:asked.append(need) or False))
     await ap.heal_paused_tasks_safely(manager,{'id':'run'},NS())
-    assert calls==['recheck'] and asked==[ACTION_HEADROOM]
+    assert calls==['recheck'] and set(asked)=={ACTION_HEADROOM}  # 12-24：页面空白暂停的复查也会刷新，同样先看预算
 
 
 async def test_draft_pause_is_not_checked_while_an_executor_drives_the_page_for_another_task(tmp_path,monkeypatch):

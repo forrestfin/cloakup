@@ -158,7 +158,7 @@ async def open_list(session, case):
     session._boss_recommend_detail = None
     session._boss_recommend_list = None
     await session.navigate(RECOMMEND_URL)
-    # 推荐页偶尔卡在“加载中，请稍候”（11-24 13:35）：先做页面健康检查，逐级自愈（刷新 → 重置标签页）。
+    # 推荐页偶尔卡在“加载中，请稍候”（11-24 13:35）：先做页面健康检查；空白的只刷新 1 次，仍不行按页面级问题暂停任务（12-24）。
     # 仍不可用时报开聊入口问题，上层只暂缓开聊；掉登录、平台验证仍按页面级问题停止。
     from . import page_health
     state = await page_health.heal(session, 'recommend')
@@ -166,6 +166,7 @@ async def open_list(session, case):
         raise SourcingError('BOSS 已显示登录表单，请在专用窗口重新登录后继续；未执行联系',error_level='page',error_code='login_required')
     if state.get('reason') == 'verification_required':
         raise SourcingError('平台出现校验，自动沟通已停止',error_level='page',error_code='verification_required')
+    page_health.raise_if_blank(state, 'recommend')  # 12-24 issue #86：推荐页空白也暂停整个任务
     if not state.get('healthy'):
         raise SourcingError('推荐牛人页多次刷新和重置后仍未正常加载（' + str(state.get('cause') or state.get('reason')) + '）')
     await _click(session, '推荐', tag='li', frame=RECOMMEND_FRAME)

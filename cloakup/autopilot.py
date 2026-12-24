@@ -2611,12 +2611,14 @@ async def check_page_health(session):
     from . import page_health
     kind=page_health.kind_of(getattr(page,'url',''))
     if not kind:return None
-    try:return await page_health.heal(session,kind)
+    try:state=await page_health.heal(session,kind)
     except (asyncio.CancelledError,PlatformRiskNotice):raise
     except Exception as exc:
         from .logbook import log
         log('state',type='page_health',kind=kind,step='check_failed',reason=type(exc).__name__)
         return None
+    page_health.raise_if_blank(state,kind)  # 12-24 issue #86：刷新 1 次仍空白，暂停整个 BOSS 任务
+    return state
 
 
 async def _chat_guard(session):
@@ -2721,12 +2723,12 @@ async def heal_paused_tasks_safely(manager,job,session):
     """执行器每轮都会调自动恢复：这里的任何意外只记日志，不能让执行器整个停掉（取消照常向上传）。
     11-28 第二批 B：同一安全点再只读检查登录、验证、草稿类暂停是否已由管理员处理好；两边各自容错。"""
     budget=getattr(getattr(manager,'account_execution',None),'action_budget',None);P=adapter_of(session);env=P.environment_id
-    for kind,check in (('page_recovery',heal_paused_tasks),('page_problem_check',recheck_page_problem_pauses)):
+    for kind,check in (('page_recovery',heal_paused_tasks),('page_blank_check',recheck_blank_pause),('page_problem_check',recheck_page_problem_pauses)):
         # 11-29 猎聘第 2 批：没有页面自愈的平台（self_heal=False）不刷新、不重开标签页、不请恢复顾问；页面问题暂停的只读检查照常。
-        if kind=='page_recovery' and not P.self_heal:continue
+        if kind!='page_problem_check' and not P.self_heal:continue
         # 11-28 第二批 D：页面自愈会刷新、重开标签页，预算用完时这一轮不做（不耗自愈次数）；只读的页面问题检查照常。
         # 11-28 二批终审：剩下的不到 ACTION_HEADROOM 次也不做，免得刷新、重开标签页做到一半被拦。
-        if kind=='page_recovery' and (budget and budget(**_env_kw(env))['exhausted'] or not _page_room(manager,env)):continue
+        if kind!='page_problem_check' and (budget and budget(**_env_kw(env))['exhausted'] or not _page_room(manager,env)):continue
         try:await check(manager,job,session)
         except (asyncio.CancelledError,PlatformRiskNotice):raise
         except Exception as exc:log('state',type=kind,step='error',run_id=(job or {}).get('id'),error_type=type(exc).__name__,error=str(exc)[:200])
@@ -2762,6 +2764,7 @@ async def heal_paused_tasks(manager,job,session):
         try:health=db.get('page_health',key)
         except FileNotFoundError:health=None
         # 刚暂停时页面自愈刚用尽，先隔一个间隔再试；记下暂停前页面检查的结论和已做过的步骤。
+        if (health or {}).get('blank') and page_stuck(health,paused_at):_mark_blank(db,members,job);return None
         doc={'id':key,'task_ids':ids,'paused_at':paused_at,'attempts':0,'next_at':paused_at+_page_retry_delay(0),
              'page_stuck':page_stuck(health,paused_at),'steps':list((health or {}).get('steps') or []),**daily}
         save()
@@ -2817,6 +2820,7 @@ async def heal_paused_tasks(manager,job,session):
         try:
             # 11-28 第四批 A 修正轮 1：同一次暂停最多请一次恢复顾问（这里约每 10 分钟重试一次，不能把每天 6 次用光）。
             state=await page_health.heal(session,'chat',force=True,advisor_key='pause:'+str(paused_at))
+            if state.get('blank'):_mark_blank(db,members,job);return state
             problem=None if state.get('healthy') and not state.get('has_draft') else state.get('reason') or 'unhealthy'
             if state.get('has_draft'):problem='draft_present'
             if problem is None:problem=await _chat_guard(session)
@@ -2856,6 +2860,100 @@ async def heal_paused_tasks(manager,job,session):
             announce('resume_failed','沟通页已恢复正常，但任务未能自动恢复（'+'；'.join(failed.values())+'）；'
                      +('系统会在下次检查时再试（已试 '+str(doc['attempts'])+'/'+str(PAGE_MAX_ATTEMPTS)+' 次），也可在任务页手动恢复' if retrying else '已停止自动重试，请管理员在任务页手动恢复'))
         return state
+
+
+# 12-24 issue #86（设计 4.6）：BOSS 页面空白暂停后隔这么久再看一次；每天由系统这样恢复最多 1 次。只能更严。
+BLANK_RECHECK_SECONDS=7200
+BLANK_DAILY_RESUMES=1
+BLANK_CAPS={'resumes':'今天已因页面空白自动恢复过 '+str(BLANK_DAILY_RESUMES)+' 次','refreshes':'今天因页面空白刷新已满上限','still_blank':'约 2 小时后再看仍不正常'}
+
+
+def _mark_blank(db,members,job):
+    """会话核验中途发现页面空白的暂停，同样按“2 小时后再看一次”处理（recheck_blank_pause），不再约 10 分钟自愈一次。"""
+    for m in members:db.put('account_task',m['id'],{**m,'page_pause':{'reason':'page_blank','at':m['history'][-1]['at'],'run_id':(job or {}).get('id')}})
+
+
+async def recheck_blank_pause(manager,job,session):
+    """BOSS 页面空白暂停的任务：约 2 小时后（执行时段内）再看一次出问题的那一页，最多刷新 1 次；正常就由系统恢复，仍不正常不再试、等管理员。
+    今天已这样恢复过、或刷新次数用完的不再看。看到登录页、要求验证改按账号异常处理。记录在 page_blank/boss。"""
+    from .selection_recovery import blank_paused
+    from .task_policy import boss_window_status as window_status
+    from . import page_health
+    account=manager.account_execution;db=getattr(account,'db',None);P=adapter_of(session)
+    if db is None or P.platform!='boss':return None
+    from .account_execution import BOSS_ENV
+    def mine():return [m for m in account.members() if m.get('environment_id',BOSS_ENV)==BOSS_ENV and blank_paused(m)]
+    members=mine()
+    if not members:return None
+    doc=page_health.blank_doc(db);now=time.time();paused_at=max(m['history'][-1]['at'] for m in members)
+    def save(**fields):
+        doc.update(updated_at=time.time(),**fields);db.put(page_health.BLANK,'boss',doc)
+    def stop(why):
+        save(result='stopped',why=why,next_at=None);name=page_health.NAMES[doc.get('kind') or 'chat']
+        log('state',type='page_blank',step='stopped',platform='boss',task_ids=sorted(m['id'] for m in members),actor='system',reason=why)
+        manager.event(job,'step','BOSS '+name+'空白暂停已停止自动检查：'+(BLANK_CAPS.get(why) or why)+'；任务保持暂停，请管理员在执行浏览器查看页面和账号状态后，在任务页点继续')
+        return None
+    if doc.get('paused_at')!=paused_at:
+        save(paused_at=paused_at,result='waiting',why=None,next_at=paused_at+min(max(BLANK_RECHECK_SECONDS,jitter(BLANK_RECHECK_SECONDS)),BLANK_RECHECK_SECONDS*1.25))
+        if doc.get('resumes',0)>=BLANK_DAILY_RESUMES:return stop('resumes')
+        if doc.get('refreshes',0)>=page_health.BLANK_REFRESH_DAILY:return stop('refreshes')
+        return None
+    if doc.get('result')!='waiting' or now<(doc.get('next_at') or 0):return None
+    def allowed(member):
+        try:schedule=db.get('task',member['id'])['config'].get('schedule')
+        except (FileNotFoundError,KeyError):schedule=None
+        return window_status(schedule if schedule else {'enabled':False},time.time())['allowed']
+    ready=[m for m in members if allowed(m)]
+    if not ready:return None
+    blocker=getattr(manager,'resume_blocker',None);blocked=next(filter(None,(blocker(m['id']) for m in ready)),None) if blocker else None
+    if blocked:
+        # 恢复会被拒绝（例如代码更新后还在自动验收）：不碰页面，过一会儿再看。
+        if doc.get('blocked')!=str(blocked):save(blocked=str(blocked)[:200])
+        save(next_at=now+jitter(600));return None
+    lock=getattr(manager,'_browser_diagnostic_lock',None)
+    if lock is None:lock=manager._browser_diagnostic_lock=asyncio.Lock()
+    preflight=getattr(manager,'preflight_task',None)
+    if lock.locked() or (preflight is not None and not preflight.done()):return None
+    async with lock:
+        kind=doc.get('kind') or 'chat';save(result='checking',blocked=None,checked_at=now)
+        log('state',type='page_blank',step='recheck',platform='boss',page=kind,task_ids=sorted(m['id'] for m in ready),actor='system',reason='two_hours_later')
+        try:
+            problem=await _look_again(manager,P,session,kind)
+        except PlatformRiskNotice as exc:_risk_stop(manager,job,exc.notice)
+        except asyncio.CancelledError:save(result='waiting');raise
+        except ActionBudgetExhausted as exc:
+            doc.update(page_health.blank_doc(db));save(result='waiting',next_at=exc.next_at);return None
+        except Exception as exc:problem='检查没有完成（'+type(exc).__name__+'）'
+        fresh=page_health.blank_doc(db);doc.update(refreshes=fresh.get('refreshes',0),day=fresh['day'])  # heal 里记过刷新次数
+        if problem:return stop(problem)
+        still={m['id'] for m in mine()};resumed=[];failed=[]
+        for member in ready:
+            if member['id'] not in still or not allowed(member):continue
+            try:await manager.start_account_task(member['id'],actor='system',reason='page_recovered');resumed.append(member['id'])
+            except asyncio.CancelledError:raise
+            except Exception as exc:failed.append(str(exc)[:200] if isinstance(exc,ValueError) else type(exc).__name__)
+        if resumed:
+            save(result='resumed',resumes=doc.get('resumes',0)+1,next_at=None)
+            log('state',type='page_blank',step='resumed',platform='boss',task_ids=resumed,actor='system',reason='page_recovered')
+            manager.event(job,'step','BOSS '+page_health.NAMES[kind]+'已恢复正常，系统已自动恢复任务；先只读核对，没有发送任何消息')
+        elif failed:return stop('页面已正常，但恢复任务被拒绝（'+'；'.join(failed)+'）')
+        else:save(result='waiting',next_at=time.time()+jitter(600))
+    return doc
+
+
+async def _look_again(manager,P,session,kind):
+    """再看一次空白的那一页（最多刷新 1 次），推荐页看完回到沟通页。返回没恢复的原因，正常返回 None。"""
+    from . import page_health
+    from .selection_recovery import PAGE_PROBLEMS
+    if page_health.kind_of(getattr(session.page,'url',''))!=kind:await session.navigate(page_health.PAGES[kind][0])
+    state=await page_health.heal(session,kind,force=True,advisor=False)
+    _raise_access_problem(manager,P,state.get('reason'))
+    if state.get('has_draft'):return PAGE_PROBLEMS['draft_present']
+    if not state.get('healthy'):return PAGE_PROBLEMS.get(state.get('reason')) or 'still_blank'
+    if kind!='chat':
+        await session.navigate(page_health.CHAT_URL);await page_health._settle(session,'chat')
+    problem=await _chat_guard(session);_raise_access_problem(manager,P,problem)
+    return (PAGE_PROBLEMS.get(problem) or '沟通页读不出来') if problem else None
 
 
 # 11-29 审阅修复 A1a：暂停期间的只读检查看到看不懂的弹窗后的事件（发生了什么、做了什么、要不要人处理）。

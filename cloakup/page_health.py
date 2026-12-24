@@ -9,6 +9,8 @@
   先打开另一个 BOSS 页面，再原生点击左侧菜单里可见、唯一、未被遮挡的那一项。
 - 固定招数用尽后交给恢复顾问（page_advisor，11-28 第四批 A）：模型只看页面结构快照，在只读导航动作里选一步，程序核对后执行、复查；有上限。
 - 绝不在有草稿、掉登录、平台验证时刷新；全程不点击业务控件、不发送。
+- 12-24 issue #86：BOSS 页面空白（一直加载中、内容出不来）只刷新 1 次、每天合计最多 3 次，不再重开标签页、从菜单进入或请顾问；仍空白就暂停任务
+  （12-23 推荐页先空白、反复刷新重开，33 分钟后登录失效）。下面的逐级自愈只用于其他原因（不在该页、读不到）。
 - 全部失败后进入冷却，期间不再反复刷新；结果写入 state 日志和 page_health 记录，供管理员待办使用。
 """
 from __future__ import annotations
@@ -27,6 +29,9 @@ CHAT_URL = 'https://www.zhipin.com/web/chat/index'
 RECOMMEND_URL = 'https://www.zhipin.com/web/chat/recommend'
 PAGES = {'chat': (CHAT_URL, '/web/chat/index'), 'recommend': (RECOMMEND_URL, '/web/chat/recommend')}
 RELOAD_ATTEMPTS = 2
+BLANK_REASONS = ('loading_stuck', 'content_missing')   # 页面空白
+BLANK_REFRESH_DAILY = 3   # 因页面空白刷新，每天合计最多几次
+BLANK = 'page_blank'      # 页面空白的当天次数与暂停后的复查（库里 page_blank/boss）
 SETTLE_READS = 8          # 刷新后最多读几次等页面画好（每次间隔约 1.5 秒）
 COOLDOWN_SECONDS = 600    # 全部自愈失败后，这段时间内不再刷新重置
 
@@ -225,7 +230,7 @@ def _record(session, kind, state, step):
         db.put('page_health', key, {'id': key, 'kind': kind, 'step': step, 'healthy': state['healthy'],
                                        'reason': state.get('reason'), 'needs_admin': state.get('needs_admin', False),
                                        'exhausted': state.get('exhausted', False), 'screenshot': state.get('screenshot'),
-                                       'cause': state.get('cause'), 'steps': state.get('steps', []), 'advisor': state.get('advisor'),
+                                       'cause': state.get('cause'), 'blank': state.get('blank', False), 'steps': state.get('steps', []), 'advisor': state.get('advisor'),
                                        'at': time.time()})
     except Exception:
         pass
@@ -244,6 +249,57 @@ async def _screenshot(session):
         return str(path)
     except Exception:
         return None
+
+
+def blank_doc(db):
+    """页面空白的记录，刷新和自动恢复次数只算今天的。"""
+    from .autonomy import day_key
+    try:
+        doc = db.get(BLANK, 'boss')
+    except (FileNotFoundError, KeyError):
+        doc = {}
+    return doc if doc.get('day') == day_key() else {**doc, 'id': 'boss', 'day': day_key(), 'refreshes': 0, 'resumes': 0}
+
+
+def raise_if_blank(state, kind):
+    """页面空白且刷新后仍不行：按页面级问题抛出，暂停整个 BOSS 任务（含收件和回复）。"""
+    from .sourcing import SourcingError
+    if isinstance(state, dict) and state.get('blank'):
+        raise SourcingError('BOSS ' + NAMES[kind] + REASON_TEXT[state['cause']] + '，' + (done_steps(state.get('steps')) or '今天因页面空白刷新已满 ' + str(BLANK_REFRESH_DAILY) + ' 次，没有再刷新')
+                            + '，仍不正常；任务先停下，没有发送任何消息', error_level='page', error_code='page_blank')
+
+
+async def _heal_blank(session, kind, state):
+    db = getattr(getattr(session, 'manager', None), 'db', None)
+    cause = state['reason']
+    steps = []
+    doc = blank_doc(db) if db is not None else {}
+    if doc.get('refreshes', 0) < BLANK_REFRESH_DAILY:
+        if db is not None:
+            db.put(BLANK, 'boss', {**doc, 'refreshes': doc['refreshes'] + 1})
+        log('state', type='page_health', kind=kind, step='reload', attempt=1, reason=cause, blank=True)
+        steps.append('reload')
+        await asyncio.sleep(jitter(4))
+        await session.navigate(PAGES[kind][0])
+        state = await _settle(session, kind)
+        if state['healthy']:
+            log('state', type='page_health', kind=kind, step='healed', healed_by='reload', reason=cause)
+            _record(session, kind, state, 'healed')
+            return {**state, 'healed_by': 'reload', 'steps': steps}
+        if state['has_draft'] and not state['needs_admin']:
+            state = {**state, 'reason': 'draft_present', 'needs_admin': True}
+        if state['needs_admin']:
+            state = {**state, 'steps': steps}
+            log('state', type='page_health', kind=kind, step='needs_admin', reason=state['reason'])
+            _record(session, kind, state, 'needs_admin')
+            return state
+    session._page_health_exhausted_at = time.time()
+    state = {**state, 'exhausted': True, 'blank': True, 'cause': cause, 'steps': steps, 'screenshot': await _screenshot(session)}
+    if db is not None:
+        db.put(BLANK, 'boss', {**blank_doc(db), 'kind': kind, 'cause': cause, 'at': time.time()})
+    log('state', type='page_health', kind=kind, step='exhausted', reason=state['reason'], cause=cause, blank=True)
+    _record(session, kind, state, 'exhausted')
+    return state
 
 
 async def heal(session, kind, *, force=False, advisor=True, advisor_key=None):
@@ -266,6 +322,8 @@ async def heal(session, kind, *, force=False, advisor=True, advisor_key=None):
         log('state', type='page_health', kind=kind, step='needs_admin', reason=state['reason'])
         _record(session, kind, state, 'needs_admin')
         return state
+    if state['reason'] in BLANK_REASONS:
+        return await _heal_blank(session, kind, state)
     if not force and time.time() - (getattr(session, '_page_health_exhausted_at', None) or 0) < COOLDOWN_SECONDS:
         return {**state, 'reason': 'cooling_down', 'cause': state['reason']}
     cause = state['reason']
@@ -284,6 +342,8 @@ async def heal(session, kind, *, force=False, advisor=True, advisor_key=None):
             state = {**state, 'steps': steps}
             _record(session, kind, state, 'needs_admin')
             return state
+        if state['reason'] in BLANK_REASONS:
+            return await _heal_blank(session, kind, state)
     log('state', type='page_health', kind=kind, step='tab_reset', reason=state['reason'])
     steps.append('tab_reset')
     try:

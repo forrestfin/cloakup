@@ -102,7 +102,7 @@ RESTART_BLOCKED_SELECTION = ('login_required', 'verification_required', 'draft_p
 # unknown_dialog：猎聘看不懂的模态弹窗（11-29 第 2 批 Task 7 修正轮 1）。同样标在成员记录上（待办据此说明），但只能管理员恢复：
 # 暂停期间的只读检查、看护都不恢复它（11-29 审阅修复 A1a，selection_recovery.admin_only_pause）。
 # tab_unreadable（12-13 Fix round 3）：开工时猎聘的找人页、简历详情标签页读不出来，标签页留着，暂停期间的只读检查读得出来、页面正常后自动恢复。
-PAGE_PROBLEM_CODES = ('login_required', 'verification_required', 'draft_present', 'unknown_dialog', 'tab_unreadable')
+PAGE_PROBLEM_CODES = ('login_required', 'verification_required', 'draft_present', 'unknown_dialog', 'tab_unreadable', 'page_blank')
 # 系统发起的恢复：恢复后第一轮只读（11-28 第二批 B 加上页面问题处理好后的 page_recovered）。
 READONLY_RESUME_REASONS = ('auto_restart_after_error', AUTO_RELEASE_REASON, 'page_recovered')
 # 12-04：执行浏览器在空闲时断开（Mac 睡眠等）后的自动重启：没有进行中的操作，不在上面，重启后照常收件回复。
@@ -1397,19 +1397,22 @@ class Workbench:
         暂停期间的只读检查由这里做（有执行器在运行时由它在安全点做，autopilot.heal_paused_tasks_safely）。
         只在没有任何进行中的任务、执行浏览器还开着时检查；规则、上限与执行器里完全相同（autopilot.recheck_page_problem_pauses）。"""
         from . import autopilot
-        from .selection_recovery import recheckable_problem  # 只能管理员恢复的（看不懂的弹窗）不查（11-29 审阅修复 A1a）
+        from .selection_recovery import blank_paused, recheckable_problem  # 只能管理员恢复的（看不懂的弹窗）不查（11-29 审阅修复 A1a）
         if not auto_restart_enabled():return None
         # 11-29 猎聘第 2 批 Task 9 修正轮 1：每个已登记平台各查各的：该平台没有进行中的运行、该平台的执行浏览器还开着时，
         # 用该平台的会话和该平台执行器的运行记录做只读检查（另一个平台的执行器在跑不挡本平台的检查）。
         result=None
         for A in registered():
             if busy_on(self,A.platform):continue
-            if not any(recheckable_problem(m) for m in platform_members(self.account_execution,A.environment_id)):continue
+            members=platform_members(self.account_execution,A.environment_id);blank=A.platform=='boss' and any(blank_paused(m) for m in members)
+            if not blank and not any(recheckable_problem(m) for m in members):continue
             session=self.session_for(A.platform)
             job=max((j for j in self.jobs.values() if j.get('account_runner') and job_platform(j)==A.platform),key=lambda j:j.get('created',0),default=None)  # 本平台会话配本平台执行器的运行记录
             if job is None or not self.browser_alive(session):continue
             # 看到平台风险提示时任务已改为风险提示暂停（待办由 attention 生成），这里只是结束这次检查。
-            try:outcome=await autopilot.recheck_page_problem_pauses(self,job,session)
+            try:
+                if blank:await autopilot.recheck_blank_pause(self,job,session)  # 12-24：页面空白暂停，约 2 小时后再看一次
+                outcome=await autopilot.recheck_page_problem_pauses(self,job,session)
             except PlatformRiskNotice:outcome=None
             if A.platform=='boss':result=outcome
         return result
@@ -1993,6 +1996,7 @@ class Workbench:
         cooling=task_cooldown(self,task_id)
         if cooling:return platform_cooldown_text(cooling,member_platform(self,task_id))
         if risk_unacknowledged(next((m for m in self.account_execution.members() if m['id']==task_id),None)):return RISK_UNACKNOWLEDGED
+        if member_platform(self,task_id)=='boss' and account_incident.waiting_for_admin(self.account_execution.db):return RISK_UNACKNOWLEDGED
         try:Workbench._check_startable(self,task_id)
         except Exception as exc:
             # 只换了执行代码（release_changed）：发起自动验收发布；页面自愈下次检查时前置条件通过，再由它恢复任务。

@@ -95,6 +95,8 @@ EVENT_RULES = [
     ('selection', 'paused', ('re', r'恢复核验 \d+/\d+')),
     ('page_health', 'auto_recovered', ('msg', '系统已自动恢复任务')),
     ('page_health', 'retry', ('msg', '沟通页仍打不开')),
+    ('page_health', 'stopped', ('msg', '空白暂停已停止自动检查')),
+    ('page_health', 'paused', ('msg', '仍不正常；任务先停下，没有发送任何消息')),
     ('page_health', 'manual', ('msg', '暂停期间检查沟通页')),
     ('page_health', 'manual', ('msg', '任务未能自动恢复')),
     ('page_health', 'manual', ('msg', '页面恢复后也无法自动恢复任务')),

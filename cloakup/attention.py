@@ -96,6 +96,24 @@ def _incident_todo(db,member,risk,idle):
             '需要：'+_cooldown_note(db,risk)+browser_control()+'登录 BOSS，查看账号状态和平台通知，再到任务页点“继续”；'+INCIDENT_HOLD+'任务恢复运行后此待办自动关闭。')
 
 
+def _blank_todo(db,members):
+    """12-24 issue #86：BOSS 页面空白暂停的待办正文、暂停时刻、系统下次再看的时刻（不再看时为 None）。"""
+    from .autopilot import BLANK_CAPS
+    from .page_health import NAMES,REASON_TEXT,blank_doc
+    from .daily_report import report_timezone
+    from datetime import datetime
+    doc=blank_doc(db);at=max(m['history'][-1]['at'] for m in members)
+    if doc.get('paused_at')!=at:doc={**doc,'result':'waiting','next_at':at+7200}
+    clock=lambda ts:datetime.fromtimestamp(ts,report_timezone()).strftime('%m-%d %H:%M')
+    waiting=doc.get('result') in ('waiting','checking')
+    text=('BOSS '+NAMES.get(doc.get('kind'),'页面')+(REASON_TEXT.get(doc.get('cause')) or '一直空白')+'，系统刷新后仍不正常，已于 '+clock(at)+' 暂停 BOSS 任务（收件和回复也停），没有发送任何消息。')
+    manual=browser_control()+'看一下页面和账号状态，正常后在任务页点“继续”；任务恢复运行后此待办自动关闭。'
+    if not waiting:return text+'系统不再自动检查：'+(BLANK_CAPS.get(doc.get('why')) or str(doc.get('why') or '仍不正常'))+'。需要：'+manual,at,None
+    return (text+'系统约 '+clock(doc['next_at'])+' 后、在执行时段内再看一次（最多刷新 1 次），正常就自动恢复；仍不正常会在这里写明，等您处理。'
+            +('现在恢复任务会被拒绝（'+doc['blocked']+'），处理后系统才会再看。' if doc.get('blocked') else '')
+            +'如果这期间重启过服务、执行浏览器没开着，系统不会自动检查。不想等可以'+manual),at,doc['next_at']
+
+
 def _cooldown_note(db,risk,platform='boss'):
     """11-28 警告后降强度：硬风控待办写明冷静期到哪天结束（期间任何启动／恢复都被拒绝）；一般风控没有冷静期。
     11-29 Fix round 2：冷静期按账号算（access.cooldown_end：账号级记录和各任务成员记录里最晚的一个），后来的硬风控顺延后待办跟着写新日期；
@@ -433,6 +451,7 @@ class AttentionStore:
                 if r.get('platform_risk_notice'):continue  # 已有“平台出现风险提示”待办，不重复出“任务异常”
                 if (r.get('error_class') or {}).get('code')=='browser_isolation' or 'BrowserIsolationError' in r['error']:continue  # 12-09：已有浏览器资料共用的待办，不重复出“任务异常”
                 from .selection_recovery import page_problem
+                if (r.get('error_class') or {}).get('code')=='page_blank':continue  # 12-24：另有“BOSS 页面空白”待办
                 marked=next((m for m in members if (m.get('page_pause') or {}).get('run_id')==r['id'] and page_problem(m)),None)
                 if (r.get('error_class') or {}).get('code')=='platform_write_disabled':
                     # 11-29 猎聘第 2 批 Task 9（A3）：平台没有开放的写入动作被调用：说清发生了什么、做了什么、要不要人处理。
@@ -587,7 +606,14 @@ class AttentionStore:
         from .page_health import done_steps
         from .page_advisor import note as advisor_note
         page_members=[m for m in members if page_blocked(m)]
-        if page_members:
+        from .selection_recovery import blank_paused
+        blank_members=[m for m in members if blank_paused(m)]
+        if blank_members:
+            detail,at,next_at=_blank_todo(self.db,blank_members)
+            labels='、'.join(filter(None,(case_labels.get(cid,'') for m in blank_members for cid in m.get('case_ids',[]))))
+            add('browser_health:blank:'+str(at),'browser_health','BOSS 页面空白，任务已暂停',detail,task_id=blank_members[0]['id'],job_label=labels,
+                screenshot=(health or {}).get('screenshot'),next_check_at=next_at)
+        elif page_members:
             try:recovery=self.db.get('page_recovery',P.state_key)
             except FileNotFoundError:recovery={}
             paused_at=max(m['history'][-1]['at'] for m in page_members)

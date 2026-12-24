@@ -260,12 +260,13 @@ async def open_menu(session):
             rows=await evaluate(session,ROWS_JS)
             if rows:break
     if not rows:
-        # 列表为空时先做页面健康检查：卡在“加载中”等情况逐级自愈（刷新 → 重置标签页），
+        # 列表为空时先做页面健康检查：卡在“加载中”、内容出不来只刷新 1 次，仍不行按页面级问题暂停任务（12-24 issue #86），
         # 有草稿、掉登录、平台验证时不刷新，交给原有流程处理。
         from . import page_health
         state=await page_health.heal(session,'chat')
         if state.get('reason')=='login_required':raise SourcingError('BOSS 已显示登录表单，请在专用窗口重新登录后继续；未执行联系',error_level='page',error_code='login_required')
         if state.get('reason')=='verification_required':raise SourcingError('平台出现校验，自动沟通已停止',error_level='page',error_code='verification_required')
+        page_health.raise_if_blank(state,'chat')
         if state.get('healed_by'):
             await _checked_menu(session)
             for _ in range(10):
