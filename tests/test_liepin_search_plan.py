@@ -196,34 +196,54 @@ def test_run_history_counts_screening_after_each_search():
     case = {'job_sourcing': {'must_haves': [{'id': 'mh_a', 'text': 'A'}, {'id': 'mh_b', 'text': 'B'}]},
             'audit': [{'kind': 'search_run', 'at': 100.0, 'details': {'conditions': GOOD, 'total': 3001, 'skipped': ['industry']}},
                       {'kind': 'conversation_visit', 'at': 150.0, 'details': {}},
-                      {'kind': 'search_run', 'at': 200.0, 'details': {'conditions': {**GOOD, 'city': None}, 'total': 120, 'skipped': []}}],
+                      {'kind': 'search_run', 'at': 200.0, 'details': {'conditions': {**GOOD, 'city': None}, 'total': 120, 'skipped': [], 'level': -1}}],
             'candidates': {'1': _person(110, 'reject', ['mh_b']), '2': _person(120, 'pass'), '3': _person(130, 'reject', ['mh_b', 'mh_a']),
                            '4': _person(210, 'pass'), '5': _person(220, 'pass'), '6': {'screening': None}, '7': _person(50, 'reject', ['mh_a'])}}
     assert sp.run_history(case) == [
         {'conditions': GOOD, 'total': 3001, 'passed': 1, 'reviewed': 3, 'rejected_by': {'1': 1, '2': 2}, 'skipped': ['industry']},
-        {'conditions': {**GOOD, 'city': None}, 'total': 120, 'passed': 2, 'reviewed': 2, 'rejected_by': {}, 'skipped': []}]
+        {'conditions': {**GOOD, 'city': None}, 'total': 120, 'passed': 2, 'reviewed': 2, 'rejected_by': {}, 'skipped': [], 'level': -1}]
     out = sp._history(sp.run_history(case))
     assert out[0]['reviewed'] == 3 and out[0]['rejected_by'] == {'1': 1, '2': 2} and out[0]['capped']
     assert 'rejected_by' in sp.SYSTEM
 
 
-def test_capped_results_tighten_in_a_fixed_order_and_few_results_loosen():
-    wide = {**GOOD, 'titles': {'scope': 'all', 'words': ['职位一']}, 'keywords': {'mode': 'any', 'words': ['词一', '词二']}, 'years': '5-10年', 'active': None}
-    capped = lambda n: [{'total': 3001}] * n
-    assert sp.adjust(wide, [{'total': 120}]) == (wide, [])
-    one, steps = sp.adjust(wide, capped(1))
-    assert steps == ['titles_current'] and one['titles']['scope'] == 'current' and one['keywords']['mode'] == 'any'
-    two, steps = sp.adjust(wide, [{'total': 120}] + capped(2))
-    assert steps == ['titles_current', 'keywords_all'] and two['keywords']['mode'] == 'all'
-    four, steps = sp.adjust(wide, capped(6))
-    assert four['years'] == [7, 50] and 'years_up' in steps and four['active'] == sp.ACTIVE_RECENT
-    assert sp.adjust({**wide, 'years': [8, 12]}, capped(4))[0]['years'] == [10, 50]
-    # 管理员固定的字段不动（之后还会被固定条件覆盖）
-    assert sp.adjust(wide, capped(4), fixed=('titles', 'years'))[0]['titles'] == wide['titles']
-    narrow = {**GOOD, 'titles': {'scope': 'current', 'words': ['职位一']}, 'keywords': {'mode': 'all', 'words': ['词一']}, 'active': '示例活跃'}
-    loose, steps = sp.adjust(narrow, [{'total': 3}, {'total': 0}])
-    assert steps == ['active_off', 'keywords_any'] and loose['active'] is None and loose['keywords']['mode'] == 'any' and loose['titles']['scope'] == 'current'
-    for out, _ in (one, two, four, loose) if False else ((one, 0), (two, 0), (four, 0), (loose, 0)):assert sp.checked(out) == out
+# 12-23 管理员：条件限制太少、结果常 3000+。改为按档位（-2～+1）收紧或放宽，每次按上一次的结果数升降一档，起点就收紧。
+def test_next_level_12_23():
+    run = lambda total, level=None: {'total': total, **({} if level is None else {'level': level})}
+    assert sp.next_level([]) == 0 and sp.next_level([run(3001)]) == 0      # 旧记录没有档位：从 0 开始
+    assert sp.next_level([run(501, 0)]) == 1 and sp.next_level([run(3001, 1)]) == 1
+    assert sp.next_level([run(49, 0)]) == -1 and sp.next_level([run(0, -2)]) == -2
+    assert [sp.next_level([run(t, -1)]) for t in (50, 500)] == [-1, -1]
+    assert sp.next_level([run(3001, 0), run(60, 1)]) == 1                  # 只看最后一次
+
+
+def test_levels_tighten_and_loosen_12_23():
+    base = {**GOOD, 'titles': {'scope': 'all', 'words': ['职位一']}, 'keywords': {'mode': 'any', 'words': ['一', '二', '三', '四']}, 'years': '5-10年', 'active': '示例活跃'}
+    zero = sp.adjust(base, 0)[0]
+    assert zero == {**base, 'titles': {'scope': 'current', 'words': ['职位一']}, 'keywords': {'mode': 'all', 'words': ['一', '二', '三']}}
+    assert sp.adjust(base, 1)[0] == {**zero, 'years': [7, 50]}
+    assert sp.adjust({**base, 'years': None}, 1)[0]['years'] is None
+    one = sp.adjust(zero, -1)[0]
+    assert (one['titles']['scope'], one['keywords']['mode'], one['active']) == ('current', 'any', None)
+    two = sp.adjust(zero, -2)[0]
+    assert (two['titles']['scope'], two['keywords']['mode'], two['active']) == ('all', 'any', None)
+    for level in range(sp.LEVEL_MIN, sp.LEVEL_MAX + 1):
+        assert sp.adjust(base, level, fixed=('titles', 'keywords', 'years', 'active')) == (base, [])
+        assert sp.checked(sp.adjust(base, level)[0])
+    empty = {**base, 'titles': {'scope': 'all', 'words': []}, 'keywords': {'mode': 'any', 'words': []}}
+    assert sp.adjust(empty, 0) == (empty, [])
+
+
+async def test_plain_city_location_reaches_the_model_12_23():
+    # 12-23：工作地点只写城市名时原来不送模型，模型无从填城市。
+    llm = FakeLLM(GOOD);await sp.plan_search(NS(cases=Cases()), job_case(JOB_B), [], llm=llm)
+    assert json.loads(llm.calls[0]['content'])['job']['location'] == '宁德'
+    llm = FakeLLM(GOOD);await sp.plan_search(NS(cases=Cases()), job_case({**JOB_B, 'location': ''}), [], llm=llm)
+    assert 'location' not in json.loads(llm.calls[0]['content'])['job']
+
+
+def test_prompt_asks_for_a_narrow_start_12_23():
+    for text in ('50 到 500 人', 'job.location', '不限城市', '超过 500'): assert text in sp.SYSTEM
 
 
 def test_good_conditions_are_reused_without_asking_the_model():

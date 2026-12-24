@@ -51,8 +51,10 @@ SYSTEM = (
     '你是招聘寻访助手，为人才库找人页定搜索条件。输入 job 是职位名和职位描述中可引用的句子，facts 是已确认的岗位事实，'
     'must_haves 是岗位必须项，history 是本批以往用过的条件和结果数（total 为找到的人数，passed 为通过初筛的人数）。'
     '只依据这些岗位资料定条件，不添加资料里没有的要求；优先体现必须项。'
-    '条件要适度收窄，目标是结果在几十到几百人之间：history 里结果过多就收紧（加关键词、限定目前职位或年限），'
-    '结果为零或过少就放宽（减少关键词、改为包含任意关键词、去掉次要限制）。'
+    # 12-23 管理员：条件限制太少、搜出来的人太多，起点就收紧。
+    '条件从一开始就要收窄，目标是结果在 50 到 500 人之间：职位名称限定为目前，关键词包含全部并只选两三个最能体现必须项的词，岗位资料有依据时尽量填上工作年限和学历。'
+    'job.location 或岗位资料写明工作城市的，city 填那个城市，只填城市名，不带“市”和区县；岗位资料或 admin_note 写明不限城市或可远程的，city 填 null。'
+    'history 里最近一次 total 超过 500 时，这次的条件必须比那次更窄；结果为零或不到 50 人时放宽（减少关键词、改为包含任意关键词、去掉次要限制）。'
     'history 可能包含本岗位以往几批的搜索，按时间先后排列；reviewed 是这次搜索后打开资料审阅的人数，rejected_by 是各条必须项（按 must_haves 的序号，从 1 起）各筛掉了几个人：'
     '哪条必须项筛掉的人最多，就优先用条件去体现那一条；capped 为 true 表示页面只显示“3000+”、实际人数不知道，必须明显收紧，不要重复同样或更宽的条件；'
     'skipped 是页面上没能用上的条件，不要指望它们收窄。unsupported 列出的字段页面暂时填不了，一律填 null。'
@@ -132,14 +134,13 @@ def _history(history) -> list[dict]:
 
 # 12-04 管理员“统一的找人收窄方案”（所有猎聘岗位通用，不写任何岗位词）：
 # 1. 正式批次的搜索（search_run 审计）带上这次搜索之后、下一次搜索之前的初筛审阅数、通过数、各条必须项筛掉的人数（run_history）；
-# 2. 最近连续 n 次结果 3000+：代码按 LADDER 的前 n 步收紧；连续 n 次少于 MIN_RESULTS：按 LOOSEN 的前 n 步放宽（adjust）；管理员固定的字段不动；
+# 2. 档位（12-23）：上一次结果超过 GOOD_MAX 升一档、少于 MIN_RESULTS 降一档（next_level，随 search_run 审计保存），代码按档位收紧或放宽（adjust）；管理员固定的字段不动。
+#    0（起点）：职位名称目前、关键词全部且最多 KEYWORDS_ALL_MAX 个；+1：再把工龄下限加 YEARS_STEP 年、不设上限；-1：目前、任意关键词、不用活跃度；-2：同 -1 但职位名称全部。
 # 3. 上一次搜索结果在 MIN_RESULTS～GOOD_MAX 之间、审阅至少 2 人且通过过半：下一批直接沿用这组条件，不问模型（reusable）。
 MIN_RESULTS = 50
 GOOD_MAX = 500
-LADDER = ('titles_current', 'keywords_all', 'active_recent', 'years_up')
-LOOSEN = ('active_off', 'keywords_any', 'titles_all')
-# 找人页“活跃度”里表示近期活跃的选项文字；页面选项核实前为 None，收紧时跳过这一步（12-04 下午填“活跃”“近一周活跃”都没对上）。
-ACTIVE_RECENT = None
+LEVEL_MIN, LEVEL_MAX = -2, 1
+KEYWORDS_ALL_MAX = 3
 YEARS_FLOOR = {'1-3年': 1, '3-5年': 3, '5-10年': 5, '10年以上': 10}
 YEARS_STEP, YEARS_CEILING = 2, 30
 
@@ -167,38 +168,36 @@ def run_history(case, db=None, runs=None) -> list[dict]:
                 if item.get('verdict') == 'unmet' and key:rejected[key] = rejected.get(key, 0) + 1
         d = run.get('details') or {}
         out.append({'conditions': d.get('conditions'), 'total': d.get('total'), 'passed': sum(1 for v in seen if v.get('outcome') != 'reject'),
-                    'reviewed': len(seen), 'rejected_by': rejected, 'skipped': list(d.get('skipped') or [])})
+                    'reviewed': len(seen), 'rejected_by': rejected, 'skipped': list(d.get('skipped') or []),
+                    **({'level': d['level']} if type(d.get('level')) is int else {})})
     return out[-HISTORY_LIMIT:]
 
 
-def _tail(history, test):
-    n = 0
-    for item in reversed([h for h in history or [] if isinstance(h, dict) and type(h.get('total')) is int]):
-        if not test(item['total']):break
-        n += 1
-    return n
+def next_level(history) -> int:
+    """按最后一次搜索的结果数定这次的档位；那次没记档位（旧记录、演练）从 0 开始。"""
+    last = next((h for h in reversed(history or []) if isinstance(h, dict) and type(h.get('total')) is int), None)
+    if last is None or type(last.get('level')) is not int:return 0
+    level = last['level'] + (1 if last['total'] > GOOD_MAX else -1 if last['total'] < MIN_RESULTS else 0)
+    return max(LEVEL_MIN, min(level, LEVEL_MAX))
 
 
-def adjust(conditions, history, fixed=()) -> tuple[dict, list]:
-    """按最近几次搜索的结果数固定收紧或放宽（见上）。返回 (条件, 用上的步骤)。"""
+def adjust(conditions, level, fixed=()) -> tuple[dict, list]:
+    """按档位收紧或放宽模型给的条件（见上）。返回 (条件, 实际改动的步骤)。"""
     out = json.loads(json.dumps(conditions));steps = []
-    capped, few = _tail(history, lambda t: t >= CAPPED_TOTAL), _tail(history, lambda t: t < MIN_RESULTS)
-    for step in LADDER[:capped]:
-        if step == 'titles_current' and 'titles' not in fixed and out['titles']['words'] and out['titles']['scope'] != 'current':out['titles'] = {**out['titles'], 'scope': 'current'}
-        elif step == 'keywords_all' and 'keywords' not in fixed and out['keywords']['words'] and out['keywords']['mode'] != 'all':out['keywords'] = {**out['keywords'], 'mode': 'all'}
-        elif step == 'active_recent' and 'active' not in fixed and ACTIVE_RECENT and out['active'] != ACTIVE_RECENT:out['active'] = ACTIVE_RECENT
-        elif step == 'years_up' and 'years' not in fixed:
-            years = out['years'];floor = years[0] if isinstance(years, list) else YEARS_FLOOR.get(years)
-            if floor is None:continue
-            out['years'] = [min(floor + YEARS_STEP, YEARS_CEILING), 50]
-        else:continue
-        steps.append(step)
-    for step in LOOSEN[:few]:
-        if step == 'active_off' and 'active' not in fixed and out['active']:out['active'] = None
-        elif step == 'keywords_any' and 'keywords' not in fixed and out['keywords']['words'] and out['keywords']['mode'] != 'any':out['keywords'] = {**out['keywords'], 'mode': 'any'}
-        elif step == 'titles_all' and 'titles' not in fixed and out['titles']['words'] and out['titles']['scope'] != 'all':out['titles'] = {**out['titles'], 'scope': 'all'}
-        else:continue
-        steps.append(step)
+    def put(step, field, value):
+        if field not in fixed and out[field] != value:out[field] = value;steps.append(step)
+    titles, keywords = out['titles'], out['keywords']
+    if level >= -1 and titles['words']:put('titles_current', 'titles', {**titles, 'scope': 'current'})
+    if level >= 0 and keywords['words']:
+        put('keywords_all', 'keywords', {**keywords, 'mode': 'all'})
+        put('keywords_trim', 'keywords', {**out['keywords'], 'words': out['keywords']['words'][:KEYWORDS_ALL_MAX]})
+    if level >= 1:
+        years = out['years'];floor = years[0] if isinstance(years, list) else YEARS_FLOOR.get(years)
+        if floor is not None:put('years_up', 'years', [min(floor + YEARS_STEP, YEARS_CEILING), 50])
+    if level <= -2 and titles['words']:put('titles_all', 'titles', {**titles, 'scope': 'all'})
+    if level <= -1:
+        if keywords['words']:put('keywords_any', 'keywords', {**keywords, 'mode': 'any'})
+        put('active_off', 'active', None)
     return checked(out), steps
 
 
@@ -221,7 +220,8 @@ def build_payload(case: dict, history) -> dict:
     jd = _clean('\n'.join(lines), JD_LIMIT)
     facts = [_clean(f.get('value'), 500) for f in facts_for(case) if f.get('status') == 'confirmed' and f.get('scope', 'job') == 'job']
     must_haves = [_clean(v.get('text'), 60) for v in (case.get('job_sourcing') or {}).get('must_haves') or []]
-    payload = {'job': {'title': _clean(snapshot.get('title'), 60), 'lines': [s for s in jd.split('\n') if s.strip()]},
+    location = _clean(snapshot.get('location'), 60)  # 12-23：只写城市名的工作地点不在可引用句子里，单独送
+    payload = {'job': {'title': _clean(snapshot.get('title'), 60), 'lines': [s for s in jd.split('\n') if s.strip()], **({'location': location} if location else {})},
                'facts': [f for f in facts if f], 'must_haves': [t for t in must_haves if t], 'history': _history(history),
                'unsupported': list(UNSUPPORTED)}
     preset = _preset(case)
@@ -244,7 +244,7 @@ async def plan_search(manager, case: dict, history: list[dict], *, llm=None) -> 
         log('model', type='liepin_search_plan', case_id=case.get('id'), result='invalid')
         raise ScreeningUnavailable('模型给出的搜索条件不合格，未使用') from None
     fixed = payload.get('fixed') or {}
-    result, steps = adjust(result, payload['history'], fixed=tuple(fixed))  # 12-04：结果太宽或太窄时按固定顺序收紧或放宽
+    result, steps = adjust(result, next_level(history), fixed=tuple(fixed))  # 12-23：按上一次结果的档位收紧或放宽
     result = checked({**result, **fixed})  # 管理员定死的条件覆盖模型给的同名字段
     log('model', type='liepin_search_plan', case_id=case.get('id'), result='ok', history=len(payload['history']), fixed=sorted(fixed), adjusted=steps)
     cases = getattr(manager, 'cases', None)
