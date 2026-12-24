@@ -739,6 +739,7 @@ async def _read_search_options(manager, session, record):
     from .sourcing_platform import adapter_of
     platform = platform_of(record)
     fields = await adapter_of(session).recommend.read_options(session)
+    if not fields:raise SourcingError('找人页的条件选项一项都没读到，保留以前读到的', error_level='item', error_code='read_timeout')
     missing = [k for k in OPTION_FIELDS if not fields.get(k)]
     manager.db.put(OPTIONS_KIND, platform, {'id': platform, 'at': time.time(), 'fields': {**(options(manager.db).get('fields') or {}), **fields}, 'missing': missing})
     log('state', type='browser_errand', step='search_options_read', errand_id=record['id'], platform=platform, actor='admin', reason='读取找人页条件选项', read=sorted(fields), missing=missing)

@@ -1755,3 +1755,21 @@ def test_question_todo_says_the_note_is_not_an_answer_12_23():
     assert '<details class="advanced" open><summary>回答并加入岗位常见问题</summary>' in js
     assert "t.kind==='question'?'处理说明（只作内部记录，不会回复候选人）':'处理说明'" in js
     assert "t.kind==='question'?'例如：已由顾问在平台上回复。要让系统回复，请填上面的“回答并加入岗位常见问题”'" in js
+
+
+def test_search_options_errand_todos_say_what_to_do_and_close_after_a_later_read_12_23(tmp_path,monkeypatch):
+    # 12-23 复审：读取猎聘选项失败、排队超时的待办原来写成“岗位读取或绑定”，让管理员去岗位导入页重试（解除不了）。
+    import time
+    from cloakup import browser_errands
+    from cloakup.attention import AttentionStore
+    from cloakup.storage import Database
+    monkeypatch.setattr(browser_errands,'window_open_db',lambda db,now=None,platform='boss':True)
+    db=Database(tmp_path);s=AttentionStore(db);base={'kind':'search_options','platform':'liepin','actor':'admin','at':time.time()-3600}
+    db.put(browser_errands.KIND,'e'*32,{**base,'id':'e'*32,'status':'pending'})
+    [stuck]=[t for t in s.reconcile([],[]) if t['kind']=='browser_errand_stuck']
+    assert '猎聘搜索条件选项读取等待超时' in stuck['title'] and '岗位读取或绑定' not in stuck['title'] and '继续处理' in stuck['detail'] and '岗位导入页' not in stuck['detail']
+    db.put(browser_errands.KIND,'e'*32,{**base,'id':'e'*32,'status':'failed','error':'示例原因'})
+    [todo]=[t for t in s.reconcile([],[]) if t['kind']=='browser_errand']
+    assert '猎聘搜索条件选项读取未完成' in todo['title'] and '示例原因' in todo['detail'] and '读取猎聘选项' in todo['detail'] and '现有的条件' in todo['detail'] and '岗位导入页' not in todo['detail']
+    db.put(browser_errands.KIND,'f'*32,{**base,'id':'f'*32,'status':'done','at':time.time()})
+    assert [t['status'] for t in s.reconcile([],[]) if t['kind'] in ('browser_errand','browser_errand_stuck')]==['resolved','resolved']

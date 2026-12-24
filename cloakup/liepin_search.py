@@ -716,7 +716,7 @@ def _plain(texts):
 
 async def _options(session, page):
     """读找人页上六个条件的选项文字：两行城市、院校直接读标签（“不限”“其他城市”不是标签或单独去掉）；三个下拉逐个展开读、按 Esc 收起。
-    读不到的键不出现；某个下拉被浮层盖住只跳过这一项。"""
+    读不到的键不出现；某个下拉被浮层盖住、控件不在或点击超时只跳过这一项。读完再查一次页面（登录、验证、风险提示、弹窗照页面级问题报出）。"""
     form = await _settle_form(page)
     if not isinstance(form, dict) or not form.get('ready'):raise _item('猎聘找人页条件区没有画出来，未读取选项')
     found = {k: _plain(form.get(k)) for k in ('city', 'expected_city', 'school')}
@@ -725,11 +725,20 @@ async def _options(session, page):
     for field, title in (('active', ACTIVE_TITLE), ('job_hop', HOP_TITLE)):
         if title in rows:chains[field] = [('search.other_item', rows[title]), ('search.item_select', None)]
     for field, chain in chains.items():
-        try:await _click(session, page, SEARCH_PATH, chain)
-        except _Covered:continue
-        await _pause(.7, .3, 2.0)
-        found[field] = _plain(await _read(page, SEARCH_PATH, DROPDOWN_JS))
-        await session._act('key', lambda: page.keyboard.press('Escape'));await _pause(.5, .2, 1.5)
+        try:
+            await _click(session, page, SEARCH_PATH, chain)
+            await _pause(.7, .3, 2.0)
+            found[field] = _plain(await _read(page, SEARCH_PATH, DROPDOWN_JS))
+            await session._act('key', lambda: page.keyboard.press('Escape'));await _pause(.5, .2, 1.5)
+        except Exception as exc:
+            # 单项问题只缺这一项：盖住、控件不在（单条级 SourcingError），或点击超时（浏览器的 TimeoutError，下拉可能已展开，按 Esc 收起）。
+            # 页面级问题、风险提示、页面预算用完和其他错误照常抛出。
+            timeout = type(exc).__name__ == 'TimeoutError'
+            item = isinstance(exc, SourcingError) and exc.error_level != 'page' and exc.error_code != 'action_budget'
+            if not (timeout or item):raise
+            log('state', type='liepin_search', step='option_unread', field=field, exception_type=type(exc).__name__)
+            if timeout:await session._act('key', lambda: page.keyboard.press('Escape'));await _pause(.5, .2, 1.5)
+    await _guard(session, page, SEARCH_PATH)
     return {k: found[k] for k in OPTION_FIELDS if found.get(k)}
 
 
@@ -741,7 +750,11 @@ async def read_options(session) -> dict:
     page_level = False
     try:
         page = await _goto(session, SEARCH_URL, SEARCH_PATH, tab=True)
-        return await _options(session, page)
+        try:return await _options(session, page)
+        except SourcingError as exc:
+            # 单条失败可能是刚弹出的登录、验证或弹窗造成的：抛出前再查一次，查到就换成页面级问题。
+            if not liepin_jobs._page_level(exc) and exc.error_code != 'action_budget':await _guard(session, page, SEARCH_PATH)
+            raise
     except BaseException as exc:
         page_level = liepin_jobs._page_level(exc);raise
     finally:

@@ -1212,3 +1212,43 @@ async def test_read_options_leaves_the_tab_for_the_admin_on_a_page_problem_12_23
     s = options_session(pages={ls.SEARCH_URL: lambda: fixture('unknown_dialog.html')})
     with pytest.raises(SourcingError) as raised:await ls.read_options(s)
     assert raised.value.error_level == 'page' and len(s.context.pages) == 2 and liepin_chat.is_chat_page(s.page)
+
+
+# 12-23 复审：页面打开之后才弹出的登录、验证、看不懂的弹窗必须按页面级问题报出；个别控件不在、点击超时只缺那一项。
+DIALOG = PROMO.replace('TEXT', '示例提示').replace('立即抢!', '知道了')
+
+
+def dialog_after_first_dropdown(page, info):
+    option_clicks(page, info)
+    if 'ant-modal-root' not in page.html:page.html = page.html.replace('</body>', DIALOG + '</body>')
+
+
+async def test_read_options_item_error_is_replaced_by_the_page_problem_12_23(monkeypatch):
+    async def broken(session, page):
+        page.html = page.html.replace('</body>', DIALOG + '</body>');raise ls._item('示例单项失败')
+    monkeypatch.setattr(ls, '_options', broken)
+    with pytest.raises(SourcingError) as raised:await ls.read_options(options_session())
+    assert raised.value.error_level == 'page' and raised.value.error_code == 'unknown_dialog'
+
+
+async def test_read_options_skips_a_missing_control_12_23():
+    s = options_session(pages={ls.SEARCH_URL: lambda: search_html().replace('edu-tz-select', 'edu-tz-gone')})
+    assert await ls.read_options(s) == {k: v for k, v in EXPECTED.items() if k != 'enrollment'}
+    assert s.context.keys == ['Escape'] * 2 and len(s.context.pages) == 1
+
+
+async def test_read_options_skips_a_dropdown_whose_click_times_out_12_23():
+    def on_click(page, info):
+        if 'edu-tz-select' in str(info['select']):raise TimeoutError('Locator.click: Timeout 15000ms exceeded.')
+        option_clicks(page, info)
+    s = options_session();s.clicks[ls.SEARCH_URL] = on_click
+    assert await ls.read_options(s) == {k: v for k, v in EXPECTED.items() if k != 'enrollment'}
+    assert s.context.keys == ['Escape'] * 3
+
+
+async def test_read_options_still_raises_when_the_page_budget_runs_out_12_23():
+    s = options_session()
+    def gate(kind):
+        if kind == 'click':raise ActionBudgetExhausted('hour', 0)
+    s.before_act = gate
+    with pytest.raises(ActionBudgetExhausted):await ls.read_options(s)

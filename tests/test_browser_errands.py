@@ -830,6 +830,38 @@ async def test_search_options_errand_saves_and_keeps_missing_fields_12_23(env,li
     assert env.db.get(be.KIND,record['id'])['status']=='failed' and options(env.db)==second
 
 
+async def test_search_options_errand_reports_a_dialog_that_appears_while_reading_12_23(env,liepin,monkeypatch):
+    # 12-23 复审：真正的读取函数走一遍代办；读到一半弹出看不懂的弹窗，代办记失败并按页面级问题停下，不能记成功。
+    from cloakup import liepin_search as ls
+    from cloakup.liepin_search_plan import options
+    from tests import test_liepin_search as page
+    async def sleep(_):pass
+    monkeypatch.setattr(ls.asyncio,'sleep',sleep)
+    env.state['busy']=executor()
+    session=page.options_session()
+    record=await be.request_search_options(env.m,{'platform':'liepin'})
+    [done]=await be.read_errands_at_safe_point(env.m,executor(),session)
+    assert done['status']=='done' and options(env.db)['fields']==page.EXPECTED
+    first=options(env.db)
+    session=page.options_session();session.clicks[ls.SEARCH_URL]=page.dialog_after_first_dropdown
+    record=await be.request_search_options(env.m,{'platform':'liepin'})
+    with pytest.raises(SourcingError,match='未识别的弹窗'):await be.read_errands_at_safe_point(env.m,executor(),session)
+    assert env.db.get(be.KIND,record['id'])['status']=='failed' and options(env.db)==first and len(session.context.pages)==2
+
+
+async def test_search_options_errand_fails_when_nothing_was_read_12_23(env,liepin,monkeypatch):
+    from cloakup import sourcing_platform as sp
+    from cloakup.liepin_search_plan import options
+    async def read_options(session):return {}
+    monkeypatch.setattr(sp.adapter_for('liepin').recommend,'read_options',read_options)
+    env.db.put('liepin_search_options','liepin',{'id':'liepin','at':1.0,'fields':{'city':['示例城市甲']},'missing':[]})
+    env.state['busy']=executor()
+    record=await be.request_search_options(env.m,{'platform':'liepin'})
+    [done]=await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    assert done['id']==record['id'] and done['status']=='failed' and '一项都没读到' in done['error']
+    assert options(env.db)=={'id':'liepin','at':1.0,'fields':{'city':['示例城市甲']},'missing':[]}
+
+
 def test_step_of_tolerates_a_boss_jd_read_record():
     # fix round 1 Minor 6：BOSS 记录（旧记录没有 platform）出现 jd_read 时不报 KeyError。
     assert be.step_of({'kind':'jd_read'})=='读取职位 JD' and be.step_of({'kind':'odd'})=='odd'
