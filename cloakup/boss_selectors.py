@@ -27,6 +27,8 @@ import time
 
 PAGES = ('chat', 'recommend', 'jobs', 'greeting', 'any')
 USES = ('read', 'send')
+# BOSS 页面要求人工验证的文字（页面脚本里的正则）；后两句 12-24 现场（issue #86）没认出来。
+CHALLENGE_RE = '/请完成安全验证|请完成以下验证|请完成验证|点击按钮进行验证|拖动滑块/'
 # never_replace：守着发送前核验或回执的读取类定位（会话行身份、消息方向与正文、候选人标识、简历归属；Task 3 加：推荐卡片称呼（首聊收件人核对与脱敏用）和打招呼按钮；修正轮 1 加：推荐页岗位下拉标签（是点击目标）），第四批 Task 3 的自动替换不得考虑；发送类一律不替换。
 # 不变量：evidence=(定位, 属性, 正则) 页面上有这种“有内容”的迹象时才判断（例如有会话 data-id 却一行都匹配不上才算失效，空列表不算）；min／max 命中个数；attr=(属性, 正则) 只数属性符合的；within=另一项的名字，只数在它里面的，它一个都没有时不判断；
 # with_label=页面上有这段文字的可见元素时才判断（例如有“发送”按钮时才要求有输入框）。空 dict 表示只集中登记、不单独判断。
@@ -157,7 +159,7 @@ def job_option_for(job_id):
 DRIFT_JS = r'''((spec)=>{/*selector_drift*/
  const vis=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};
  const t=((document.body&&document.body.innerText)||'').trim();
- const blocked=!!Array.from(document.querySelectorAll('input[type="password"]')).find(vis)||/请完成安全验证|请完成验证|拖动滑块/.test(t);
+ const blocked=!!Array.from(document.querySelectorAll('input[type="password"]')).find(vis)||__CHALLENGE__.test(t);
  const texts=new Set();
  for(const e of document.querySelectorAll('a,li,div,span,button')){if((e.textContent||'').length>12||!vis(e))continue;const s=(e.innerText||'').trim();if(s&&s.length<=12)texts.add(s);}
  const marks=spec.texts.filter(x=>texts.has(x)).length;
@@ -180,7 +182,7 @@ DRIFT_JS = r'''((spec)=>{/*selector_drift*/
    if(item.keys)res.keys=nodes.slice(0,100).map(n=>n.getAttribute(item.keys)||'');}
   out.results[item.name]=res;
  }
- return out;})'''
+ return out;})'''.replace('__CHALLENGE__', CHALLENGE_RE)
 
 
 def _parent(name):

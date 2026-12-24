@@ -34,6 +34,21 @@ def test_verdict(kind, url, frames, reason, admin):
     assert v['reason'] == reason and v['healthy'] == (reason is None) and v['needs_admin'] == admin
 
 
+# 12-24 BOSS 现场（issue #86）：“账号可能存在异常访问行为／请完成以下验证／点击按钮进行验证”弹了 3 次，验证页地址带 /web/user、/passport，
+# 一律先判成登录失效，等页面恢复后系统自动接着跑。
+VERIFY = 'https://www.zhipin.com/web/user/safe/verify'
+
+
+@pytest.mark.parametrize('states,reason', [
+    ([frame(risk_notice='异常访问行为', challenge=True)], 'platform_risk_notice'),
+    ([frame(challenge=True)], 'verification_required'),
+    ([frame(login=True, challenge=True)], 'login_required'),  # 登录表单自带的“点击按钮进行验证”仍是登录失效
+    ([frame()], 'login_required'),
+])
+def test_verification_page_under_a_login_address_is_not_a_login_failure_12_24(states, reason):
+    assert ph.verdict('chat', VERIFY, states)['reason'] == reason
+
+
 def test_draft_is_reported_but_does_not_make_a_loaded_page_unhealthy():
     v = ph.verdict('chat', CHAT, [frame(chat_rows=5, editor_count=1, has_draft=True)])
     assert v['healthy'] and v['has_draft']

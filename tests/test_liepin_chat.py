@@ -385,8 +385,8 @@ def test_guard_script_uses_liepin_scripts():
 def test_observe_script_boss_unchanged():
     from cloakup import boss_access
     from cloakup.observe import observe_script
-    assert hashlib.sha256(observe_script(10).encode()).hexdigest() == 'a7ff4422eda6831efa81c331994420bdee781f2255eccf1ee941d5fe2bb1f253'
-    assert hashlib.sha256(observe_script(220, 18000).encode()).hexdigest() == '18966747134e6804ba4ad2e7589b04887d30f75199a0fa217840108a0043de47'
+    assert hashlib.sha256(observe_script(10).encode()).hexdigest() == '995b1cd9d34d79ccbe901e4f13314e452ba5569cee655b2dd55ec5a49cdc9a54'
+    assert hashlib.sha256(observe_script(220, 18000).encode()).hexdigest() == 'c16cb0ab2c06187002f8a01f4ce555a948bd958362e02270e89623ab89e5c9b4'
     assert observe_script(10, access=boss_access) == observe_script(10)
     js = observe_script(10, access=la)
     assert la.RISK_NOTICE_JS in js and la.RISK_FLASH_JS in js and '...(' + la.STATE_JS + ')' in js

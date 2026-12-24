@@ -2566,7 +2566,10 @@ async def check_page_health(session):
 async def _chat_guard(session):
     """自愈后再用恢复核验的同一份只读检查确认沟通页：没有未发送的草稿、没有登录或验证、会话列表或编辑器读得到。返回问题原因或 None。"""
     page=getattr(session,'page',None);P=adapter_of(session)
-    if not P.chat.is_chat_page(page):return 'page_changed'
+    if not P.chat.is_chat_page(page):
+        # 12-24 BOSS 现场（issue #86）：沟通页被换成验证页时先看页面内容再下结论；猎聘没有这项检查。
+        look=getattr(P.chat,'off_chat_problem',None)
+        return (await look(session) if look else None) or 'page_changed'
     try:state=await P.chat._settled_guard_state(page,session)
     except (asyncio.CancelledError,PlatformRiskNotice):raise
     except Exception:return 'editor_unavailable'

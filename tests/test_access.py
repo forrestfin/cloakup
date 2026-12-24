@@ -499,7 +499,7 @@ def test_hard_risk_words_are_a_subset_and_have_their_own_level():
     from cloakup.access import HARD_RISK_NOTICES,risk_level
     assert HARD_RISK_NOTICES==('外挂','插件工具','第三方工具','违规','封禁','限制使用') and set(HARD_RISK_NOTICES)<=set(RISK_NOTICES)
     assert all(risk_level(w)=='hard' for w in HARD_RISK_NOTICES)
-    assert [risk_level(w) for w in ('操作过于频繁','环境存在异常','账号存在异常')]==['general']*3
+    assert [risk_level(w) for w in ('操作过于频繁','环境存在异常','账号存在异常','异常访问行为')]==['general']*4
 
 
 # ---- 11-28 外挂警告加固 A：另一套环境 15:46 的 toast“不要使用外挂插件工具”只停留两三秒，落在两次页面检查之间没被看到。
@@ -841,8 +841,8 @@ def test_boss_recorder_script_unchanged():
     before=(Path(__file__).parent/'fixtures'/'risk_recorder_boss.js').read_text(encoding='utf-8')
     assert access.RISK_RECORDER==before and access.recorder_script(r'(^|\.)zhipin\.com$')==before
     # 内嵌记录器的两段页面脚本也与改造前逐字相同（改造前算出的哈希）。
-    assert hashlib.sha256(access.RISK_FLASH_JS.encode()).hexdigest()=='e290540aad32ac18832d79512fb3f8972a77d58d857134d73bc6c9649d1b360c'
-    assert hashlib.sha256(access.RISK_RECORDER_JS.encode()).hexdigest()=='3c96616b67dfab0cf5c24d54854a6ab6ddb32dcf83705f7db3075680143acc95'
+    assert hashlib.sha256(access.RISK_FLASH_JS.encode()).hexdigest()=='6b6a3e8de5c8394bc09a263e71a22b21d36f8c9822728e4fd0f9d7ea0ad9cb69'
+    assert hashlib.sha256(access.RISK_RECORDER_JS.encode()).hexdigest()=='5f1f73cf3fec93864dfb6d10e2d65df7d1ecc41dd3ba35119be1f1b5dbe89d27'
 
 
 def test_recorder_script_uses_given_host():
@@ -910,7 +910,7 @@ def test_boss_recorder_snapshot_unchanged():
     before=(Path(__file__).parent/'fixtures'/'risk_recorder_boss.js').read_text(encoding='utf-8')
     assert access.recorder_script(r'(^|\.)zhipin\.com$',exclude='')==before and access.recorder_script(r'(^|\.)zhipin\.com$')==before
     assert access.risk_notice_script()==access.RISK_NOTICE_JS==access.risk_notice_script('')
-    assert hashlib.sha256(access.RISK_NOTICE_JS.encode()).hexdigest()[:16]=='daf3f9404a3ee2e4'
+    assert hashlib.sha256(access.RISK_NOTICE_JS.encode()).hexdigest()[:16]=='dd910f4ff15e2e68'
     assert access.risk_scripts(r'(^|\.)zhipin\.com$','')==(access.RISK_FLASH_JS,access.RISK_RECORDER_JS)
 
 
