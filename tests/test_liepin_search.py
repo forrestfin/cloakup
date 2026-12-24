@@ -1252,3 +1252,22 @@ async def test_read_options_still_raises_when_the_page_budget_runs_out_12_23():
         if kind == 'click':raise ActionBudgetExhausted('hour', 0)
     s.before_act = gate
     with pytest.raises(ActionBudgetExhausted):await ls.read_options(s)
+
+
+async def test_read_options_stops_on_a_stop_error_without_a_type_12_23():
+    # 12-23 复审：管理员接管、任务已暂停、冷静期拒绝都是没标类型的错误（workbench.WebSession._act），不能当成“这一项没读到”接着点下一个。
+    s = options_session();stops = []
+    def gate(kind):
+        if kind == 'click':stops.append(kind);raise SourcingError('岗位任务已暂停，取消后续页面操作')
+    s.before_act = gate
+    with pytest.raises(SourcingError, match='任务已暂停'):await ls.read_options(s)
+    assert len(stops) == 1 and s.context.clicks == []
+
+
+async def test_read_options_reports_the_dialog_behind_a_click_timeout_12_23():
+    # 12-23 复审：点击超时是弹窗盖住造成的：先查页面、报出弹窗，不能先按 Esc 把它关掉。
+    def on_click(page, info):
+        page.html = page.html.replace('</body>', DIALOG + '</body>');raise TimeoutError('Locator.click: Timeout 15000ms exceeded.')
+    s = options_session();s.clicks[ls.SEARCH_URL] = on_click
+    with pytest.raises(SourcingError) as raised:await ls.read_options(s)
+    assert raised.value.error_level == 'page' and raised.value.error_code == 'unknown_dialog' and s.context.keys == []

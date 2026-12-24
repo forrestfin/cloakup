@@ -732,12 +732,14 @@ async def _options(session, page):
             await session._act('key', lambda: page.keyboard.press('Escape'));await _pause(.5, .2, 1.5)
         except Exception as exc:
             # 单项问题只缺这一项：盖住、控件不在（单条级 SourcingError），或点击超时（浏览器的 TimeoutError，下拉可能已展开，按 Esc 收起）。
-            # 页面级问题、风险提示、页面预算用完和其他错误照常抛出。
+            # 页面级问题、风险提示、页面预算用完、没标类型的停止（管理员接管、任务暂停、冷静期拒绝）和其他错误照常抛出。
             timeout = type(exc).__name__ == 'TimeoutError'
-            item = isinstance(exc, SourcingError) and exc.error_level != 'page' and exc.error_code != 'action_budget'
+            item = isinstance(exc, SourcingError) and exc.error_level == 'item' and exc.error_code != 'action_budget'
             if not (timeout or item):raise
             log('state', type='liepin_search', step='option_unread', field=field, exception_type=type(exc).__name__)
-            if timeout:await session._act('key', lambda: page.keyboard.press('Escape'));await _pause(.5, .2, 1.5)
+            if timeout:
+                await _guard(session, page, SEARCH_PATH)  # 超时可能是弹窗盖住的：先查页面，按 Esc 会把它关掉
+                await session._act('key', lambda: page.keyboard.press('Escape'));await _pause(.5, .2, 1.5)
     await _guard(session, page, SEARCH_PATH)
     return {k: found[k] for k in OPTION_FIELDS if found.get(k)}
 
@@ -753,7 +755,7 @@ async def read_options(session) -> dict:
         try:return await _options(session, page)
         except SourcingError as exc:
             # 单条失败可能是刚弹出的登录、验证或弹窗造成的：抛出前再查一次，查到就换成页面级问题。
-            if not liepin_jobs._page_level(exc) and exc.error_code != 'action_budget':await _guard(session, page, SEARCH_PATH)
+            if exc.error_level == 'item' and exc.error_code != 'action_budget':await _guard(session, page, SEARCH_PATH)
             raise
     except BaseException as exc:
         page_level = liepin_jobs._page_level(exc);raise
