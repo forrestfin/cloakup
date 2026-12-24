@@ -269,18 +269,25 @@ def raise_if_blank(state, kind):
                             + '，仍不正常；任务先停下，没有发送任何消息', error_level='page', error_code='page_blank')
 
 
-async def _heal_blank(session, kind, state):
+async def _heal_blank(session, kind, state, steps=()):
+    """steps：这次已经做过的步骤；已经刷新过的不再刷新。"""
+    from .account_execution import ActionBudgetExhausted
     db = getattr(getattr(session, 'manager', None), 'db', None)
     cause = state['reason']
-    steps = []
+    steps = list(steps)
     doc = blank_doc(db) if db is not None else {}
-    if doc.get('refreshes', 0) < BLANK_REFRESH_DAILY:
+    if 'reload' not in steps and doc.get('refreshes', 0) < BLANK_REFRESH_DAILY:
         if db is not None:
             db.put(BLANK, 'boss', {**doc, 'refreshes': doc['refreshes'] + 1})
         log('state', type='page_health', kind=kind, step='reload', attempt=1, reason=cause, blank=True)
         steps.append('reload')
         await asyncio.sleep(jitter(4))
-        await session.navigate(PAGES[kind][0])
+        try:
+            await session.navigate(PAGES[kind][0])
+        except ActionBudgetExhausted:
+            if db is not None:  # 没刷新成，不占今天的次数
+                db.put(BLANK, 'boss', {**blank_doc(db), 'refreshes': doc['refreshes']})
+            raise
         state = await _settle(session, kind)
         if state['healthy']:
             log('state', type='page_health', kind=kind, step='healed', healed_by='reload', reason=cause)
@@ -343,7 +350,7 @@ async def heal(session, kind, *, force=False, advisor=True, advisor_key=None):
             _record(session, kind, state, 'needs_admin')
             return state
         if state['reason'] in BLANK_REASONS:
-            return await _heal_blank(session, kind, state)
+            return await _heal_blank(session, kind, state, steps)
     log('state', type='page_health', kind=kind, step='tab_reset', reason=state['reason'])
     steps.append('tab_reset')
     try:

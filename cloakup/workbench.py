@@ -1246,8 +1246,10 @@ class Workbench:
                         member=next((m for m in self.account_execution.members() if m['id']==task_id),None)
                         last=((member or {}).get('history') or [{}])[-1];asked=vars(self).get('auto_release_admin',{}).get(task_id)
                         # 管理员点继续触发的：点之后任务状态没再变过、也不是风险提示暂停，就恢复；系统触发的只恢复因 release_changed 暂停的。
+                        # 12-24 issue #86：BOSS 的登录失效、验证、风险提示都用 platform_risk_notice 暂停；管理员在看到它之后点的“继续”算数，验收通过就恢复。
                         # 11-28 二批终审：风险提示晚于管理员最后一次恢复（或点继续）的，一律不由这里恢复。
-                        wanted=(release_waiting(member) or bool(asked and member and member['status']!='running' and last.get('at',0)<=asked and last.get('reason')!='platform_risk_notice')) and not risk_unacknowledged(member,asked)
+                        wanted=(release_waiting(member) or bool(asked and member and member['status']!='running' and last.get('at',0)<=asked
+                                                                   and (last.get('reason')!='platform_risk_notice' or member_platform(self,task_id)=='boss' and asked>(account_incident.current(self.account_execution.db).get('last_seen_at') or 0)))) and not risk_unacknowledged(member,asked)
                         resumed=[]
                         if wanted:
                             await self.start_account_task(task_id,actor='system',reason=AUTO_RELEASE_REASON);resumed.append(task_id)
@@ -2092,7 +2094,6 @@ class Workbench:
             # 更新前留下的、还没确认过的风险提示：同样从这次恢复开始低速，不算次数。
             member=next((m for m in self.account_execution.members() if m['id']==task_id),None)
             if risk_unacknowledged(member) and not incident.get('open') and member['platform_risk']['at']>(incident.get('closed_at') or 0):account_incident.note(self.account_execution.db,'platform_risk',counted=False)
-            account_incident.resumed(self.account_execution.db)
         # 异常还没结束或在低速期里：这次启动后的第一轮只读。
         if boss and account_incident.limited(self.account_execution.db) and reason not in READONLY_RESUME_REASONS:readonly='incident_resumed'
         else:readonly=reason if reason in READONLY_RESUME_REASONS else None
@@ -2114,11 +2115,13 @@ class Workbench:
                 current['restart_readonly_reasons']={**(current.get('restart_readonly_reasons') or {}),**{cid:readonly for cid in ids}}
                 current['restart_readonly_tried']=[cid for cid in current.get('restart_readonly_tried') or [] if cid not in ids]  # 12-10：新一次只读核对，重新算“试过没有”
             self.persist(current)
+            if boss and admin:account_incident.resumed(self.account_execution.db)  # 真正启动了才算管理员恢复过
             self.account_execution.set_task(task_id,ids,'running',actor=actor,reason=reason,**ekw)
             if lowered:Workbench.level_reset_event(self,current,platform)
             return {'id':current['id'],'environment_id':env}
         # A single owner per platform runs all of that platform's memberships, never one loop per task.
         result=await self.create({'mode':ACCOUNT_RUNNER_MODES[platform],'params':{'case_ids':all_ids,'continuous':True,'new_contacts':True}},internal=True)
+        if boss and admin:account_incident.resumed(self.account_execution.db)
         self.account_execution.set_task(task_id,ids,'running',actor=actor,reason=reason,**ekw)
         owner=self.jobs[result['id']];owner['account_runner']=True;owner['task']=runner_task(platform,'招聘账号执行器 · 统一收件与岗位调度')
         # 执行器出错后由看护自动重启、代码更新后自动发布再恢复、页面问题处理好后系统恢复（page_recovered）：

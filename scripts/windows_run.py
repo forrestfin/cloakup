@@ -60,7 +60,7 @@ def load_env(root: Path) -> dict[str, str]:
     password = folder / 'postgres-password'
     if not password.exists():raise SystemExit('找不到 ' + str(password) + '：没有数据库密码，工作台无法连接本机 Postgres。请先按迁移文档建好数据库并放入密码文件，再运行启动器。')
     values.setdefault('CLOAKUP_SCHEME_SOURCE', '0')  # 12-04：Windows 机器默认跟随仓库里的方案；调方案的那台在 runtime.env 写 CLOAKUP_SCHEME_SOURCE=1
-    if not os.environ.get('CLOAKBROWSER_AUTO_UPDATE'):values.setdefault('CLOAKBROWSER_AUTO_UPDATE', 'false')  # 12-24：浏览器不自己更新版本，由管理员安排（手册 §10.2）；已显式设置的值优先
+    if not (os.environ.get('CLOAKBROWSER_AUTO_UPDATE') or values.get('CLOAKBROWSER_AUTO_UPDATE')):values['CLOAKBROWSER_AUTO_UPDATE'] = 'false'  # 12-24：浏览器不自己更新版本，由管理员安排（手册 §10.2）；已显式设置的值优先
     values['DATABASE_URL'] = 'postgresql+psycopg://cloakup:' + quote(password.read_text(encoding='utf-8').strip(), safe='') + '@127.0.0.1:5432/cloakup'
     values.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8', CLOAKUP_BIND_HOST='127.0.0.1', CLOAKUP_PUBLIC_PORT=PORT)  # 12-09 Windows 上不提供 VNC 画面：不再设 noVNC 目录和 VNC 端口
     return {k: v for k, v in values.items() if v}

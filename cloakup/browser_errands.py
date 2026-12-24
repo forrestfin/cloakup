@@ -660,7 +660,8 @@ async def _run_one(manager, job, session, record, actor):
         if platform_of(record) != 'boss':
             try:return await _platform_failed(manager, job, session, record, actor, exc)
             finally:_after_rebind(manager, record)
-        page = exc if isinstance(exc, SourcingError) and str(exc) in (boss_jobs.LOGIN, boss_jobs.CHALLENGE) else None
+        # 12-24 issue #86：推荐牛人页空白（page_blank）同样是页面级问题，暂停整个 BOSS 任务。
+        page = exc if isinstance(exc, SourcingError) and (str(exc) in (boss_jobs.LOGIN, boss_jobs.CHALLENGE) or getattr(exc, 'error_code', None) == 'page_blank') else None
         if page is None and record['kind'] == 'job_bind':page = await _page_problem(session)
         error = str(page or exc)[:300] or type(exc).__name__
         _finish(manager, record, 'failed', actor=actor, error=error)

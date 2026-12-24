@@ -888,6 +888,19 @@ def _preview_hash(row):
     return preview,hashlib.sha256(preview.encode()).hexdigest()
 
 
+async def _paced_recheck(manager,job,session,case,row,old):
+    """打开一条放下的会话复核；低速期先等够间隔（12-24）。没真正打开就中断的（滚动或页面操作到上限、任务暂停），列表摘要退回原值，下次仍算有新消息。"""
+    store=manager.cases
+    try:
+        await wait_for_burst(manager,job,case,adapter_of(session))
+        return await recheck_deferred_chat(manager,job,session,store.load(case['id']),row)
+    except SourcingError:
+        fresh=store.load(case['id']);previews=fresh.setdefault('deferred_chat_preview',{})
+        if old is None:previews.pop(row['chat_id'],None)
+        else:previews[row['chat_id']]=old
+        store.save(fresh);raise
+
+
 async def _recheck_withdrawn_chat(manager,job,session,case,row):
     """撤下岗位的放下会话：摘要文字变了、且最后一条是候选人发的，才复核一次（第一次看到时有未读也复核）。
     摘要只看文字不看未读：打开会话会清掉未读，管理员手动回复只改成我方消息，都不算候选人新消息。
@@ -899,7 +912,7 @@ async def _recheck_withdrawn_chat(manager,job,session,case,row):
     first=chat_id not in previews;old=previews.get(chat_id)
     previews[chat_id]=row_hash;store.save(fresh)
     if OWN_PREVIEW.search(preview) or (first and not row.get('unread')):return
-    ok=await recheck_deferred_chat(manager,job,session,store.load(case['id']),row)
+    ok=await _paced_recheck(manager,job,session,case,row,old)
     fresh=store.load(case['id'])
     if ok is None:
         # 页面有草稿、掉登录或验证，没真正复核：摘要退回原值，下次再试。
@@ -925,7 +938,7 @@ async def _recheck_active_deferred_chat(manager,job,session,case,row):
     message=old is not None and old!=row_hash and not OWN_PREVIEW.search(preview)
     if old!=row_hash:previews[chat_id]=row_hash;store.save(fresh)
     if not message and not deferred_recheck_due(fresh,chat_id):return
-    ok=await recheck_deferred_chat(manager,job,session,store.load(case['id']),row)
+    ok=await _paced_recheck(manager,job,session,case,row,old)
     if ok is None and message:
         fresh=store.load(case['id']);fresh.setdefault('deferred_chat_preview',{})[chat_id]=old;store.save(fresh)
     return ok
@@ -2898,7 +2911,8 @@ async def recheck_blank_pause(manager,job,session):
         if doc.get('resumes',0)>=BLANK_DAILY_RESUMES:return stop('resumes')
         if doc.get('refreshes',0)>=page_health.BLANK_REFRESH_DAILY:return stop('refreshes')
         return None
-    if doc.get('result')!='waiting' or now<(doc.get('next_at') or 0):return None
+    # checking：上次检查到一半被强行结束，接着看（同时只有一个检查，靠下面的锁）。
+    if doc.get('result') not in ('waiting','checking') or now<(doc.get('next_at') or 0):return None
     def allowed(member):
         try:schedule=db.get('task',member['id'])['config'].get('schedule')
         except (FileNotFoundError,KeyError):schedule=None
@@ -2917,6 +2931,8 @@ async def recheck_blank_pause(manager,job,session):
     async with lock:
         kind=doc.get('kind') or 'chat';save(result='checking',blocked=None,checked_at=now)
         log('state',type='page_blank',step='recheck',platform='boss',page=kind,task_ids=sorted(m['id'] for m in ready),actor='system',reason='two_hours_later')
+        # 出错停下的那次运行还记着当时的岗位，任务暂停时按它拦下一切页面动作（WebSession._act）；这次检查不属于哪个岗位，先摘下。
+        active=(job or {}).pop('active_case_id',None)
         try:
             problem=await _look_again(manager,P,session,kind)
         except PlatformRiskNotice as exc:_risk_stop(manager,job,exc.notice)
@@ -2924,6 +2940,8 @@ async def recheck_blank_pause(manager,job,session):
         except ActionBudgetExhausted as exc:
             doc.update(page_health.blank_doc(db));save(result='waiting',next_at=exc.next_at);return None
         except Exception as exc:problem='检查没有完成（'+type(exc).__name__+'）'
+        finally:
+            if active is not None:job['active_case_id']=active
         fresh=page_health.blank_doc(db);doc.update(refreshes=fresh.get('refreshes',0),day=fresh['day'])  # heal 里记过刷新次数
         if problem:return stop(problem)
         still={m['id'] for m in mine()};resumed=[];failed=[]
@@ -2945,7 +2963,13 @@ async def _look_again(manager,P,session,kind):
     """再看一次空白的那一页（最多刷新 1 次），推荐页看完回到沟通页。返回没恢复的原因，正常返回 None。"""
     from . import page_health
     from .selection_recovery import PAGE_PROBLEMS
-    if page_health.kind_of(getattr(session.page,'url',''))!=kind:await session.navigate(page_health.PAGES[kind][0])
+    here=page_health.kind_of(getattr(session.page,'url',''))
+    if here!=kind:
+        # 离开之前先只读看一眼当前页：登录页、验证、风险提示或没发出去的文字都不动它（管理员可能正在处理）。
+        now=await page_health._settle(session,here or 'chat');_raise_access_problem(manager,P,now.get('reason'))
+        if now.get('has_draft'):return PAGE_PROBLEMS['draft_present']
+        if now.get('needs_admin'):return PAGE_PROBLEMS.get(now.get('reason')) or '页面需要管理员处理'
+        await session.navigate(page_health.PAGES[kind][0])
     state=await page_health.heal(session,kind,force=True,advisor=False)
     _raise_access_problem(manager,P,state.get('reason'))
     if state.get('has_draft'):return PAGE_PROBLEMS['draft_present']

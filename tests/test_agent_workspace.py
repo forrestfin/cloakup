@@ -572,6 +572,19 @@ async def test_admin_resume_hitting_release_changed_starts_the_flow_and_resumes_
     assert calls['starts']==[(t['id'],'system','auto_release_after_code_change')]
 
 
+@pytest.mark.parametrize('later',[False,True])
+async def test_12_24_continue_after_a_boss_incident_and_a_code_update_really_resumes(setup,monkeypatch,later):
+    # issue #86：登录失效用 platform_risk_notice 暂停；更新代码后点“继续”，提示说几分钟后自动恢复，原来发布完却不恢复。点了之后又看到异常的不恢复。
+    from cloakup import account_incident
+    from cloakup.agent_workspace import StartBlocked
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch,actor='system',reason='platform_risk_notice')
+    account_incident.note(m.account_execution.db,'login_required')
+    with pytest.raises(StartBlocked,match='不需要再点'):await m.account_task_action(t['id'],{'action':'resume'})
+    if later:account_incident.note(m.account_execution.db,'login_required')
+    await m.auto_release_flows[t['id']]
+    assert calls['starts']==([] if later else [(t['id'],'system','auto_release_after_code_change')])
+
+
 async def test_page_heal_precondition_triggers_the_flow(setup,monkeypatch):
     # 11-28：页面自愈恢复前查到 release_changed：发起自动验收发布（页面自愈下次检查再恢复任务）
     lab,m,t,c,calls=_auto_release(setup,monkeypatch,reason='selection_blocked:page')

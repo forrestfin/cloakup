@@ -200,7 +200,7 @@ def _account_docs(db,platform:str)->list[tuple[str,str]]:
     from .greeting_policy import key as greeting_key
     A=sp.adapter_for(platform);env=A.environment_id
     want=[('action_budget',env),('executor_duty',env),('platform_quota',platform),('outreach_level',platform),(LIST,LIST_ID if platform=='boss' else platform),
-          ('page_health',A.state_key),('page_recovery',page_problem_key(platform)),('system_draft',A.state_key),('inbox_catchup',platform)]
+          ('page_health',A.state_key),('page_recovery',page_problem_key(platform)),('system_draft',A.state_key),('inbox_catchup',platform),('account_incident',platform)]
     found=[(k,i) for k,i in want if db.revision(k,i)]
     for kind in ('chat_import_job_'+platform,'chat_reload_day' if platform=='boss' else 'chat_reload_day_'+platform):found+=[(kind,i) for i,_ in db.revisions(kind)]
     cases={c['id'] for c in _platform_cases(db,platform)}
@@ -245,6 +245,9 @@ def apply(manager,platform:str,handover_id:str,now:float,snapshot:dict)->None:
     db=manager.db;mark={'at':now,'id':handover_id};used=in_use(db,platform)
     for kind,docs in snapshot['docs'].items():
         for key in docs:db.delete(kind,key)
+    # 12-24 issue #86：旧账号的异常不带给新账号（否则没点过“继续”就不能重新绑定职位，没重新绑定又点不了“继续”）；还没过完的低速期照旧过完。
+    low=((snapshot['docs'].get('account_incident') or {}).get(platform) or {}).get('low_speed_until') or 0
+    if low>now:db.put('account_incident',platform,{'id':platform,'open':False,'low_speed_until':low})
     for rid,rec in snapshot['errands'].items():db.put('browser_errand',rid,{**rec,'status':'failed','finished_at':now,'error':ERRAND_ERROR})
     marked=0
     for raw in snapshot['cases'].values():
