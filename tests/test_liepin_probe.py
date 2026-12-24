@@ -4,7 +4,7 @@ import json
 from types import SimpleNamespace as NS
 
 from cloakup import liepin_probe as lp
-from tests.liepin_dom import evaluate
+from tests.liepin_dom import evaluate, fixture
 
 HTML = '''<html><head><title>张某某的简历</title></head><body>
 <div class="search-bar" data-tlg-scm="abc" data-v-1x2y="">
@@ -155,3 +155,88 @@ async def test_capture_masks_ids_in_tab_and_link_paths():
 def test_vocab_covers_the_ask_resume_toolbar_12_06():
     # 12-06：管理员第一次亲手点“索要简历”，点击前后各采集一次会话页；界面用词表要能留下工具栏按钮与卡片类消息的固定用词（仍不含岗位或行业的词）。
     assert {'索要简历', '索要附件', '附件简历', '索要手机', '索要微信', '同意', '拒绝'} <= set(lp.UI_VOCAB)
+
+
+# ---- 12-23 猎聘搜索先收紧 Task 6：行业、当前职位、其他城市的弹层只有固定界面用词表的采集看不出有哪些选项；找人页的条件区和弹层里另留选项文字。----
+def _search_page(extra):
+    # 条件区是夹具原样；结果列表里另插一张带姓名、公司、年龄的卡片；extra 是挂在 body 末尾的弹层。
+    card = '<div class="card"><span class="name">赵某某</span><span class="comp">示例隐名公司</span><span class="age">37岁</span></div>'
+    html = fixture('search.html').replace('<div class="result-list wrap">', '<div class="result-list wrap">' + card)
+    assert card in html
+    return html.replace('</body>', extra + '</body>')
+
+
+def _modal(title, body):
+    return '<div class="ant-modal" role="dialog"><div class="ant-modal-content"><div class="ant-modal-title">%s</div><div class="ant-modal-body">%s</div></div></div>' % (title, body)
+
+
+async def _options(html, url='https://h.liepin.com/search/getConditionItem'):
+    capture = await lp.capture_tabs(session_of(Page(url, html)), options=True)
+    tab = capture['tabs'][0]
+    return [n['option'] for n in tab['skeleton'] if 'option' in n], json.dumps(capture, ensure_ascii=False)
+
+
+async def test_search_page_capture_keeps_option_texts_but_no_people_12_23():
+    popups = (_modal('选择行业', '<ul><li>示例行业甲</li><li>  示例行业乙  </li></ul>') +
+              '<div class="antd-lp-city"><span>示例城市戊</span></div>' +
+              '<div class="ant-popover"><span>示例职能甲</span></div>' +
+              '<div class="ant-select-dropdown"><div class="ant-select-item-option">近三天活跃</div></div>')
+    options, dumped = await _options(_search_page(popups))
+    assert {'选择行业', '示例行业甲', '示例行业乙', '示例城市戊', '示例职能甲', '近三天活跃', '目前城市', '示例城市甲', '活跃度', '跳槽频率'} <= set(options)
+    for secret in ('赵某某', '示例隐名公司', '37岁'):
+        assert secret not in dumped
+    assert '年龄' not in options and '性别' not in options and all(len(o) <= 20 for o in options)
+
+
+async def test_age_gender_inputs_and_long_texts_keep_no_option_12_23():
+    html = _search_page(_modal('选择行业', '<textarea>管理员打的字</textarea><input value="输入框里的字"><p>' + '长' * 21 + '</p><div class="result-list"><span>结果内的人</span></div>'))
+    html = html.replace('class="ant-input ant-input-lg age-input" value=""', 'class="ant-input ant-input-lg age-input" value="31"')
+    html = html.replace('<span class="search-item-title">年龄</span>', '<span class="search-item-title">年龄</span><span>25-35岁</span>')
+    html = html.replace('sexSelectStyle gray ant-select-single ant-select-show-arrow"><div class="ant-select-selector">', 'sexSelectStyle gray ant-select-single ant-select-show-arrow"><div class="ant-select-selector"><span>女士</span>')
+    assert '25-35岁' in html and '女士' in html
+    options, dumped = await _options(html)
+    for secret in ('25-35岁', '女士', '管理员打的字', '输入框里的字', '长' * 21, '结果内的人'):
+        assert secret not in dumped
+
+
+async def test_gender_dropdown_and_hidden_popups_keep_no_option_12_23():
+    drop = '<div class="ant-select-dropdown%s"><div class="ant-select-item-option">%s</div></div>'
+    html = _search_page(drop % ('', '性别选项甲')).replace('sexSelectStyle gray', 'sexSelectStyle ant-select-open gray')
+    options, dumped = await _options(html)
+    assert '性别选项甲' not in dumped and '示例城市甲' in options
+    hidden = drop % (' ant-select-dropdown-hidden', '收起的选项') + '<div class="ant-popover ant-popover-hidden"><span>收起的卡片</span></div>'
+    options, dumped = await _options(_search_page(hidden))
+    assert '收起的选项' not in dumped and '收起的卡片' not in dumped
+
+
+async def test_resume_and_contact_dialogs_keep_no_option_12_23():
+    # 找人页上的弹窗也可能是简历预览或开聊、推荐窗：按登记的定位和弹窗标题认出来，整个弹层不留文字（连同旁边的称呼、标题）。
+    preview = _modal('钱某某', '<div class="resume-detail-basic-info"><h4 class="name">钱某某</h4></div><div class="resume-detail-template"><p>示例前公司</p></div><span>在职状态</span>')
+    popover = '<div class="ant-popover"><span>孙某某</span><div class="new-resume-personal"><span>示例前单位</span></div></div>'
+    contact = _modal('请选择职位开聊', '<span>示例开聊职位</span>')
+    recommend = _modal('已向李**发送打招呼语', '<span>周**</span>')
+    options, dumped = await _options(_search_page(preview + popover + contact + recommend))
+    for secret in ('钱某某', '示例前公司', '在职状态', '孙某某', '示例前单位', '示例开聊职位', '李**', '周**'):
+        assert secret not in dumped
+    assert '示例城市甲' in options
+
+
+async def test_other_pages_keep_no_option_and_python_blocks_again_12_23():
+    popups = _modal('选择行业', '<li>示例行业甲</li>') + '<div class="antd-lp-city"><span>示例城市戊</span></div>'
+    for url in ('https://h.liepin.com/im/showmsgnewpage', 'https://h.liepin.com/resume/showresumedetail/'):
+        options, dumped = await _options(_search_page(popups), url)
+        assert options == [] and '示例行业甲' not in dumped and '示例城市' not in dumped
+    raw = {'skeleton': [{'d': 0, 'tag': 'li', 'option': text} for text in ('示例行业甲', '长' * 21, '', 5)]}
+    assert [n.get('option') for n in lp._clean(raw, '/search/getConditionItem')[0]] == ['示例行业甲', None, None, None]
+    assert all('option' not in n for n in lp._clean(raw, '/im/showmsgnewpage')[0])
+
+
+async def test_only_the_admin_capture_keeps_option_texts_12_23(tmp_path):
+    # 系统自己记骨架（推荐窗的 × 认不出时，liepin_contact）不带选项文字，只有管理员点的采集带。
+    html = _search_page(_modal('选择行业', '<li>示例行业甲</li>'))
+    auto = await lp.capture_tabs(session_of(Page('https://h.liepin.com/search/getConditionItem', html)))
+    assert all('option' not in n for n in auto['tabs'][0]['skeleton']) and '示例行业甲' not in json.dumps(auto, ensure_ascii=False)
+    manager = _manager(session=session_of(Page('https://h.liepin.com/search/getConditionItem', html)))
+    manager.root = tmp_path
+    summary = await lp.probe(manager)
+    assert '示例行业甲' in (tmp_path / summary['file']).read_text(encoding='utf-8')
