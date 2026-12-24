@@ -671,3 +671,40 @@ state.liepin_search_options={pending:true,waiting:'<b>时段外'};
 html=searchPresetPanel(c);assert(el(html,'data-sp-options').disabled&&html.includes('&lt;b&gt;时段外')&&!html.includes('<b>时段外'),html);
 const q=errandQueue([{kind:'search_options',status:'pending'}]);assert(q.waiting.length===1&&errandName(q.waiting[0])==='读取猎聘搜索条件选项',JSON.stringify(q));
 ''',with_agents=True)
+
+
+def test_search_preset_form_picks_from_the_page_options_12_23():
+    # 12-23：期望城市、统招、院校、活跃度、跳槽频率从读到的选项里选；没读过选项时停用并提示先读取；存着的旧值不在选项里要标出来、不能悄悄丢掉。
+    run_js(r'''
+const five=['expected_city','enrollment','school','active','job_hop'],names=['期望城市','统招要求','院校要求','活跃度','跳槽频率'];
+const c=state.cases.find(x=>x.id==='cl');c.job_sourcing={search_preset:{fixed:{active:'旧<活跃'},note:''}};ui.searchPresetEdit='tl:cl';
+const label=(html,name)=>{const m=html.match(new RegExp('<label>'+name+'(?:(?!</label>).)*</label>'));assert(m,'missing '+name+' '+html);return m[0];};
+let html=searchPresetPanel(c);
+for(const n of names){const l=label(html,n);assert(/<select disabled/.test(l)&&l.includes('请先读取猎聘选项'),n+' not disabled '+l);}
+for(const k of five)assert(!html.includes('<select name="'+k+'"'),k+' can be picked without options');
+assert(html.includes('<input type="hidden" name="active" value="旧&lt;活跃">'),'stored value would be dropped silently');
+state.liepin_search_options={at:1,fields:{expected_city:['武汉'],enrollment:['选项甲'],school:['选项丁'],active:['选项乙'],job_hop:['选项丙']},missing:[]};
+c.job_sourcing.search_preset.fixed.enrollment='选项甲';html=searchPresetPanel(c);
+for(const k of five)assert(html.includes('<select name="'+k+'"')&&!html.includes('<input name="'+k+'"')&&!html.includes('type="hidden" name="'+k+'"'),k+' is not a select');
+assert(/<option value="选项甲" selected>选项甲</.test(label(html,'统招要求')),'enrollment not prefilled');
+assert(label(html,'活跃度').includes('<option value="旧&lt;活跃" selected>旧&lt;活跃（猎聘上没有这一项，请重选）</option>'),label(html,'活跃度'));
+assert(!label(html,'期望城市').includes('请重选'),'unset field flagged');
+let values={};globalThis.FormData=class{constructor(){}get(k){return values[k]??null;}};
+const submit=async v=>{values=v;calls.length=0;const form={dataset:{spSave:'',task:'tl',spCase:'cl',persist:'sp-tl:cl'}};for(const [type,fn] of handlers)if(type==='submit')fn({target:form,preventDefault(){}});await new Promise(r=>setTimeout(r,0));return calls[0][1].search_preset.fixed;};
+const all={expected_city:'武汉',enrollment:'选项甲',school:'选项丁',active:'选项乙',job_hop:'选项丙'};
+const sent=await submit(all);assert(five.every(k=>sent[k]===all[k])&&Object.keys(sent).length===5,JSON.stringify(sent));
+assert(Object.keys(await submit({})).length===0,'empty fields sent');
+const want=['期望城市：武汉','统招要求：选项甲','院校要求：选项丁','活跃度：选项乙','跳槽频率：选项丙'];
+const sum=spSummary(all);for(const t of want)assert(sum.includes(t),t+' '+JSON.stringify(sum));
+ui.searchPresetEdit=null;c.search_recent=[{at:1,conditions:all,total:9,not_applied:['school','keywords','<b>']},{at:2,conditions:all,total:9,not_applied:[]}];
+html=searchPresetPanel(c);assert(html.includes('没生效：院校要求、关键词、&lt;b&gt;')&&html.split('没生效').length===2,html);
+''',with_agents=True)
+
+
+def test_rehearsal_shows_the_admin_conditions_12_23():
+    # 12-23：首聊演练记录里的实际条件和“页面上没填”也认得新增的几项。
+    run_js(r'''
+const reh=rehearsalConditions({expected_city:'武汉',enrollment:'选项甲',school:'选项丁',active:'选项乙',job_hop:'选项丙'});
+assert(reh==='期望城市：武汉；统招要求：选项甲；院校要求：选项丁；活跃度：选项乙；跳槽频率：选项丙',reh);
+for(const [k,n] of [['expected_city','期望城市'],['enrollment','统招要求'],['school','院校要求'],['job_hop','跳槽频率']])assert(RH_SKIP[k]===n,'RH_SKIP '+k);
+''',with_sourcing=True)

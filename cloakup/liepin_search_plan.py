@@ -47,6 +47,9 @@ SEARCH_SCHEMA = {
         'industry': _TEXT, 'current_title': _TEXT, 'active': _TEXT,
     },
 }
+# 12-23：只由管理员设置的条件，值是找人页上的选项文字。模型的输出格式（SEARCH_SCHEMA）里没有这四项；程序用的条件（CONDITION_SCHEMA）里可有可无，旧审计仍合格。
+ADMIN_FIELDS = ('expected_city', 'enrollment', 'school', 'job_hop')
+CONDITION_SCHEMA = {**SEARCH_SCHEMA, 'properties': {**SEARCH_SCHEMA['properties'], **{k: _TEXT for k in ADMIN_FIELDS}}}
 
 SYSTEM = (
     '你是招聘寻访助手，为人才库找人页定搜索条件。输入 job 是职位名和职位描述中可引用的句子，facts 是已确认的岗位事实，'
@@ -65,6 +68,7 @@ SYSTEM = (
     # 12-04 现场：条件一直是“5-10年”，被初筛筛掉的全是某类从业经验没满年限（前面做过别的工作），10 年以上工龄的人反而被排除。
     '工作年限是总工龄，不是某一类工作的年限：必须项要求某类经验满 N 年时，工龄下限要比 N 高两年左右且不设上限，写成 [最少年数, 50]，'
     '不要用“N-更高”这样的区间把更资深的人排除在外。'
+    'active 是活跃度；有 active_options 时只能照原样填其中一项或 null。'
     '不得以年龄、性别或任何与岗位无关的个人特征作为条件。'
     # 12-04 管理员：岗位页“猎聘搜索条件”。
     'fixed 是管理员定死的条件，照原样填写这些字段，其余字段围绕它们定；admin_note 是管理员对找人方向的补充说明，作为参考，不能突破上述限制。'
@@ -74,28 +78,42 @@ SYSTEM = (
 
 # 12-04 管理员：岗位页“猎聘搜索条件”（job_sourcing.search_preset）。固定条件只能是找人页上真实能填的这几项，永不含年龄、性别；
 # 由管理员定死、覆盖模型给的同名字段。补充说明脱敏后送给模型参考。不进寻访配置与发布快照，由岗位变更在执行器安全点换上。
-PRESET_FIELDS = ('years', 'education', 'city', 'titles', 'companies', 'keywords', 'active')
+PRESET_FIELDS = ('years', 'education', 'city', 'titles', 'companies', 'keywords', 'active') + ADMIN_FIELDS
+OPTION_NAMES = {'city': '城市', 'expected_city': '期望城市', 'enrollment': '统招要求', 'school': '院校要求', 'active': '活跃度', 'job_hop': '跳槽频率'}
 NOTE_LIMIT = 200
 
 
-def checked_preset(value) -> dict:
-    """校验岗位的搜索条件预设，返回 {'fixed': {...}, 'note': str}；不合格抛 ValueError（给管理员看的中文）。None 视为空。"""
+def _check_options(fixed, options):
+    """保存时核对所选文字在从找人页读回的选项里；这一项没读到过选项就先请管理员读取（城市除外：没有选项时照旧可以自己填）。"""
+    for field, name in OPTION_NAMES.items():
+        if fixed.get(field) is None:continue
+        known = (options.get('fields') or {}).get(field)
+        if not known:
+            if field == 'city':continue
+            raise ValueError(f'请先读取猎聘选项，再设置{name}')
+        if fixed[field] not in known:raise ValueError(f'{name}「{fixed[field]}」不在猎聘的选项里，请重选；选项有变化时先重新读取')
+
+
+def checked_preset(value, options=None) -> dict:
+    """校验岗位的搜索条件预设，返回 {'fixed': {...}, 'note': str}；不合格抛 ValueError（给管理员看的中文）。None 视为空。
+    options：保存时传 options(db)，另核对所选文字在猎聘的选项里；读取已存的预设时不传，只查格式（选项后来变了，存着的照旧能用）。"""
     if value is None:return {'fixed': {}, 'note': ''}
     if not isinstance(value, dict) or set(value) - {'fixed', 'note'}:raise ValueError('搜索条件格式不对')
     fixed, note = value.get('fixed', {}), value.get('note', '')
     fixed, note = ({} if fixed is None else fixed), ('' if note is None else note)
     if not isinstance(fixed, dict):raise ValueError('固定条件格式不对')
-    if set(fixed) - set(PRESET_FIELDS):raise ValueError('固定条件只能是工作年限、学历、城市、职位名称、公司名称、关键词、活跃度')
+    if set(fixed) - set(PRESET_FIELDS):raise ValueError('固定条件只能是工作年限、学历、城市、职位名称、公司名称、关键词、活跃度、期望城市、统招要求、院校要求、跳槽频率')
     if isinstance(fixed.get('city'), str):  # 12-23：城市要与找人页选项一致，只收一个城市名、不带“市”
         city = fixed['city'].strip()
         if re.search(r'[、，,/\s]', city):raise ValueError('城市只能填一个')
         if len(city) > 2 and city.endswith('市'):city = city[:-1]
         fixed = {**fixed, 'city': city or None}
     for field, item in fixed.items():
-        try: jsonschema.validate(item, SEARCH_SCHEMA['properties'][field])
+        try: jsonschema.validate(item, CONDITION_SCHEMA['properties'][field])
         except jsonschema.ValidationError: raise ValueError('固定条件「' + field + '」格式不对') from None
     years = fixed.get('years')
     if isinstance(years, list) and years[0] > years[1]:raise ValueError('工作年限的最少年数不能大于最多年数')
+    if options is not None:_check_options(fixed, options)
     if not isinstance(note, str) or len(note.strip()) > NOTE_LIMIT:raise ValueError(f'补充说明最多 {NOTE_LIMIT} 字')
     return {'fixed': {k: fixed[k] for k in PRESET_FIELDS if k in fixed and fixed[k] is not None}, 'note': note.strip()}
 
@@ -119,13 +137,18 @@ def _clean(text, limit):
     except Exception as exc: raise ScreeningUnavailable('岗位资料脱敏失败，未发送模型') from exc
 
 
-def checked(conditions) -> dict:
-    """校验一组搜索条件；不合格抛 ScreeningUnavailable。"""
-    try: jsonschema.validate(conditions, SEARCH_SCHEMA)
+def checked(conditions, schema=CONDITION_SCHEMA) -> dict:
+    """校验一组搜索条件；不合格抛 ScreeningUnavailable。校验模型的输出时传 SEARCH_SCHEMA。"""
+    try: jsonschema.validate(conditions, schema)
     except Exception as exc: raise ScreeningUnavailable('搜索条件不合格') from exc
     years = conditions['years']
     if isinstance(years, list) and years[0] > years[1]: raise ScreeningUnavailable('搜索条件的工作年限范围不合格')
     return conditions
+
+
+def _model_fields(conditions) -> dict:
+    """只留模型能填的条件：管理员专设的四项（ADMIN_FIELDS）不送模型，免得它照着填。"""
+    return {k: v for k, v in conditions.items() if k not in ADMIN_FIELDS}
 
 
 def _history(history) -> list[dict]:
@@ -134,7 +157,7 @@ def _history(history) -> list[dict]:
         if not isinstance(item, dict): continue
         total, passed = item.get('total'), item.get('passed')
         if any(type(v) is not int or v < 0 for v in (total, passed)): continue
-        try: conditions = checked(item.get('conditions'))
+        try: conditions = _model_fields(checked(item.get('conditions')))
         except ScreeningUnavailable: continue
         fields = set(SEARCH_SCHEMA['properties']) | {'titles_scope', 'companies_scope', 'keywords_mode'}
         skipped = [x for x in item.get('skipped') or [] if isinstance(x, str) and x in fields]  # 只送条件名
@@ -221,8 +244,8 @@ def reusable(case, history):
     last = (history or [None])[-1]
     if not isinstance(last, dict) or type(last.get('total')) is not int or type(last.get('reviewed')) is not int:return None
     if not MIN_RESULTS <= last['total'] <= GOOD_MAX or last['reviewed'] < 2 or last.get('passed', 0) * 2 <= last['reviewed']:return None
-    try: return checked({**last['conditions'], **_preset(case)['fixed']})
-    except (ScreeningUnavailable, TypeError): return None
+    try: return checked({**_model_fields(last['conditions']), **_preset(case)['fixed']})  # 12-23：管理员取消固定的四项不残留
+    except (ScreeningUnavailable, TypeError, AttributeError): return None
 
 
 def build_payload(case: dict, history) -> dict:
@@ -240,7 +263,8 @@ def build_payload(case: dict, history) -> dict:
                'facts': [f for f in facts if f], 'must_haves': [t for t in must_haves if t], 'history': _history(history),
                'unsupported': list(UNSUPPORTED)}
     preset = _preset(case)
-    if preset['fixed']:payload['fixed'] = preset['fixed']
+    fixed = _model_fields(preset['fixed'])
+    if fixed:payload['fixed'] = fixed
     if preset['note']:payload['admin_note'] = _clean(preset['note'], NOTE_LIMIT)
     if not (payload['job']['title'] or payload['job']['lines'] or payload['facts'] or payload['must_haves']):
         raise ScreeningUnavailable('岗位资料为空，无法定搜索条件')
@@ -249,16 +273,20 @@ def build_payload(case: dict, history) -> dict:
 
 async def plan_search(manager, case: dict, history: list[dict], *, llm=None) -> dict:
     payload = build_payload(case, history)
+    db = getattr(manager, 'db', None)
+    active = (options(db).get('fields') or {}).get('active') if db is not None else None  # 12-23：读到过活跃度的选项，模型只能从里面选
+    if active:payload['active_options'] = active
     llm = _model(manager, llm)
     try: result = await llm.json(system=SYSTEM, content=json.dumps(payload, ensure_ascii=False), schema=SEARCH_SCHEMA, effort='low')
     except Exception as exc:
         log('model', type='liepin_search_plan', case_id=case.get('id'), result='unavailable', error_type=type(exc).__name__)
         raise ScreeningUnavailable('模型定搜索条件暂不可用') from exc
-    try: result = checked(result)
+    try: result = checked(result, SEARCH_SCHEMA)
     except ScreeningUnavailable:
         log('model', type='liepin_search_plan', case_id=case.get('id'), result='invalid')
         raise ScreeningUnavailable('模型给出的搜索条件不合格，未使用') from None
-    fixed = payload.get('fixed') or {}
+    if active and result['active'] not in active:result = {**result, 'active': None}
+    fixed = _preset(case)['fixed']
     result, steps = adjust(result, next_level(history), fixed=tuple(fixed))  # 12-23：按上一次结果的档位收紧或放宽
     result = checked({**result, **fixed})  # 管理员定死的条件覆盖模型给的同名字段
     log('model', type='liepin_search_plan', case_id=case.get('id'), result='ok', history=len(payload['history']), fixed=sorted(fixed), adjusted=steps)
@@ -269,10 +297,10 @@ async def plan_search(manager, case: dict, history: list[dict], *, llm=None) -> 
 
 
 def recent_searches(case, limit=3, db=None) -> list[dict]:
-    """12-04 岗位页“猎聘搜索条件”的最近效果：最近 limit 次实际搜索（新的在前）的条件、结果数、是否沿用上一批，以及审阅、通过人数（run_history 口径）。
+    """12-04 岗位页“猎聘搜索条件”的最近效果：最近 limit 次实际搜索（新的在前）的条件、结果数、是否沿用上一批、页面上没生效的条件名，以及审阅、通过人数（run_history 口径）。
     只取 search_run 审计与初筛结论里的计数。"""
     runs = _search_runs(case, db)
     stats = run_history(case, db, runs[-HISTORY_LIMIT:])
     out = [{'at': run['at'], 'conditions': stat['conditions'], 'total': stat['total'], 'reused': bool((run.get('details') or {}).get('reused')),
-            'reviewed': stat['reviewed'], 'passed': stat['passed']} for run, stat in zip(runs[-HISTORY_LIMIT:], stats)]
+            'reviewed': stat['reviewed'], 'passed': stat['passed'], 'not_applied': list((run.get('details') or {}).get('not_applied') or [])} for run, stat in zip(runs[-HISTORY_LIMIT:], stats)]
     return out[::-1][:limit]

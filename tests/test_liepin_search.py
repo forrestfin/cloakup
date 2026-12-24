@@ -15,7 +15,7 @@ from tests.liepin_dom import fixture, evaluate, run
 COND = {'keywords': {'mode': 'any', 'words': ['示例词一', '示例词二']}, 'titles': {'scope': 'current', 'words': ['示例职位甲']}, 'companies': {'scope': 'all', 'words': []},
         'city': '示例城市甲', 'years': '5-10年', 'education': '本科', 'unified': True, 'industry': '示例行业', 'current_title': None, 'active': '3天内活跃'}
 CASE = {'id': 'case1', 'platform_job': {'platform': 'liepin', 'encrypt_id': '12345678'}, 'job': {'label': '测试职位A'}}
-OPTIONS = {'switch-keyword-type': ['包含全部关键词', '包含任意关键词'], 'switch-type': ['全部', '目前', '过往'], 'sfilter-other-select': ['不限', '今天活跃', '3天内活跃', '一周内活跃']}
+OPTIONS = {'switch-keyword-type': ['包含全部关键词', '包含任意关键词'], 'switch-type': ['全部', '目前', '过往'], 'sfilter-other-select': ['不限', '今天活跃', '3天内活跃', '一周内活跃'], 'edu-tz-select': ['不限', '示例统招甲', '示例统招乙']}
 PROMO = ('<div class="ant-modal-root"><div class="ant-modal-mask"></div><div tabindex="-1" class="ant-modal-wrap" role="dialog"><div role="document" class="ant-modal" aria-modal="true"><div class="ant-modal-content">'
          '<button type="button" aria-label="Close" class="ant-modal-close"><span class="ant-modal-close-x">×</span></button><div class="ant-modal-body"><div class="coupon"><p>TEXT</p>'
          '<button type="button" class="ant-btn ant-btn-primary"><span>立即抢!</span></button></div></div></div></div></div></div>')
@@ -47,7 +47,7 @@ class Page:
             self.html = self.html.replace(self._dropdown(), '') if '<div class="ant-select-dropdown"' in self.html else self.html
         self.keyboard = NS(press=press)
         self.on_click = None
-        self.box_open, self.dd_kind = False, None  # 职位／公司条件框是否展开（展开时才看得到“确定”）；当前展开的是哪个下拉
+        self.box_open, self.dd_kind, self.dd_title = False, None, None  # 职位／公司条件框是否展开（展开时才看得到“确定”）；当前展开的是哪个下拉
         self.loading_reads = 0  # 12-01 第五批现场：勾选“隐藏已查看”后结果区转圈加载（ant-spin-blur），这几次读取期间点击被遮罩挡住
         self.cover, self.cover_escapes, self.cover_by = set(), True, 'help-child'
         async def wheel(dx, dy):
@@ -116,32 +116,48 @@ def search_html(total='128'):
     return fixture('search.html').replace('>128</i>', '>' + str(total) + '</i>')
 
 
+def _marked(html, title, old, new):
+    """在标题为 title 的条件行里换上选中后的样子（行标题之后第一处）。"""
+    i = html.index('>' + title + '<');return html[:i] + html[i:].replace(old, new, 1)
+
+
+def _select_title(info):
+    return '统招要求' if 'edu-tz-select' in str(info['select']) else info['title'].strip()
+
+
 def search_clicks(totals):
-    """找人页的点击效果：下拉展开／选中、勾选框勾上、点搜索换结果数、点卡片姓名开新标签页。"""
-    totals = list(totals)
+    """找人页的点击效果：下拉展开／选中、勾选框勾上、点搜索换结果数、点卡片姓名开新标签页。活跃度、跳槽频率、统招、期望城市、院校选中后留在页面上（换结果不清）。"""
+    totals = list(totals);picked = []
+    def pick(page, title, old, new):picked.append((title, old, new));page.html = _marked(page.html, title, old, new)
     def on_click(page, info):
         ctx = page.ctx;cls = info['cls']
         if 'ant-select-item-option' in cls:
             ctx.chosen.append(info['text']);page.html = page.html.replace(page._dropdown(), '')
             if page.dd_kind == 'switch-type':page.box_open = False  # 12-01 现场：选了“全部／目前／过往”，条件框随即收起
+            if page.dd_title:pick(page, page.dd_title, 'title="不限">不限<', 'title="%s">%s<' % (info['text'], info['text']))
             return
         if info['select'] and 'ant-select-dropdown' not in cls:
             kind = next(k for k in OPTIONS if k in info['select'])
-            page.dd_kind = kind
+            page.dd_kind, page.dd_title = kind, _select_title(info) if kind in ('sfilter-other-select', 'edu-tz-select') else None
+            options = HOPS if page.dd_title == '跳槽频率' else OPTIONS[kind]
             if kind == 'switch-type':page.box_open = True  # 点范围下拉会展开条件框
-            dd = '<div class="ant-select-dropdown">' + ''.join('<div class="ant-select-item ant-select-item-option" title="%s">%s</div>' % (o, o) for o in OPTIONS[kind]) + '</div><!--/DD-->'
+            dd = '<div class="ant-select-dropdown">' + ''.join('<div class="ant-select-item ant-select-item-option" title="%s">%s</div>' % (o, o) for o in options) + '</div><!--/DD-->'
             page.html = page.html.replace('<!--DROPDOWN-->', dd + '<!--DROPDOWN-->');return
         for name in ('hide-view-checkbox', 'hide-chat-checkbox'):
             if name in cls:
                 page.html = page.html.replace('ant-checkbox-wrapper ' + name + '"', 'ant-checkbox-wrapper ' + name + ' ant-checkbox-wrapper-checked"').replace(SPIN, SPIN_BLUR, 1)
                 page.loading_reads = 6  # 勾选后结果区重新加载（真实页面上持续一两秒）
         if 'search-clear' in cls:page.html = page.html.replace(CHIP, '').replace(CITY_ON, CITY_OFF)
+        if 'tag-item' in cls and info['title'].strip() in ('期望城市', '院校要求'):
+            if info['title'].strip() == '院校要求':pick(page, '院校要求', '<label class="tag-item selected">不限', '<label class="tag-item">不限')  # 单选：选了别的，“不限”就不再选中
+            pick(page, info['title'].strip(), '<label class="tag-item">' + info['text'], '<label class="tag-item selected">' + info['text']);return
         if 'tag-item' in cls and info['text'] == COND['city']:page.html = page.html.replace(CITY_OFF, CITY_ON, 1)  # 点中的城市标签带 selected
         if 'search-btn' in cls:
             html = search_html(totals.pop(0))
             for name in ('hide-view-checkbox', 'hide-chat-checkbox'):  # 换结果不清勾选框
                 if 'ant-checkbox-wrapper ' + name + ' ant-checkbox-wrapper-checked"' in page.html:html = html.replace('ant-checkbox-wrapper ' + name + '"', 'ant-checkbox-wrapper ' + name + ' ant-checkbox-wrapper-checked"')
             if CITY_ON in page.html:html = html.replace(CITY_OFF, CITY_ON, 1)  # 换结果不清已选的城市
+            for mark in picked:html = _marked(html, *mark)
             page.html = html
         if 'new-resume-personal-name' in cls:
             rid = info['row'].split()[0][2:]
@@ -758,7 +774,7 @@ async def test_search_records_what_the_page_remembered_without_extra_page_action
     [first] = [kw for cat, kw in logs if kw.get('step') == 'condition_memory']
     assert first['case_id'] == 'case1' and first['had_last'] is False and first['same_conditions'] is None and first['left_same_as_last'] is None
     assert isinstance(first['left']['chips'], list) and isinstance(first['filled']['chips'], list) and first['filled']['total'] == 128
-    assert set(first['left']) == {'chips', 'keyword', 'mode', 'city', 'years', 'education', 'active', 'total', 'cards', 'loading'}
+    assert set(first['left']) == {'chips', 'keyword', 'mode', 'city', 'expected_city', 'years', 'education', 'school', 'enrollment', 'active', 'job_hop', 'total', 'cards', 'loading'}
     ls.reset(s);logs.clear()
     async def same(manager, case, history, *, llm=None):return COND
     monkeypatch.setattr(ls, 'plan_search', same)
@@ -1271,3 +1287,56 @@ async def test_read_options_reports_the_dialog_behind_a_click_timeout_12_23():
     s = options_session();s.clicks[ls.SEARCH_URL] = on_click
     with pytest.raises(SourcingError) as raised:await ls.read_options(s)
     assert raised.value.error_level == 'page' and raised.value.error_code == 'unknown_dialog' and s.context.keys == []
+
+
+# 12-23 管理员“目前猎聘中支持的搜索条件都要能去设置”：期望城市、统招、院校、跳槽频率由管理员固定，填进页面并读回核对。
+ADMIN = {'expected_city': '示例城市乙', 'enrollment': '示例统招乙', 'school': '示例院校甲', 'job_hop': '示例跳槽甲'}
+
+
+def _planned(monkeypatch, **conditions):
+    async def plan_search(manager, case, history, *, llm=None):return {**COND, **conditions}
+    monkeypatch.setattr(ls, 'plan_search', plan_search)
+
+
+async def test_admin_conditions_are_filled_on_the_page_12_23(monkeypatch):
+    _planned(monkeypatch, **ADMIN);s = Session();audits = _audited(s)
+    assert len(await ls.open_list(s, CASE)) == 4
+    tags = [(c['title'].strip(), c['text']) for c in s.context.clicks if 'tag-item' in c['cls']]
+    assert tags == [('目前城市', '示例城市甲'), ('期望城市', '示例城市乙'), ('工作年限', '5-10年'), ('教育经历', '本科'), ('院校要求', '示例院校甲')]
+    # 活跃度和跳槽频率是同类下拉，按行标题点对
+    opened = [_select_title(c) for c in s.context.clicks if 'sfilter-other-select' in str(c['select']) or 'edu-tz-select' in str(c['select'])]
+    assert opened == ['统招要求', '活跃度', '跳槽频率'] and s.context.chosen[2:] == ['示例统招乙', '3天内活跃', '示例跳槽甲']
+    [kw] = audits
+    assert kw['applied']['city'] == ['示例城市甲'] and kw['applied']['expected_city'] == ['示例城市乙'] and kw['applied']['school'] == ['示例院校甲']
+    assert (kw['applied']['enrollment'], kw['applied']['active'], kw['applied']['job_hop']) == ('示例统招乙', '3天内活跃', '示例跳槽甲')
+    assert kw['not_applied'] == ['keywords'] and kw['skipped'] == ['unified', 'industry'] and len(_submits(s)) == 1
+    assert not any(c['forbidden'] for c in s.context.clicks)
+
+
+async def test_expected_city_that_cannot_be_picked_never_searches_12_23(monkeypatch):
+    _planned(monkeypatch, expected_city='别的城市');s = Session();audits = _audited(s)
+    with pytest.raises(SourcingError, match='期望城市「别的城市」.*没有搜索') as e:await ls.open_list(s, CASE)
+    assert e.value.error_level == 'item' and _submits(s) == [] and audits == []
+
+
+async def test_expected_city_that_never_stays_selected_stops_before_searching_12_23(monkeypatch):
+    # 目前城市选上了、期望城市没选上：再完整填一次，已选上的目前城市不重点（再点会取消），仍没选上就不搜。
+    _planned(monkeypatch, expected_city='示例城市乙');s = Session();normal = s.clicks[ls.SEARCH_URL]
+    def redraw(page, info):normal(page, info);page.html = page.html.replace('<label class="tag-item selected">示例城市乙', '<label class="tag-item">示例城市乙')
+    s.clicks[ls.SEARCH_URL] = redraw
+    with pytest.raises(SourcingError, match='期望城市「示例城市乙」没有选上.*没有搜索'):await ls.open_list(s, CASE)
+    assert clicked_texts(s).count('示例城市乙') == 2 and clicked_texts(s).count(COND['city']) == 1 and _submits(s) == []
+
+
+async def test_missing_school_option_is_recorded_and_the_search_goes_on_12_23(monkeypatch):
+    _planned(monkeypatch, school='页面没有的院校', job_hop='页面没有的频率');s = Session();audits = _audited(s)
+    assert len(await ls.open_list(s, CASE)) == 4
+    [kw] = audits
+    assert {'school', 'job_hop'} <= set(kw['skipped']) and kw['not_applied'] == ['school', 'job_hop', 'keywords'] and len(_submits(s)) == 1
+
+
+async def test_missing_enrollment_control_is_recorded_and_the_search_goes_on_12_23(monkeypatch):
+    _planned(monkeypatch, **ADMIN);s = Session(pages={ls.SEARCH_URL: lambda: search_html().replace('edu-tz-select', 'edu-tz-gone')});audits = _audited(s)
+    monkeypatch.setitem(globals(), 'search_html', lambda total='128', real=search_html: real(total).replace('edu-tz-select', 'edu-tz-gone'))
+    assert len(await ls.open_list(s, CASE)) == 4
+    assert 'enrollment' in audits[0]['skipped'] and audits[0]['not_applied'] == ['enrollment', 'keywords']

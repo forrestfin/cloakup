@@ -4,7 +4,7 @@
 找不到唯一的沟通页时照旧在会话所在标签页跳转），
 勾“隐藏已查看”“隐藏已沟通”，点“搜索”，只读第 1 页。结果数为 0 时带着本批以往的条件和结果数再定一次条件（放宽）、再搜一次；
 超过 GOOD_MAX 时读卡片前先收紧重搜一次（12-23；页面操作、整页跳转不够、定不出条件或条件没变就用第一次的结果），每批最多 MAX_SEARCHES 次。history 来自本岗位以往几批与本批 plan_search 的输出、读到的结果数和通过初筛的人数（整数，12-01 起跨批），不取页面上的任何文字（条件标签、卡片等）。
-页面表达不了的条件（城市不在常用城市里、统招、行业、当前职位、页面上没有的选项）跳过并记在 session._liepin_search 里，不编造。年龄、性别永不碰。
+页面表达不了的条件（行业、当前职位、页面上没有的选项）跳过并记在 session._liepin_search 里，不编造；目前城市、期望城市没选上就不搜索。年龄、性别永不碰。
 详情（open_profile）：点卡片上的姓名，简历详情在新标签页打开（按 1 次整页跳转计预算，打开前要求整页跳转至少还剩 DETAIL_NAV_NEED 次，不够抛
 ActionBudgetExhausted 让调用方收尾）；读完由 close_profile 只关这个新开的简历标签页，回到找人页。沟通页标签永不关闭；会话所在标签页一批里停在找人页，
 批次结束先 read_greetings（读完回沟通页），读不了再 back_to_chat 回沟通页（收尾，不被预算拦下），执行器下一轮照常找到唯一的沟通页。
@@ -65,6 +65,8 @@ HOP_TITLE = '跳槽频率'
 # 12-23：岗位页固定条件的选项从页面读回（read_options）；“不限”不是一个选项。年龄、性别不读。
 OPTION_FIELDS = ('city', 'expected_city', 'enrollment', 'school', 'active', 'job_hop')
 UNLIMITED = '不限'
+# 没选上就不搜的条件，与报错里的叫法。
+CITY_NAMES = {'city': '城市', 'expected_city': '期望城市'}
 # 促销弹窗的固定界面用词：要有“立即抢”，且有“折”或“券”。
 PROMO_ACTION, PROMO_MARKS = '立即抢', ('折', '券')
 # 点击目标的文字里出现这些写入／付费按钮用词就不点（与登记表的写入类条目一起把关）。
@@ -74,6 +76,10 @@ CLICKABLE = frozenset(name for name, entry in REGISTRY.items() if entry.get('cli
 # 永不点击、永不输入的区域：登记表里的写入类条目，加上年龄、性别条件。
 FORBIDDEN = ','.join([selector(n) for n, e in REGISTRY.items() if e['use'] == 'send' and e['page'] in ('search', 'resume', 'greeting') and not n.startswith('contact.')] + [selector('search.age'), selector('search.gender')])
 
+# 两行城市：第一行目前城市，第二行期望城市。picked：某一行里选中的标签；enrollment：统招下拉的当前值，页面上没有这个下拉（或不唯一）为 null。FORM_JS、MEMORY_JS 共用。
+_ROWS = r'''const on=e=>/(^|\s)selected(\s|$)/.test(e.getAttribute('class')||'');const cities=Array.from(document.querySelectorAll('@@search.city@@'));
+ const tags=row=>row?Array.from(row.querySelectorAll('@@search.tag@@')):[];const picked=row=>tags(row).filter(on).map(e=>t(e).slice(0,30));
+ const enrollment=()=>{const e=document.querySelectorAll('@@search.enrollment@@');return e.length===1?t(document.querySelector('@@search.enrollment_value@@')).slice(0,30):null};'''
 _T = r"const c=s=>String(s||'').replace(/\s+/g,' ').trim();const t=e=>c(e&&e.innerText);const vis=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};"
 
 # 卡片行标识：优先取 data-tlg-ext 里的 res_id_encode（键名大小写、下划线都认），没有时取行类名 r-<标识>。读卡片和点击前核对共用。
@@ -94,23 +100,22 @@ RESOLVE_JS = r'''((chain,forbid,words,card,want)=>{''' + _IDENT + r'''let set=[d
  return {count:1,visible:vis,covered:cov,cover:cov?String(hit.getAttribute('class')||hit.tagName).slice(0,80):null,safe:!e.closest(forbid)&&!e.querySelector(forbid)&&!words.some(w=>s.includes(w)),text:s.slice(0,40),exact:want==null?null:s.replace(/[\u200b-\u200f\u2060-\u2064\ufeff\u00ad]/g,'')===want,
   row:e.closest(card)?ident(e.closest(card))[0]||null:null}})'''
 
-FORM_JS = inject(r'''(()=>{''' + _T + r'''const vals=s=>Array.from(document.querySelectorAll(s)).map(t);
+FORM_JS = inject(r'''(()=>{''' + _T + _ROWS + r'''const vals=s=>Array.from(document.querySelectorAll(s)).map(t);
  const opts=s=>{const row=document.querySelector(s);return row?Array.from(row.querySelectorAll('@@search.tag@@')).map(e=>({text:t(e),selected:/(^|\s)selected(\s|$)/.test(e.getAttribute('class')||'')})):[]};
- const cities=Array.from(document.querySelectorAll('@@search.city@@'));
  const other=Array.from(document.querySelectorAll('@@search.other_item@@')).map(e=>({title:t(e.querySelector('@@search.item_title@@')),select:!!e.querySelector('@@search.item_select@@'),
   visible:vis(e),value:t(e.querySelector('@@search.item_select_value@@'))}));
  return {ready:!!document.querySelector('@@search.form@@')&&!!document.querySelector('@@search.keyword@@'),loading:!!document.querySelector('@@search.loading@@'),mode:t(document.querySelector('@@search.keyword_mode_value@@')),
-  chips:vals('@@search.chips@@').length,city:cities.length?Array.from(cities[0].querySelectorAll('@@search.tag@@')).map(e=>t(e)):[],
-  city_selected:cities.length?Array.from(cities[0].querySelectorAll('@@search.tag@@')).filter(e=>/(^|\s)selected(\s|$)/.test(e.getAttribute('class')||'')).map(e=>t(e)):[],
-  expected_city:cities.length>1?Array.from(cities[1].querySelectorAll('@@search.tag@@')).map(e=>t(e)):[],school:opts('@@search.school@@').map(o=>o.text),
+  chips:vals('@@search.chips@@').length,city:tags(cities[0]).map(t),city_selected:picked(cities[0]),expected_city:tags(cities[1]).map(t),expected_city_selected:picked(cities[1]),
+  school:opts('@@search.school@@').map(o=>o.text),enrollment:enrollment(),
   years:opts('@@search.years@@'),education:opts('@@search.education@@'),other}})()''')
-# 12-11 采集（沿用结果列表方案第 0 步）：页面上现在留着的条件（标签文字、关键词框、已选的城市／年限／学历、活跃度）和结果区状态。只读。
+# 12-11 采集（沿用结果列表方案第 0 步）：页面上现在留着的条件（标签文字、关键词框、已选的目前城市／期望城市／年限／学历／院校、统招、活跃度、跳槽频率）和结果区状态。只读。
 # 这些都是我们自己填进去的搜索条件，不含候选人信息；标签最多 12 个、每个最多 30 字。
-MEMORY_JS = inject(r'''(()=>{''' + _T + r'''const picked=s=>Array.from(document.querySelectorAll(s)).flatMap(r=>Array.from(r.querySelectorAll('@@search.tag@@'))).filter(e=>/(^|\s)selected(\s|$)/.test(e.getAttribute('class')||'')).map(e=>t(e).slice(0,30));
+MEMORY_JS = inject(r'''(()=>{''' + _T + _ROWS + r'''const row=s=>picked(document.querySelector(s));
+ const select=title=>{const r=Array.from(document.querySelectorAll('@@search.other_item@@')).filter(e=>t(e.querySelector('@@search.item_title@@'))===title);return r.length===1?t(r[0].querySelector('@@search.item_select_value@@')).slice(0,30):''};
  const k=document.querySelector('@@search.keyword@@');const n=document.querySelector('@@search.total@@');const m=n?t(n).replace(/[\s,]/g,'').match(/(\d+)(\+)?/):null;
  return {chips:Array.from(document.querySelectorAll('@@search.chips@@')).slice(0,12).map(e=>t(e).slice(0,30)),keyword:c(k&&k.value).slice(0,60),mode:t(document.querySelector('@@search.keyword_mode_value@@')),
-  city:picked('@@search.city@@'),years:picked('@@search.years@@'),education:picked('@@search.education@@'),
-  active:Array.from(document.querySelectorAll('@@search.item_select_value@@')).map(e=>t(e).slice(0,30)),
+  city:picked(cities[0]),expected_city:picked(cities[1]),years:row('@@search.years@@'),education:row('@@search.education@@'),school:row('@@search.school@@'),
+  enrollment:enrollment(),active:select(''' + json.dumps(ACTIVE_TITLE) + r'''),job_hop:select(''' + json.dumps(HOP_TITLE) + r'''),
   total:m?Number(m[1])+(m[2]?1:0):null,cards:document.querySelectorAll('@@search.card@@').length,loading:!!document.querySelector('@@search.loading@@')}})()''')
 # 结果数：“共 N 位人选”里的数字（3000+ 记为 3001，按超过上限处理）；隐藏两个勾选框的状态。
 RESULT_JS = inject(r'''(()=>{''' + _T + r'''const n=document.querySelector('@@search.total@@');const m=n?t(n).replace(/[\s,]/g,'').match(/(\d+)(\+)?/):null;
@@ -624,20 +629,21 @@ async def _settle_form(page):
     return await _until(page, SEARCH_PATH, FORM_JS, _settled)
 
 
-def _city_error(city, why=''):
-    log('state', type='liepin_search', step='city_not_applied', listed=not why)
-    return _item('猎聘找人页的城市「' + city + '」没有选上' + why + '，这次没有搜索')
+def _city_error(field, city, why=''):
+    log('state', type='liepin_search', step='city_not_applied', field=field, listed=not why)
+    return _item('猎聘找人页的' + CITY_NAMES[field] + '「' + city + '」没有选上' + why + '，这次没有搜索')
 
 
 async def _fill_checked(session, page, conditions):
-    """填条件；计划了城市就在点“搜索”之前读回核对，没选上再完整填一次，仍没选上就不搜（不退回全国搜索）。"""
-    city = conditions.get('city')
+    """填条件；计划了目前城市或期望城市就在点“搜索”之前读回核对，没选上再完整填一次，仍没选上就不搜（不退回全国搜索）。"""
+    wanted = [f for f in CITY_NAMES if conditions.get(f)]
     for _ in range(2):
         skipped = await _fill_form(session, page, conditions)
-        if not city:return skipped
+        if not wanted:return skipped
         form = await _read(page, SEARCH_PATH, FORM_JS)
-        if isinstance(form, dict) and city in (form.get('city_selected') or []):return [x for x in skipped if x != 'city']
-    raise _city_error(city)
+        lost = [f for f in wanted if not isinstance(form, dict) or conditions[f] not in (form.get(f + '_selected') or [])]
+        if not lost:return [x for x in skipped if x not in wanted]
+    raise _city_error(lost[0], conditions[lost[0]])
 
 
 async def _fill_form(session, page, conditions):
@@ -652,8 +658,8 @@ async def _fill_form(session, page, conditions):
         await _pause()
         form = await _settle_form(page)  # 清空后结果区会重新加载
         if not isinstance(form, dict) or form.get('chips'):raise _item('猎聘找人页上次留下的条件清不掉，未搜索')
-    city = conditions.get('city')
-    if city and _settled(form) and form['city'].count(city) != 1:raise _city_error(city, '（页面选项里没有）')  # 选不了就先停，不白填其他条件
+    for field in CITY_NAMES:  # 选不了就先停，不白填其他条件
+        if conditions.get(field) and _settled(form) and (form.get(field) or []).count(conditions[field]) != 1:raise _city_error(field, conditions[field], '（页面选项里没有）')
     keywords = conditions['keywords']
     mode = KEYWORD_MODE[keywords['mode']]
     try:
@@ -664,19 +670,17 @@ async def _fill_form(session, page, conditions):
         # 12-01 第三批演练现场：输完关键词弹出的联想下拉盖住下面职位名称一行，先按 Esc 收起（只收起，不清空已输入的词）。
         await session._act('key', lambda: page.keyboard.press('Escape'));await _pause(.5, .2, 1.5)
     # 12-01 第七批现场：某一项条件被浮层盖住（按过一次 Esc 仍盖住）只跳过这一项、记下，不让整批失败。
-    async def guarded(field, fill):
-        try:await fill()
+    async def guarded(field, fill, *args):
+        try:await fill(*args)
         except _Covered:skipped.append(field)
     await guarded('titles', lambda: _scoped(session, page, 'search.title_box', 'titles', conditions['titles'], skipped))
     await guarded('companies', lambda: _scoped(session, page, 'search.company_box', 'companies', conditions['companies'], skipped))
-    async def fill_city():
-        city = conditions.get('city')
-        if city:
-            i = (form.get('city') or []).index(city) if (form.get('city') or []).count(city) == 1 else None
-            if i is None:skipped.append('city')
-            else:
-                await _click(session, page, SEARCH_PATH, [('search.city', 0), ('search.tag', i)]);await _pause()
-    await guarded('city', fill_city)
+    async def fill_city(field, row):
+        city = conditions.get(field);known = form.get(field) or []
+        if not city or city in (form.get(field + '_selected') or []):return  # 已选上的不再点（再点会取消）
+        if known.count(city) != 1:skipped.append(field);return
+        await _click(session, page, SEARCH_PATH, [('search.city', row), ('search.tag', known.index(city))]);await _pause()
+    for row, field in enumerate(CITY_NAMES):await guarded(field, fill_city, field, row)
     async def fill_years():
         years = conditions.get('years')
         if years is not None:
@@ -696,17 +700,26 @@ async def _fill_form(session, page, conditions):
             if i is None:skipped.append('education')
             elif not form['education'][i].get('selected'):await _click(session, page, SEARCH_PATH, [('search.education', None), ('search.tag', i)]);await _pause()
     await guarded('education', fill_education)
-    # 统招、当前行业、当前职位：页面上是联想选择和多级弹层，选项文字没核实过，本批不填，记为跳过。
+    # 12-23 管理员固定的院校、统招、跳槽频率：没有这一项、控件不在或被盖住只记下，照常搜索。
+    async def fill_school():
+        school = conditions.get('school');known = form.get('school') or []
+        if not school:return
+        if known.count(school) != 1:skipped.append('school');return
+        await _click(session, page, SEARCH_PATH, [('search.school', None), ('search.tag', known.index(school))]);await _pause()
+    await guarded('school', fill_school)
+    async def fill_select(field, chain, value):
+        if value != conditions[field] and not await _choose(session, page, chain, conditions[field]):skipped.append(field)
+    if conditions.get('enrollment'):
+        if form.get('enrollment') is None:skipped.append('enrollment')
+        else:await guarded('enrollment', fill_select, 'enrollment', [('search.enrollment', None)], form['enrollment'])
+    # 模型给的统招（是／否）、当前行业、当前职位：页面上是联想选择和多级弹层，选项文字没核实过，本批不填，记为跳过。
     for field in ('unified', 'industry', 'current_title'):
         if conditions.get(field) not in (None, False, ''):skipped.append(field)
-    active = conditions.get('active')
-    if active:
-        rows = [i for i, o in enumerate(form.get('other') or []) if o.get('title') == ACTIVE_TITLE and o.get('select') and o.get('visible')]
-        if len(rows) != 1:skipped.append('active')
-        else:
-            try:
-                if form['other'][rows[0]].get('value') != active and not await _choose(session, page, [('search.other_item', rows[0]), ('search.item_select', None)], active):skipped.append('active')
-            except _Covered:skipped.append('active')
+    for field, title in (('active', ACTIVE_TITLE), ('job_hop', HOP_TITLE)):  # 两个同类下拉，按行标题认
+        if not conditions.get(field):continue
+        rows = [i for i, o in enumerate(form.get('other') or []) if o.get('title') == title and o.get('select') and o.get('visible')]
+        if len(rows) != 1:skipped.append(field)
+        else:await guarded(field, fill_select, field, [('search.other_item', rows[0]), ('search.item_select', None)], form['other'][rows[0]].get('value'))
     return skipped
 
 
@@ -797,7 +810,7 @@ async def _note_memory(session, page, conditions, left):
     只读、不点任何东西；读不出来只是少一条日志，不影响这一批。"""
     try:
         filled = session._liepin_applied = await _memory(page);last = getattr(session, '_liepin_last_fill', None)
-        same = lambda a, b: all((a or {}).get(k) == (b or {}).get(k) for k in ('chips', 'keyword', 'mode', 'city', 'years', 'education', 'active'))
+        same = lambda a, b: all((a or {}).get(k) == (b or {}).get(k) for k in ('chips', 'keyword', 'mode', 'city', 'expected_city', 'years', 'education', 'school', 'enrollment', 'active', 'job_hop'))
         state = getattr(session, '_liepin_search', None) or {}
         log('state', type='liepin_search', step='condition_memory', case_id=state.get('case_id'), had_last=bool(last),
             same_case=(last.get('case_id') == state.get('case_id')) if last else None, same_conditions=(last.get('conditions') == conditions) if last else None,
@@ -809,9 +822,11 @@ async def _note_memory(session, page, conditions, left):
 
 
 def _not_applied(conditions, applied):
-    """计划了、页面上却没有的条件名（城市、关键词）；页面没读出来返回 None。"""
+    """计划了、页面上却没有的条件名（两个城市、统招、院校、活跃度、跳槽频率、关键词）；页面没读出来返回 None。"""
     if not isinstance(applied, dict):return None
-    out = ['city'] if conditions.get('city') and conditions['city'] not in (applied.get('city') or []) else []
+    plain = lambda x: re.sub(r'\s+', '', str(x or ''))  # 下拉选项的文字读的时候去掉了空白（DROPDOWN_JS）
+    out = [f for f in ('city', 'expected_city', 'school') if conditions.get(f) and conditions[f] not in (applied.get(f) or [])]
+    out += [f for f in ('enrollment', 'active', 'job_hop') if conditions.get(f) and plain(applied.get(f)) != plain(conditions[f])]
     return out + (['keywords'] if (conditions.get('keywords') or {}).get('words') and not applied.get('keyword') else [])
 
 

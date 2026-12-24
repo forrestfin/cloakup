@@ -49,7 +49,7 @@ function jobDetail(c,embedded=false){const cfg=c.editable_config;if(!cfg)return 
 }
 // 11-30 猎聘外联演练 Task 7：猎聘等只读接入平台的岗位页“首聊演练”区。“演练一批”登记 outreach_rehearsal 代办（执行器安全点做，停在发送前）；
 // 结果按需从 /api/cases/<id>/rehearsals 取最近 10 批（状态快照不带），短时缓存。候选人只显示编号，不显示姓名。BOSS 岗位不显示。
-const RH_SKIP={keywords_mode:'关键词方式',titles_scope:'职位名称范围',companies_scope:'公司名称范围',city:'城市',years:'工作年限',education:'学历',unified:'统招',industry:'行业',current_title:'当前职位',active:'活跃度',unticked_hide_viewed:'隐藏已查看',unticked_hide_chat:'隐藏已沟通'};
+const RH_SKIP={keywords_mode:'关键词方式',titles_scope:'职位名称范围',companies_scope:'公司名称范围',city:'城市',years:'工作年限',education:'学历',unified:'统招',industry:'行业',current_title:'当前职位',active:'活跃度',expected_city:'期望城市',enrollment:'统招要求',school:'院校要求',job_hop:'跳槽频率',unticked_hide_viewed:'隐藏已查看',unticked_hide_chat:'隐藏已沟通'};
 const RH_SCOPE={all:'全部',current:'目前',past:'过往'},RH_VERDICT={met:'符合',unmet:'不符合',unclear:'看不出'},RH_DECISION={contact:'联系',wait:'暂不联系',undecided:'未决定'};
 function rehearsalData(c){const cache=ui.rehearsals||(ui.rehearsals={}),hit=cache[c.id],wait=hit?.data?.pending?.length?5000:30000;
  if(!hit||(!hit.loading&&Date.now()-hit.at>wait)){cache[c.id]={...hit,loading:true};api('/api/cases/'+c.id+'/rehearsals').then(v=>{cache[c.id]={data:v,at:Date.now()};render();}).catch(()=>{cache[c.id]={...cache[c.id],loading:false,at:Date.now()};});}
@@ -57,8 +57,8 @@ function rehearsalData(c){const cache=ui.rehearsals||(ui.rehearsals={}),hit=cach
 function rehearsalConditions(k){const words=v=>(v?.words||[]).filter(Boolean).join(' '),out=[];if(!k||typeof k!=='object')return '条件未记录';
  if(words(k.keywords))out.push(`关键词（${k.keywords.mode==='any'?'任意':'全部'}）：${words(k.keywords)}`);
  if(words(k.titles))out.push(`职位名称（${RH_SCOPE[k.titles.scope]||'全部'}）：${words(k.titles)}`);if(words(k.companies))out.push(`公司名称（${RH_SCOPE[k.companies.scope]||'全部'}）：${words(k.companies)}`);
- if(k.city)out.push('城市：'+k.city);if(Array.isArray(k.years))out.push('工作年限：'+(k.years[1]>=50?k.years[0]+' 年以上':k.years[0]+'–'+k.years[1]+' 年'));if(k.education)out.push('学历：'+k.education);
- if(k.unified)out.push('统招：是');if(k.industry)out.push('行业：'+k.industry);if(k.current_title)out.push('当前职位：'+k.current_title);if(k.active)out.push('活跃度：'+k.active);
+ if(k.city)out.push('城市：'+k.city);if(k.expected_city)out.push('期望城市：'+k.expected_city);if(Array.isArray(k.years))out.push('工作年限：'+(k.years[1]>=50?k.years[0]+' 年以上':k.years[0]+'–'+k.years[1]+' 年'));if(k.education)out.push('学历：'+k.education);
+ if(k.unified)out.push('统招：是');if(k.industry)out.push('行业：'+k.industry);if(k.current_title)out.push('当前职位：'+k.current_title);if(k.enrollment)out.push('统招要求：'+k.enrollment);if(k.school)out.push('院校要求：'+k.school);if(k.active)out.push('活跃度：'+k.active);if(k.job_hop)out.push('跳槽频率：'+k.job_hop);
  return out.join('；')||'没有条件';}
 function rehearsalPerson(p,i,must){const name=p.number?'候选人 '+p.number:'本批第 '+(i+1)+' 位',s=p.screening,text=id=>must.find(v=>v.id===id)?.text||id;
  const screen=typeof s==='string'?`<p>${esc(s)}</p>`:s?`<ul>${(s.items||[]).map(v=>`<li>${esc(text(v.id))}：${badge(RH_VERDICT[v.verdict]||v.verdict,v.verdict==='unmet'?'warning':v.verdict==='met'?'blue':'neutral')} <span class="meta">${esc(v.evidence||'')}</span></li>`).join('')}</ul>`:'';

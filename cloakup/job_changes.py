@@ -91,8 +91,8 @@ def request(manager,task_id,body):
     elif action=='search_preset':
         # 12-04 管理员：岗位页“猎聘搜索条件”。只影响找到哪些人（初筛仍按必须项），不进发布快照、不验收，安全点换上。
         if _platform(manager,task_id)!='liepin':raise ValueError('只有猎聘岗位可以设搜索条件')
-        from .liepin_search_plan import checked_preset
-        payload={'search_preset':checked_preset(body.get('search_preset'))}
+        from .liepin_search_plan import checked_preset,options
+        payload={'search_preset':checked_preset(body.get('search_preset'),options(db))}  # 12-23：只在保存时核对选项，安全点生效时不再核对
     elif action=='must_haves':
         from .job_sourcing import checked_must_haves
         payload={'must_haves':checked_must_haves(body.get('must_haves'))}

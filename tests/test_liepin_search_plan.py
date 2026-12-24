@@ -155,7 +155,7 @@ def test_checked_preset_accepts_only_page_fields_and_short_note():
     assert out['fixed'] == PRESET['fixed'] and out['note'] == PRESET['note']
     assert sp.checked_preset({'fixed': {}, 'note': ''}) == {'fixed': {}, 'note': ''}
     assert sp.checked_preset(None) == {'fixed': {}, 'note': ''}
-    assert set(sp.PRESET_FIELDS) == {'years', 'education', 'city', 'titles', 'companies', 'keywords', 'active'}
+    assert set(sp.PRESET_FIELDS) == {'years', 'education', 'city', 'titles', 'companies', 'keywords', 'active', 'expected_city', 'enrollment', 'school', 'job_hop'}
     for bad in ({'fixed': {'age': [25, 35]}}, {'fixed': {'gender': '男'}}, {'fixed': {'industry': 'x'}}, {'fixed': {'years': '7年'}},
                 {'fixed': {'years': [10, 3]}}, {'fixed': {'titles': {'scope': 'now', 'words': []}}}, {'note': 'x' * 201}, {'fixed': [], 'note': ''}, 'x'):
         with pytest.raises(ValueError):sp.checked_preset(bad)
@@ -280,3 +280,75 @@ async def test_plan_search_applies_the_ladder_before_admin_fixed_fields():
     llm, cases = FakeLLM({**GOOD, 'titles': {'scope': 'all', 'words': ['职位一']}}), Cases()
     out = await sp.plan_search(NS(cases=cases), job_case(), [{'conditions': GOOD, 'total': 3001, 'passed': 0}], llm=llm)
     assert out['titles']['scope'] == 'current' and cases.audits[0][1]['adjusted'] == ['titles_current']
+
+
+# 12-23 管理员“目前猎聘中支持的搜索条件都要能去设置”：期望城市、统招、院校、跳槽频率只由管理员设置；连同活跃度都要在从找人页读回的选项里。
+OPTS = {'at': 1.0, 'fields': {'city': ['武汉'], 'expected_city': ['武汉'], 'enrollment': ['选项甲'], 'active': ['选项乙'], 'job_hop': ['选项丙']}, 'missing': ['school']}
+ADMIN = {'expected_city': '武汉', 'enrollment': '选项甲', 'school': '选项丁', 'job_hop': '选项丙'}
+
+
+def _options_db(doc):
+    def get(kind, key):
+        assert (kind, key) == (sp.OPTIONS_KIND, 'liepin')
+        if doc is None:raise FileNotFoundError(key)
+        return doc
+    return NS(get=get)
+
+
+def test_admin_fields_must_be_page_options_12_23():
+    ok = {'expected_city': '武汉', 'enrollment': '选项甲', 'active': '选项乙', 'job_hop': '选项丙'}
+    assert sp.checked_preset({'fixed': ok, 'note': ''}, OPTS)['fixed'] == ok
+    for bad in ({'enrollment': '没有这项'}, {'active': '活跃'}, {'city': '宁德'}):
+        with pytest.raises(ValueError, match='不在猎聘的选项里'):sp.checked_preset({'fixed': bad, 'note': ''}, OPTS)
+    for options in ({}, OPTS):
+        with pytest.raises(ValueError, match='请先读取猎聘选项'):sp.checked_preset({'fixed': {'school': '选项丁'}, 'note': ''}, options)
+    with pytest.raises(ValueError, match='请先读取猎聘选项'):sp.checked_preset({'fixed': {'active': '选项乙'}, 'note': ''}, {})
+    assert sp.checked_preset({'fixed': {'city': '宁德'}, 'note': ''}, {})['fixed'] == {'city': '宁德'}   # 没读过选项：城市照旧可填
+    assert sp.checked_preset({'fixed': {'city': '武汉市', 'school': None}, 'note': ''}, OPTS)['fixed'] == {'city': '武汉'}
+    # 读取已存的预设不核对选项：以前自由填写的活跃度、选项后来变了的条件照旧有效
+    old = {'active': '活跃', **ADMIN}
+    assert sp.checked_preset({'fixed': old, 'note': ''})['fixed'] == old
+
+
+def test_reused_conditions_drop_unfixed_admin_fields_12_23():
+    last = {'conditions': {**GOOD, 'expected_city': '武汉'}, 'total': 200, 'passed': 2, 'reviewed': 3}
+    assert sp.reusable({'job_sourcing': {}}, [last]) == GOOD
+    fixed = {'job_sourcing': {'search_preset': {'fixed': {'expected_city': '武汉'}, 'note': ''}}}
+    assert sp.reusable(fixed, [last]) == {**GOOD, 'expected_city': '武汉'}
+
+
+async def test_only_the_admin_sets_the_four_admin_fields_12_23():
+    case = job_case();case['job_sourcing']['search_preset'] = {'fixed': {**ADMIN, 'education': '硕士'}, 'note': ''}
+    history = [{'conditions': {**GOOD, **ADMIN}, 'total': 3001, 'passed': 0, 'skipped': ['school']}]
+    llm = FakeLLM(GOOD);out = await sp.plan_search(NS(cases=Cases()), case, history, llm=llm)
+    assert {k: out[k] for k in sp.ADMIN_FIELDS} == ADMIN and out['education'] == '硕士'
+    # 模型的输出格式里没有这四项，载荷里也不出现（提示词要求照原样填写 fixed，填了就不合格）
+    payload = json.loads(llm.calls[0]['content'])
+    assert payload['fixed'] == {'education': '硕士'} and payload['history'][0]['conditions'] == GOOD
+    assert llm.calls[0]['schema'] is sp.SEARCH_SCHEMA and not set(sp.ADMIN_FIELDS) & set(sp.SEARCH_SCHEMA['properties'])
+    with pytest.raises(ScreeningUnavailable):await sp.plan_search(NS(cases=Cases()), job_case(), [], llm=FakeLLM({**GOOD, 'school': '选项丁'}))
+    # 只固定了这四项：载荷里没有空的 fixed
+    case['job_sourcing']['search_preset']['fixed'] = dict(ADMIN)
+    llm = FakeLLM(GOOD);await sp.plan_search(NS(cases=Cases()), case, [], llm=llm)
+    assert 'fixed' not in json.loads(llm.calls[0]['content'])
+    # 任何档位都不动这四项
+    for level in range(sp.LEVEL_MIN, sp.LEVEL_MAX + 1):
+        assert {k: sp.adjust({**GOOD, **ADMIN}, level)[0][k] for k in ADMIN} == ADMIN
+
+
+async def test_model_activity_outside_the_page_options_is_dropped_12_23():
+    async def plan(active, db):
+        llm = FakeLLM({**GOOD, 'active': active});out = await sp.plan_search(NS(cases=Cases(), db=db), job_case(), [], llm=llm)
+        return out['active'], json.loads(llm.calls[0]['content'])
+    active, payload = await plan('活跃', _options_db(OPTS))
+    assert active is None and payload['active_options'] == ['选项乙'] and 'active_options' in sp.SYSTEM
+    assert (await plan('选项乙', _options_db(OPTS)))[0] == '选项乙'
+    for doc in (None, {'at': 1.0, 'fields': {}, 'missing': ['active']}):   # 没有读到活跃度的选项：和原来一样
+        active, payload = await plan('活跃', _options_db(doc))
+        assert active == '活跃' and 'active_options' not in payload
+
+
+def test_recent_searches_say_what_did_not_apply_12_23():
+    run = lambda at, **kw: {'kind': 'search_run', 'at': at, 'details': {'conditions': GOOD, 'total': 100, 'skipped': [], **kw}}
+    out = sp.recent_searches({'audit': [run(1.0), run(2.0, not_applied=None), run(3.0, not_applied=['school'])]})
+    assert [x['not_applied'] for x in out] == [['school'], [], []]   # 旧记录没有这一项、那次页面没读出来都不显示
