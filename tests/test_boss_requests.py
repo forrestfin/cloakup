@@ -298,3 +298,60 @@ def test_mark_script_lists_floating_layers_outside_messages_and_the_message_tail
  assert [(t['plain'],t['text']) for t in seen['tail']]==[(True,''),(False,'简历请求已发送')]
  assert [(o['cls'],o['buttons']) for o in seen['overlays']]==[('boss-popover',['取消','确定']),('toast-wrap',[])]
  assert '确定索取简历吗' in seen['overlays'][0]['text'] and seen['overlays'][1]['text']=='已发送'
+
+
+# 12-24 issue #90：BOSS 求简历点了 20 次、20 次没有回执；本机日志 12-20 到 12-24 的 25 次取样每次都弹出
+# “确定向牛人索取简历吗？取消／确定”（class=exchange-tooltip），多数在点击 1 秒以后才出现，“确定”从没点过。
+def _exchange_tooltip(text='确定向牛人索取简历吗？',shown=True):
+ return ('<html><body><div class="chat-message-list"><div class="message-item"><div class="item-friend"><div class="text-content">你好</div></div></div></div>'
+         '<div class="operate-box"><span class="operate-btn">求简历</span>'
+         +(f'<div class="exchange-tooltip"><span class="text">{text}</span><div class="btn-box"><span class="btn-outline">取消</span><span class="btn-sure">确定</span></div></div>' if shown else '')
+         +'<span class="chat-tooltip-custom">求简历</span></div></body></html>')
+
+
+def test_resume_confirm_tooltip_is_recognised_12_24():
+ from tests.liepin_dom import evaluate
+ import cloakup.boss_requests as br
+ url='https://www.zhipin.com/web/chat/index'
+ seen=evaluate(_exchange_tooltip(),br.INSPECT_JS,url)
+ assert set(seen['confirmations'])=={'ask_resume'} and seen['confirmations']['ask_resume']['selector']
+ assert evaluate(_exchange_tooltip(shown=False),br.INSPECT_JS,url)['confirmations']=={}
+ assert evaluate(_exchange_tooltip('索取简历需消耗 1 个道具，确定吗？'),br.INSPECT_JS,url)['confirmations']=={}
+
+
+def _slow_confirm_world(tmp_path,monkeypatch,appears_on):
+ """点申请后，确认框在第 appears_on 次读取时才出现（None 为一直不出现）。"""
+ br,store,c,p,calls,manager=_request_world(tmp_path,monkeypatch)
+ reads=[]
+ async def inspect(*a):
+  o=controls();o['buttons']['exchange_phone']['selector']='#request'
+  if calls==['#request']:
+   reads.append(1)
+   if appears_on and len(reads)>=appears_on:o['confirmations']={'exchange_phone':{'selector':'#confirm'}}
+  return o
+ async def no_sleep(_):return None
+ monkeypatch.setattr(br,'inspect',inspect);monkeypatch.setattr(br.asyncio,'sleep',no_sleep)
+ class Locator:
+  def __init__(self,sel):self.sel=sel
+  async def count(self):return 1
+  async def click(self,**kw):calls.append(self.sel)
+ class Session:
+  page=NS(locator=lambda sel:Locator(sel))
+  async def _act(self,kind,fn):return await fn()
+ return br,store,c,p,calls,manager,Session(),reads
+
+
+async def test_confirm_popup_that_appears_late_is_still_clicked_once_12_24(tmp_path,monkeypatch):
+ br,store,c,p,calls,manager,session,_=_slow_confirm_world(tmp_path,monkeypatch,appears_on=4)
+ assert await br.execute(manager,{'id':'run'},session,c,p,'exchange_phone')=='awaiting_verification'
+ assert calls==['#request','#confirm']
+ # 点过“确定”要留下记录：以后能分清“发出去了、没读到回执”和“根本没发出去”。
+ action=store.candidate(store.load(c['id']),p['id'])['platform_actions'][0]
+ assert action['status']=='awaiting_verification' and action['confirmed_at']
+
+
+async def test_missing_confirm_popup_stops_waiting_and_is_not_clicked_again_12_24(tmp_path,monkeypatch):
+ br,store,c,p,calls,manager,session,reads=_slow_confirm_world(tmp_path,monkeypatch,appears_on=None)
+ assert await br.execute(manager,{'id':'run'},session,c,p,'exchange_phone')=='awaiting_verification'
+ assert calls==['#request'] and len(reads)<=20
+ assert not store.candidate(store.load(c['id']),p['id'])['platform_actions'][0].get('confirmed_at')

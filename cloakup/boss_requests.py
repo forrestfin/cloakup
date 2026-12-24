@@ -169,6 +169,24 @@ def available(case,person,observed):
 
 # 一次资料申请最多的页面点击数（申请、确认）。
 REQUEST_ACTIONS=2
+# 12-24 issue #90：点“求简历”后要等一会儿才弹出“确定向牛人索取简历吗”，点完马上只看一次会漏掉、申请就没发出去。
+# 只读地多看几次，看到确认框或我方申请卡片就停；都没有就照旧按回执不明处理，不重点。
+CONFIRM_READS=8
+CONFIRM_WAIT_SECONDS=0.7
+
+
+async def _await_confirmation(session,kind,known):
+ """等确认框出现，返回它（没出现返回 None）。known：点之前会话里已有的我方同类申请卡片数，多出来就是平台直接发出、不需要确认。"""
+ from .pacing import jitter
+ for attempt in range(CONFIRM_READS):
+  if attempt:await asyncio.sleep(jitter(CONFIRM_WAIT_SECONDS))
+  seen=await inspect(session);found=seen.get('confirmations',{}).get(kind)
+  if found:return found
+  if _own_requests(seen,kind)>known:return None
+ return None
+
+
+def _own_requests(observed,kind):return sum(1 for c in observed.get('cards',[]) if c.get('out') and receipt_kind(c.get('text',''))==kind)
 
 
 async def execute(manager,job,session,case,person,kind):
@@ -215,8 +233,7 @@ async def execute(manager,job,session,case,person,kind):
   await sample.after_click('click')
  try:
   await session._act('click',click)
-  after=await inspect(session)
-  confirmation=after.get('confirmations',{}).get(kind)
+  confirmation=await _await_confirmation(session,kind,_own_requests(controls,kind))
   if confirmation:
    await manager.checkpoint(job)
    async def confirm():
@@ -229,6 +246,10 @@ async def execute(manager,job,session,case,person,kind):
     loc=session.page.locator(now['selector'])
     if await loc.count()!=1:raise SourcingError('申请确认按钮不唯一')
     await asyncio.wait_for(loc.click(timeout=5000),timeout=12)
+    # 点过“确定”就记下：以后能分清“发出去了、没读到回执”和“确认框没点到、没发出去”。
+    latest=manager.cases.load(case['id']);p=manager.cases.candidate(latest,person['id'])
+    next(a for a in p['platform_actions'] if a['id']==action['id'])['confirmed_at']=time.time()
+    manager.cases.audit(latest,'platform_request_confirmed',candidate_id=p['id'],action_id=action['id'],request_kind=kind)
     await sample.after_click('confirm')
    # 确认是收尾已经点出去的申请：照常计数，不被页面预算拦下（与发送后的回执滚动相同）。
    await (getattr(session,'act_exempt',None) or session._act)('click',confirm)

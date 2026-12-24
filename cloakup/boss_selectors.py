@@ -62,7 +62,7 @@ REGISTRY = {
     # ---- 沟通页上的求简历／换电话／换微信（boss_requests）----
     'requests.button': {'selector': 'button,a,[role="button"],[class*="btn"]', 'page': 'chat', 'use': 'send', 'label': '求简历、换电话等按钮及确认按钮', 'invariants': {}},
     'requests.dialog_short': {'selector': '[role="dialog"],.dialog,.modal', 'page': 'chat', 'use': 'send', 'label': '弹窗（排除按钮用）', 'invariants': {}},
-    'requests.dialog': {'selector': '[role="dialog"],.dialog,.modal,.dialog-wrap,.dialog-container', 'page': 'chat', 'use': 'send', 'label': '确认弹窗', 'invariants': {}},
+    'requests.dialog': {'selector': '[role="dialog"],.dialog,.modal,.dialog-wrap,.dialog-container,.exchange-tooltip', 'page': 'chat', 'use': 'send', 'label': '确认弹窗（exchange-tooltip 是求简历、换电话按钮旁的确认小框）', 'invariants': {}},
     'requests.card': {'selector': '.card,.exchange-card,.phone-card,.wechat-card,.resume-card', 'page': 'chat', 'use': 'read', 'label': '交换请求卡片', 'invariants': {}, 'never_replace': True},
     'requests.message_text': {'selector': '.text-content,.message-text', 'page': 'chat', 'use': 'read', 'label': '普通文字消息', 'invariants': {}, 'never_replace': True},
     # ---- 推荐牛人页（内嵌页 /web/frame/recommend/）----
