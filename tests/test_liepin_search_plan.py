@@ -375,3 +375,28 @@ async def test_long_page_options_can_be_saved_and_used_12_23():
     assert out['active'] == long   # 模型照选项填的也合格
     for field, name in (('school', '院校要求'), ('active', '活跃度'), ('years', '工作年限'), ('titles', '职位名称')):
         with pytest.raises(ValueError, match='固定条件「' + name + '」格式不对'):sp.checked_preset({'fixed': {field: 3}, 'note': ''})
+
+
+def test_old_audits_without_the_new_fields_keep_working_12_23():
+    # 终审：years_base（加工龄之前的值）和 fixed（当时固定的字段名）是新加的；旧记录没有，照旧沿用、照原样送模型。
+    last = {'conditions': {**GOOD, 'years': [7, 50]}, 'total': 200, 'passed': 2, 'reviewed': 3}
+    out = sp.reusable({'job_sourcing': {}}, [last])
+    assert out == last['conditions'] and out.years_base is None and sp._history([last])[0]['conditions'] == last['conditions']
+    # 管理员后来固定了工龄：沿用时以固定的为准，不再记加之前的值
+    fixed = {'job_sourcing': {'search_preset': {'fixed': {'years': [3, 50]}, 'note': ''}}}
+    out = sp.reusable(fixed, [{**last, 'years_base': '5-10年'}])
+    assert out['years'] == [3, 50] and out.years_base is None
+    # 坏记录不让整批失败
+    assert sp.reusable({'job_sourcing': {}}, [{**last, 'conditions': '坏记录'}], _options_db(OPTS)) is None
+
+
+async def test_model_city_is_normalised_like_the_admin_one_12_23():
+    # 终审：找人页的城市选项不带“市”；模型写了“苏州市”就对不上选项，这一批不搜索。
+    for given, want in (('苏州市', '苏州'), (' 苏州 ', '苏州'), ('津市', '津市'), (' ', None), (None, None)):
+        assert (await sp.plan_search(NS(cases=Cases()), job_case(), [], llm=FakeLLM({**GOOD, 'city': given})))['city'] == want
+
+
+def test_recent_searches_include_what_was_skipped_12_23():
+    # 终审：公司、职位名称、工龄、学历没填上时只记在 skipped 里，岗位页看不到。
+    run = {'kind': 'search_run', 'at': 1.0, 'details': {'conditions': GOOD, 'total': 100, 'not_applied': ['school', 'keywords'], 'skipped': ['titles', 'school', 'years']}}
+    assert sp.recent_searches({'audit': [run]})[0]['not_applied'] == ['school', 'keywords', 'titles', 'years']

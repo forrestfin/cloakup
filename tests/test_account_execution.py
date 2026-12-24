@@ -1373,6 +1373,72 @@ async def test_liepin_handoff_to_admin_ends_outreach_and_later_rounds_hold(tmp_p
  assert ap._liepin_manual_hold(w.manager,adapter_for('boss')) is None and ap._liepin_manual_hold(w.manager,adapter_for('liepin'))=='pending'
 
 
+def _search_batches(tmp_path,monkeypatch,adapter,totals,outcome,count):
+ """12-23 终审：执行器连着开几批猎聘首聊，找人用真的 liepin_search（页面、模型是替身，结果数按 totals）。时钟每次 sleep 前进 10 秒，
+ 开满 count 批、或过了 2 小时没有新的一批就结束。batches 每批一条：(开批时刻, 列表结果数, 档位, 卡片数)。"""
+ import dataclasses
+ from cloakup import autopilot as ap, liepin_search as ls
+ from test_liepin_search import CASE, COND, Session
+ w=_liepin_executor(tmp_path,monkeypatch,dataclasses.replace(adapter,outreach_enabled=True),boss_member=False)
+ case=w.cases['l1'];case.update(CASE,id='l1',platform='liepin',audit=[])
+ clock=[time.time()];state=NS(opening=False,batches=[],last=clock[0]);planned=[]
+ monkeypatch.setattr(ap,'time',NS(time=lambda:clock[0]));monkeypatch.setattr(ap,'jitter',lambda seconds,sigma=0.3:seconds)
+ monkeypatch.setattr(ap,'random',NS(randint=lambda lo,hi:1));today=ap.day_key();monkeypatch.setattr(ap,'day_key',lambda now=None:today)
+ async def plan(manager,case,history,*,llm=None):
+  planned.append(history);return {**COND,'keywords':{'mode':'all','words':['示例词%d'%(len(planned)%2)]}}   # 每次都与刚才不同
+ monkeypatch.setattr(ls,'plan_search',plan)
+ s=Session(totals=totals,left=99);s.manager.cases=NS(audit=lambda c,kind,**d:case['audit'].append({'kind':kind,'at':clock[0],'details':d}))
+ async def sleep(seconds):
+  if state.opening:return
+  clock[0]+=10
+  if len(state.batches)>=count or clock[0]-state.last>7200:raise w.EndPass
+ monkeypatch.setattr(ap.asyncio,'sleep',sleep)
+ async def contact(manager,job,session,case):
+  at=state.last=clock[0];state.opening=True
+  try:cards=await ap.adapter_of(session).recommend.open_list(session,case)
+  finally:state.opening=False
+  state.batches.append((at,session._liepin_search['total'],session._liepin_search['level'],len(cards)))
+  session._outreach_funnel['left']=20 if cards else 0
+  return outcome(cards)
+ monkeypatch.setattr(ap,'first_contact',contact)
+ async def run():
+  with pytest.raises(w.EndPass):await ap.run_account_executor(w.manager,w.job,s)
+ return NS(run=run,batches=state.batches,events=w.calls.events,job=w.job,session=s,today=today)
+
+
+FEW_EVENT='该岗位这次搜索结果太少，没有可联系的人，约 12 分钟后放宽条件再找'
+DRAINED_EVENT='该岗位今天推荐页暂无可联系的人，额度让给其他岗位'
+
+
+async def test_too_narrow_search_does_not_end_the_day_12_23(tmp_path,monkeypatch,liepin_adapter):
+ # 12-23 终审：800 人 → 收紧重搜 0 人，岗位被当成“今天没人可联系”停到明天。现在约 12 分钟后放宽再找，用那份 800 人的列表，再下一批接着看、不再搜索。
+ from cloakup import logbook
+ logged=[];monkeypatch.setattr(logbook,'log',lambda *a,**kw:logged.append(kw))
+ w=_search_batches(tmp_path,monkeypatch,liepin_adapter,(800,0,800),lambda cards:'contacted' if cards else 'no_candidates',3)
+ await w.run()
+ assert [b[1:] for b in w.batches]==[(0,1,0),(800,0,4),(800,0,4)] and w.batches[1][0]-w.batches[0][0]>=720
+ assert not w.job.get('outreach_exhausted') and w.events.count(FEW_EVENT)==1 and DRAINED_EVENT not in w.events
+ assert w.session.kinds.count('navigate')==3 and w.session._liepin_search['batches']==2
+ assert [(e['case_id'],e['actor'],e['reason']) for e in logged if e.get('type')=='outreach_search_too_few']==[('l1','executor','too_few_results')]
+
+
+async def test_few_results_loosen_to_the_lowest_level_before_the_job_yields_12_23(tmp_path,monkeypatch,liepin_adapter):
+ # 每次 20 人、全部已沟通：每约 12 分钟放宽一档，最低一档仍没人才让出当天额度，之后不再开批。
+ w=_search_batches(tmp_path,monkeypatch,liepin_adapter,(20,20,20,20),lambda cards:'no_candidates',9)
+ await w.run()
+ assert [b[1:] for b in w.batches]==[(20,0,4),(20,-1,4),(20,-2,4)] and all(b[0]-a[0]>=720 for a,b in zip(w.batches,w.batches[1:]))
+ assert w.job['outreach_exhausted']=={w.today:['l1']} and w.events.count(FEW_EVENT)==2 and w.events.count(DRAINED_EVENT)==1
+
+
+async def test_enough_results_with_nobody_to_contact_still_ends_the_day_12_23(tmp_path,monkeypatch,liepin_adapter):
+ # 结果不少、只是都联系过了：照旧当天让出额度。BOSS 没有这个入口，照旧（test_exhausted_job_yields_to_others_until_next_day）。
+ from cloakup.sourcing_platform import adapter_for
+ w=_search_batches(tmp_path,monkeypatch,liepin_adapter,(200,),lambda cards:'no_candidates',9)
+ await w.run()
+ assert len(w.batches)==1 and w.job['outreach_exhausted']=={w.today:['l1']} and FEW_EVENT not in w.events
+ assert not hasattr(adapter_for('boss').recommend,'too_few')
+
+
 async def test_executor_keeps_the_search_tab_only_while_the_list_can_be_continued_12_13(tmp_path,monkeypatch,liepin_adapter):
  # 12-13 日报：找人页单独一个标签页。每轮开工前（收件之前）tend 看一眼或关掉；批次结束 park 切回沟通页标签页；
  # 任务全部暂停（待机）、执行器退出时 close_list 关掉。BOSS 没有这些入口，照旧。

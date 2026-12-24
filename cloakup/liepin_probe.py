@@ -47,7 +47,7 @@ PEOPLE_MARKS = inject('@@resume.root@@,@@resume.section@@,@@resume.skip@@,@@sear
 OPTION_BANNED = inject('.result-list,.age-box,.sexSelectStyle,@@search.age@@,@@search.gender@@,.ant-select-dropdown-hidden,.ant-popover-hidden,.ant-select-selection-search-mirror,') + PEOPLE_MARKS
 # 年龄、性别的下拉挂在 body 上、认不出属于谁：这两处有下拉开着时，任何下拉都不记。
 OPTION_PRIVATE_OPEN = '.sexSelectStyle.ant-select-open,.age-box .ant-select-open'
-# 浮层按打开它的节点认归属（antd 在触发节点上加 .ant-popover-open）：只认从条件区打开的，结果列表上同时有打开着的也不认。
+# 浮层挂在 body 上，认不出是哪个节点打开的，只能按整页判断（antd 在触发节点上加 .ant-popover-open）：条件区有打开着的、结果列表上没有，才记页面上的浮层；否则一个都不记。
 POPOVER_FORM, POPOVER_LIST = '.search-filter .ant-popover-open', '.result-list .ant-popover-open'
 # 结果卡片上的称呼和单位（单位是个人信息块之后各段经历里 p 的第一段文字）：只在页面里拿来比对，不输出。
 CARD_PARTS = {name: inject('@@search.' + name + '@@') for name in ('card', 'card_name_text', 'card_personal', 'card_bottom')}

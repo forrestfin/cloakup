@@ -389,6 +389,83 @@ async def test_no_retry_without_budget_and_the_wide_list_is_not_continued_12_23(
     ls.finish(s, 20);assert ls.continuable(s) is None and ls._why_not(s) == 'too_wide'
 
 
+@pytest.fixture
+def batches(monkeypatch):
+    """12-23 终审：几批连着跑。真的定条件（liepin_search_plan），模型替身照抄历史里最后一次的条件（历史里没有的字段填 fill）；页面搜索换成按顺序给结果数。
+    run(*totals) 跑一批，返回这批写的 search_run 审计；审计留在岗位上给下一批用。给了结果数就重新搜索（当作上一批的列表已过期），不给就接着看上一批的。"""
+    from cloakup import liepin_search_plan as sp
+    case = {**CASE, 'job': {'label': '测试职位A', 'snapshot': {'title': '测试职位A'}}, 'job_sourcing': {}, 'candidates': {}, 'audit': []}
+    env = NS(case=case, histories=[], logs=[], fill={**COND, 'unified': None, 'industry': None, 'active': None}, session=Session())
+    class Echo:
+        async def json(self, *, content, **_kw):
+            history = json.loads(content)['history'];env.histories.append(history)
+            return {**env.fill, **(history[-1]['conditions'] if history else {})}
+    monkeypatch.setattr(sp, '_model', lambda manager, llm:Echo())
+    monkeypatch.setattr(ls, 'log', lambda category, **kw:env.logs.append(kw))
+    env.session.manager.cases = NS(audit=lambda c, kind, **d:case['audit'].append({'kind': kind, 'at': 100.0 * (len(case['audit']) + 1), 'details': json.loads(json.dumps(d))}))
+    async def run(*totals):
+        left = list(totals);before = len(case['audit'])
+        async def search(session, conditions):
+            session.page = Page(session.context, ls.SEARCH_URL, search_html(left[0]));return left.pop(0), []
+        monkeypatch.setattr(ls, '_search', search)
+        if totals:env.session._liepin_search = None
+        ls.reset(env.session, 'case1');env.cards = await ls.open_list(env.session, case);env.few = ls.too_few(env.session);ls.finish(env.session, 20)
+        assert not left
+        return [a['details'] for a in case['audit'][before:] if a['kind'] == 'search_run']
+    env.run = run
+    env.passed = lambda:case['candidates'].update({str(i):{'screening': {'at': case['audit'][-1]['at'] + 1, 'outcome': 'pass', 'items': []}} for i in range(2)})
+    env.fix = lambda **fixed:case['job_sourcing'].update(search_preset={'fixed': fixed, 'note': ''})
+    return env
+
+
+async def test_a_list_kept_because_narrower_found_nobody_is_used_and_continued_12_23(batches):
+    # 终审：0 档 800 人 → +1 档 0 人 → 0 档 800 人 → 又收紧……永远没人可看。上一次收紧后太少时，这次不再收紧，用这份列表，下一批接着看。
+    first = await batches.run(800, 0)
+    assert [(r['total'], r['level']) for r in first] == [(800, 0), (0, 1)] and batches.cards == [] and batches.few is True
+    second = await batches.run(800)
+    assert [(r['total'], r['level']) for r in second] == [(800, 0)] and len(batches.cards) == 4 and batches.few is False
+    assert [x['reason'] for x in batches.logs if x.get('step') == 'narrow_skipped'] == ['too_few']
+    assert ls.continuable(batches.session) == 'case1'
+    assert await batches.run() == [] and batches.session._liepin_search['batches'] == 2
+    # 再下一次重新搜索从 +1 档起，又是 0 人：当批放宽回 0 档，这份 800 人的列表同样可以接着看
+    assert [(r['total'], r['level']) for r in await batches.run(0, 800)] == [(0, 1), (800, 0)] and ls.continuable(batches.session) == 'case1'
+
+
+async def test_wide_result_is_still_narrowed_when_the_last_few_was_not_one_level_up_12_23(batches):
+    assert len(await batches.run(20)) == 1 and batches.few is True         # 0 档 20 人
+    assert len(await batches.run(30)) == 1 and batches.few is True         # -1 档 30 人
+    assert len(await batches.run(20)) == 1 and batches.few is False        # -2 档：到头，不能再放宽
+    assert [r['level'] for r in await batches.run(800, 60)] == [-2, -1]    # 上一次就是 -2 档：800 人照常收紧
+
+
+async def test_raised_years_are_counted_once_across_batches_12_23(batches):
+    # 终审：历史里带着加过 2 年的工龄，模型照抄后又加 2 年：5-10年 → 7 → 9 → 11……
+    years = lambda runs:[(r['level'], r['conditions']['years'], r.get('years_base')) for r in runs]
+    raised = (1, [7, 50], '5-10年')
+    assert years(await batches.run(800, 800)) == [(0, '5-10年', None), raised]
+    for _ in range(2):
+        assert years(await batches.run(300)) == [raised]
+    assert all(h['conditions']['years'] == '5-10年' for sent in batches.histories for h in sent)
+    # 直接沿用的条件也带着原值，不会从这一批起丢掉
+    batches.passed();asked = len(batches.histories);reused = await batches.run(20)
+    assert years(reused) == [raised] and reused[0]['reused'] is True and len(batches.histories) == asked
+    assert years(await batches.run(200)) == [(0, '5-10年', None)]           # 20 人太少，回到 0 档：也回到原来的工龄
+
+
+async def test_unfixed_conditions_are_planned_again_and_not_echoed_12_23(batches):
+    # 终审：上一批效果好就沿用条件，管理员取消固定的城市、公司、职位名称一直留着；重新定条件时历史里也不能带着旧值让模型照抄。
+    batches.fix(city='示例城市乙', companies={'scope': 'all', 'words': ['示例公司乙']}, education='硕士')
+    [first] = await batches.run(200)
+    assert first['fixed'] == ['city', 'companies', 'education'] and first['conditions']['city'] == '示例城市乙'
+    batches.passed();[again] = await batches.run(200)
+    assert again['reused'] is True and again['fixed'] == first['fixed']     # 还固定着：照旧沿用
+    batches.case['candidates'].clear();batches.passed();batches.fix(education='硕士');batches.fill['city'] = None
+    [planned] = await batches.run(200)
+    assert planned['reused'] is False and planned['fixed'] == ['education']
+    assert planned['conditions']['city'] is None and planned['conditions']['companies']['words'] == [] and planned['conditions']['education'] == '硕士'
+    assert all(not {'city', 'companies'} & set(h['conditions']) and h['conditions']['education'] == '硕士' for h in batches.histories[-1])
+
+
 async def test_same_conditions_are_not_searched_again_12_23(monkeypatch):
     async def plan_search(manager, case, history, *, llm=None):return COND
     monkeypatch.setattr(ls, 'plan_search', plan_search)
@@ -843,7 +920,7 @@ def test_executor_can_reach_the_list_continuation_through_the_adapter_12_13():
     from cloakup import liepin_search
     from cloakup.sourcing_platform import adapter_for
     rec = adapter_for('liepin').recommend
-    for name in ('continuable', 'finish', 'continued', 'reset'):
+    for name in ('continuable', 'finish', 'continued', 'reset', 'too_few'):
         assert getattr(rec, name, None) is getattr(liepin_search, name), name
 
 

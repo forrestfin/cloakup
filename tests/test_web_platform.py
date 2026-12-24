@@ -698,6 +698,9 @@ const want=['期望城市：武汉','统招要求：选项甲','院校要求：�
 const sum=spSummary(all);for(const t of want)assert(sum.includes(t),t+' '+JSON.stringify(sum));
 ui.searchPresetEdit=null;c.search_recent=[{at:1,conditions:all,total:9,not_applied:['school','keywords','<b>']},{at:2,conditions:all,total:9,not_applied:[]}];
 html=searchPresetPanel(c);assert(html.includes('没生效：院校要求、关键词、&lt;b&gt;')&&html.split('没生效').length===2,html);
+// 12-23 终审：没填上的公司、职位名称、工龄、学历等也写中文名
+c.search_recent=[{at:1,conditions:all,total:9,not_applied:['companies','titles','years','education','keywords_mode','titles_scope','companies_scope','unified','industry','current_title','unticked_hide_viewed','unticked_hide_chat']}];
+html=searchPresetPanel(c);assert(html.includes('没生效：公司名称、职位名称、工作年限、学历、关键词方式、职位名称范围、公司名称范围、统招、当前行业、当前职位、隐藏已查看、隐藏已沟通</span>'),html);
 ''',with_agents=True)
 
 

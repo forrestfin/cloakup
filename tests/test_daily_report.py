@@ -342,6 +342,8 @@ def test_precontact_screening_events_are_counted_apart_from_skips():
     assert dr._classify({'message': '该岗位本批审阅的人不符合必须项或初筛暂不可用，先让其他岗位开聊，约 30 分钟后再看'}) == ('outreach_screened', 'job_screened_out')
     yielded = dr._batches([{'message': '该岗位本批审阅的人不符合必须项或初筛暂不可用，先让其他岗位开聊，约 30 分钟后再看'}])
     assert yielded['screened_out_after_review'] == 0 and yielded['screening_unavailable'] == 0  # 岗位让位不是单人初筛失败
+    # 12-23 终审：猎聘搜索结果太少不让出当天额度，约 12 分钟后放宽条件再找（与 autopilot 的事件文字一致）
+    assert dr._classify({'message': '该岗位这次搜索结果太少，没有可联系的人，约 12 分钟后放宽条件再找'}) == ('outreach_few', 'job_screened_out')
     assert dr._classify({'message': '今天打开资料已到上限，本岗位今天不再审阅推荐'}) == ('profile_views', 'job_exhausted')
     assert dr._classify(events[0]) is None
 
