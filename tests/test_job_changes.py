@@ -505,7 +505,7 @@ async def test_search_preset_change_needs_no_validation_and_applies_at_the_safe_
     # 只写岗位 job_sourcing.search_preset，下一批定搜索条件时用上。只有猎聘任务能设（BOSS 不走搜索）。
     from cloakup import job_sourcing
     s=setup;task,case=_liepin_released(s);tests=len(s.m.db.list('agent_test'));release=s.m.db.get('agent_release',task['id'])['version_id']
-    preset={'fixed':{'years':[7,50]},'note':'优先猎头公司出身'}
+    preset={'fixed':{'years':[7,50],'city':'武汉'},'note':'优先猎头公司出身'}
     for body,match in [({'action':'search_preset','case_id':case['id'],'search_preset':{'fixed':{'age':[20,30]}}},'固定条件只能是'),
                        ({'action':'search_preset','case_id':s.b['id'],'search_preset':preset},'岗位不在任务中')]:
         with pytest.raises(ValueError,match=match):jc.request(s.m,task['id'],body)

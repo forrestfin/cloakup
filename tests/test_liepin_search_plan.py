@@ -155,7 +155,7 @@ def test_checked_preset_accepts_only_page_fields_and_short_note():
     assert out['fixed'] == PRESET['fixed'] and out['note'] == PRESET['note']
     assert sp.checked_preset({'fixed': {}, 'note': ''}) == {'fixed': {}, 'note': ''}
     assert sp.checked_preset(None) == {'fixed': {}, 'note': ''}
-    assert set(sp.PRESET_FIELDS) == {'years', 'education', 'titles', 'keywords', 'active'}
+    assert set(sp.PRESET_FIELDS) == {'years', 'education', 'city', 'titles', 'companies', 'keywords', 'active'}
     for bad in ({'fixed': {'age': [25, 35]}}, {'fixed': {'gender': '男'}}, {'fixed': {'industry': 'x'}}, {'fixed': {'years': '7年'}},
                 {'fixed': {'years': [10, 3]}}, {'fixed': {'titles': {'scope': 'now', 'words': []}}}, {'note': 'x' * 201}, {'fixed': [], 'note': ''}, 'x'):
         with pytest.raises(ValueError):sp.checked_preset(bad)
@@ -173,6 +173,24 @@ async def test_fixed_conditions_override_the_model_and_note_reaches_it_redacted(
     # 没设搜索条件时载荷不变（不出现空的 fixed、admin_note）
     llm2 = FakeLLM(GOOD);await sp.plan_search(NS(cases=Cases()), job_case(), [], llm=llm2)
     assert set(json.loads(llm2.calls[0]['content'])) == {'job', 'facts', 'must_haves', 'history', 'unsupported'}
+
+
+def test_preset_city_is_one_plain_name_12_23():
+    # 12-23 管理员固定城市：只能填一个城市名，和找人页选项一致（不带“市”），多个城市写在一起要拒绝并说明。
+    city = lambda v: sp.checked_preset({'fixed': {'city': v}, 'note': ''})['fixed']
+    assert city(' 武汉市 ') == city('武汉') == {'city': '武汉'}
+    for bad in ('武汉、长沙', '武汉,长沙', '武汉，长沙', '武汉 长沙', '武汉/长沙'):
+        with pytest.raises(ValueError, match='城市只能填一个'):city(bad)
+    with pytest.raises(ValueError):city(3)
+    assert city('') == {} and city('  ') == {} and city(None) == {}
+
+
+async def test_fixed_city_and_companies_override_the_model_12_23():
+    # 12-23：管理员固定的城市、公司名称覆盖模型给的同名字段。
+    fixed = {'city': '武汉', 'companies': {'scope': 'past', 'words': ['示例公司']}}
+    case = job_case();case['job_sourcing']['search_preset'] = sp.checked_preset({'fixed': fixed, 'note': ''})
+    out = await sp.plan_search(NS(cases=Cases()), case, [], llm=FakeLLM({**GOOD, 'city': None}))
+    assert out['city'] == '武汉' and out['companies'] == fixed['companies']
 
 
 def test_recent_searches_for_the_job_page():

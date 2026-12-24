@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import jsonschema
 
@@ -73,7 +74,7 @@ SYSTEM = (
 
 # 12-04 管理员：岗位页“猎聘搜索条件”（job_sourcing.search_preset）。固定条件只能是找人页上真实能填的这几项，永不含年龄、性别；
 # 由管理员定死、覆盖模型给的同名字段。补充说明脱敏后送给模型参考。不进寻访配置与发布快照，由岗位变更在执行器安全点换上。
-PRESET_FIELDS = ('years', 'education', 'titles', 'keywords', 'active')
+PRESET_FIELDS = ('years', 'education', 'city', 'titles', 'companies', 'keywords', 'active')
 NOTE_LIMIT = 200
 
 
@@ -84,7 +85,12 @@ def checked_preset(value) -> dict:
     fixed, note = value.get('fixed', {}), value.get('note', '')
     fixed, note = ({} if fixed is None else fixed), ('' if note is None else note)
     if not isinstance(fixed, dict):raise ValueError('固定条件格式不对')
-    if set(fixed) - set(PRESET_FIELDS):raise ValueError('固定条件只能是工作年限、学历、职位名称、关键词、活跃度')
+    if set(fixed) - set(PRESET_FIELDS):raise ValueError('固定条件只能是工作年限、学历、城市、职位名称、公司名称、关键词、活跃度')
+    if isinstance(fixed.get('city'), str):  # 12-23：城市要与找人页选项一致，只收一个城市名、不带“市”
+        city = fixed['city'].strip()
+        if re.search(r'[、，,/\s]', city):raise ValueError('城市只能填一个')
+        if len(city) > 2 and city.endswith('市'):city = city[:-1]
+        fixed = {**fixed, 'city': city or None}
     for field, item in fixed.items():
         try: jsonschema.validate(item, SEARCH_SCHEMA['properties'][field])
         except jsonschema.ValidationError: raise ValueError('固定条件「' + field + '」格式不对') from None

@@ -631,3 +631,27 @@ state.cases[0].autonomy={enabled:true,revision:2};bs=taskJobsPanel(def('tb'));
 assert(bs.includes('data-autonomy-case="cb" data-enabled="false"')&&bs.includes('停用自动化')&&bs.includes('自动化已启用'),'boss row has no disable toggle');
 assert(!taskJobsPanel(def('tl')).includes('data-autonomy-case'),'liepin overview duplicates the toggle');
 ''')
+
+
+def test_search_preset_form_has_city_and_companies_12_23():
+    # 12-23 管理员：岗位页“猎聘搜索条件”也能固定城市和公司名称。
+    run_js(r'''
+const sum=spSummary({city:'武汉',companies:{scope:'past',words:['甲','乙']}});
+assert(JSON.stringify(sum)===JSON.stringify(['城市：武汉','公司名称（曾任）：甲、乙']),'summary '+JSON.stringify(sum));
+const c=state.cases.find(x=>x.id==='cl');c.job_sourcing={search_preset:{fixed:{city:'武汉',companies:{scope:'past',words:['甲','乙']}},note:''}};
+ui.searchPresetEdit='tl:cl';const html=searchPresetPanel(c);
+for(const t of ['name="city"','name="companies_scope"','name="companies_words"'])assert(html.includes(t),'form misses '+t);
+assert(/name="city"[^>]*value="武汉"/.test(html),'city not prefilled');
+assert(/name="companies_words" value="甲、乙"/.test(html),'companies not prefilled');
+assert(/name="companies_scope">(?:(?!<\/select>).)*value="past" selected/.test(html),'companies scope not prefilled');
+assert(html.includes('要与猎聘找人页直接列出的城市一致；列表里没有时系统不搜索，当天满 3 次会生成待办。'),'no city hint');
+let values={};globalThis.FormData=class{constructor(){}get(k){return values[k]??'';}};
+const submit=async v=>{values=v;calls.length=0;const form={dataset:{spSave:'',task:'tl',spCase:'cl',persist:'sp-tl:cl'}};for(const [type,fn] of handlers)if(type==='submit')fn({target:form,preventDefault(){}});await new Promise(r=>setTimeout(r,0));return calls[0];};
+let call=await submit({city:' 武汉 ',companies_scope:'past',companies_words:'甲、乙'});
+assert(call&&call[0]==='/api/tasks/tl/jobs','no post '+JSON.stringify(calls));
+assert(JSON.stringify(call[1].search_preset.fixed)===JSON.stringify({city:'武汉',companies:{scope:'past',words:['甲','乙']}}),'fixed '+JSON.stringify(call[1]));
+call=await submit({city:'',companies_scope:'current',companies_words:''});
+assert(JSON.stringify(call[1].search_preset.fixed)==='{}','empty fields sent '+JSON.stringify(call[1]));
+let error='';guarded=async fn=>{try{await fn();}catch(e){error=e.message;}};
+for(const bad of ['甲、乙、丙、丁、戊、己','长'.repeat(21)]){error='';await submit({companies_scope:'current',companies_words:bad});assert(error&&!calls.length,'bad companies accepted: '+bad);}
+''', with_agents=True)
