@@ -28,7 +28,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 from . import liepin_access, liepin_chat, liepin_jobs, liepin_readonly
-from .liepin_search_plan import GOOD_MAX, HISTORY_LIMIT, LEVEL_MAX, next_level, plan_search, reusable, run_history
+from .liepin_search_plan import GOOD_MAX, HISTORY_LIMIT, LEVEL_MAX, OPTION_TEXT_LIMIT, next_level, plan_search, reusable, run_history
 from .liepin_selectors import CONTACT_DIALOG_TITLE, CONTACT_RECOMMEND_TITLE_PART, REGISTRY, inject, selector
 from .logbook import log
 from .pacing import lognormal
@@ -78,8 +78,8 @@ FORBIDDEN = ','.join([selector(n) for n, e in REGISTRY.items() if e['use'] == 's
 
 # 两行城市：第一行目前城市，第二行期望城市。picked：某一行里选中的标签；enrollment：统招下拉的当前值，页面上没有这个下拉（或不唯一）为 null。FORM_JS、MEMORY_JS 共用。
 _ROWS = r'''const on=e=>/(^|\s)selected(\s|$)/.test(e.getAttribute('class')||'');const cities=Array.from(document.querySelectorAll('@@search.city@@'));
- const tags=row=>row?Array.from(row.querySelectorAll('@@search.tag@@')):[];const picked=row=>tags(row).filter(on).map(e=>t(e).slice(0,30));
- const enrollment=()=>{const e=document.querySelectorAll('@@search.enrollment@@');return e.length===1?t(document.querySelector('@@search.enrollment_value@@')).slice(0,30):null};'''
+ const tags=row=>row?Array.from(row.querySelectorAll('@@search.tag@@')):[];const LIMIT=''' + str(OPTION_TEXT_LIMIT) + r''';const picked=row=>tags(row).filter(on).map(e=>t(e).slice(0,LIMIT));
+ const enrollment=()=>{const e=document.querySelectorAll('@@search.enrollment@@');return e.length===1?t(document.querySelector('@@search.enrollment_value@@')).slice(0,LIMIT):null};'''
 _T = r"const c=s=>String(s||'').replace(/\s+/g,' ').trim();const t=e=>c(e&&e.innerText);const vis=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};"
 
 # 卡片行标识：优先取 data-tlg-ext 里的 res_id_encode（键名大小写、下划线都认），没有时取行类名 r-<标识>。读卡片和点击前核对共用。
@@ -106,12 +106,12 @@ FORM_JS = inject(r'''(()=>{''' + _T + _ROWS + r'''const vals=s=>Array.from(docum
   visible:vis(e),value:t(e.querySelector('@@search.item_select_value@@'))}));
  return {ready:!!document.querySelector('@@search.form@@')&&!!document.querySelector('@@search.keyword@@'),loading:!!document.querySelector('@@search.loading@@'),mode:t(document.querySelector('@@search.keyword_mode_value@@')),
   chips:vals('@@search.chips@@').length,city:tags(cities[0]).map(t),city_selected:picked(cities[0]),expected_city:tags(cities[1]).map(t),expected_city_selected:picked(cities[1]),
-  school:opts('@@search.school@@').map(o=>o.text),enrollment:enrollment(),
+  school:opts('@@search.school@@'),enrollment:enrollment(),
   years:opts('@@search.years@@'),education:opts('@@search.education@@'),other}})()''')
 # 12-11 采集（沿用结果列表方案第 0 步）：页面上现在留着的条件（标签文字、关键词框、已选的目前城市／期望城市／年限／学历／院校、统招、活跃度、跳槽频率）和结果区状态。只读。
-# 这些都是我们自己填进去的搜索条件，不含候选人信息；标签最多 12 个、每个最多 30 字。
+# 这些都是我们自己填进去的搜索条件，不含候选人信息；标签最多 12 个、每个最多 30 字，选中的选项最多 OPTION_TEXT_LIMIT 字。
 MEMORY_JS = inject(r'''(()=>{''' + _T + _ROWS + r'''const row=s=>picked(document.querySelector(s));
- const select=title=>{const r=Array.from(document.querySelectorAll('@@search.other_item@@')).filter(e=>t(e.querySelector('@@search.item_title@@'))===title);return r.length===1?t(r[0].querySelector('@@search.item_select_value@@')).slice(0,30):''};
+ const select=title=>{const r=Array.from(document.querySelectorAll('@@search.other_item@@')).filter(e=>t(e.querySelector('@@search.item_title@@'))===title);return r.length===1?t(r[0].querySelector('@@search.item_select_value@@')).slice(0,LIMIT):''};
  const k=document.querySelector('@@search.keyword@@');const n=document.querySelector('@@search.total@@');const m=n?t(n).replace(/[\s,]/g,'').match(/(\d+)(\+)?/):null;
  return {chips:Array.from(document.querySelectorAll('@@search.chips@@')).slice(0,12).map(e=>t(e).slice(0,30)),keyword:c(k&&k.value).slice(0,60),mode:t(document.querySelector('@@search.keyword_mode_value@@')),
   city:picked(cities[0]),expected_city:picked(cities[1]),years:row('@@search.years@@'),education:row('@@search.education@@'),school:row('@@search.school@@'),
@@ -700,18 +700,28 @@ async def _fill_form(session, page, conditions):
             if i is None:skipped.append('education')
             elif not form['education'][i].get('selected'):await _click(session, page, SEARCH_PATH, [('search.education', None), ('search.tag', i)]);await _pause()
     await guarded('education', fill_education)
-    # 12-23 管理员固定的院校、统招、跳槽频率：没有这一项、控件不在或被盖住只记下，照常搜索。
+    # 12-23 管理员固定的院校、统招、跳槽频率：没有这一项、控件不在、被盖住或点击超时只记下，照常搜索。
     async def fill_school():
-        school = conditions.get('school');known = form.get('school') or []
+        school = conditions.get('school')
         if not school:return
-        if known.count(school) != 1:skipped.append('school');return
-        await _click(session, page, SEARCH_PATH, [('search.school', None), ('search.tag', known.index(school))]);await _pause()
-    await guarded('school', fill_school)
+        i = _tag_index(form.get('school') or [], school)
+        if i is None:skipped.append('school')
+        elif not form['school'][i].get('selected'):await _click(session, page, SEARCH_PATH, [('search.school', None), ('search.tag', i)]);await _pause()
+    async def optional(field, fill, *args):
+        """院校、统招、活跃度、跳槽频率：点击超时也只跳过这一项。先查页面（弹窗、登录等照页面级问题报出），再按 Esc 收起可能展开的下拉；其他错误照常抛出。"""
+        try:await guarded(field, fill, *args)
+        except Exception as exc:
+            if type(exc).__name__ != 'TimeoutError':raise
+            log('state', type='liepin_search', step='condition_click_timeout', field=field)
+            await _guard(session, page, SEARCH_PATH)
+            await session._act('key', lambda: page.keyboard.press('Escape'));await _pause(.5, .2, 1.5)
+            skipped.append(field)
+    await optional('school', fill_school)
     async def fill_select(field, chain, value):
         if value != conditions[field] and not await _choose(session, page, chain, conditions[field]):skipped.append(field)
     if conditions.get('enrollment'):
         if form.get('enrollment') is None:skipped.append('enrollment')
-        else:await guarded('enrollment', fill_select, 'enrollment', [('search.enrollment', None)], form['enrollment'])
+        else:await optional('enrollment', fill_select, 'enrollment', [('search.enrollment', None)], form['enrollment'])
     # 模型给的统招（是／否）、当前行业、当前职位：页面上是联想选择和多级弹层，选项文字没核实过，本批不填，记为跳过。
     for field in ('unified', 'industry', 'current_title'):
         if conditions.get(field) not in (None, False, ''):skipped.append(field)
@@ -719,12 +729,12 @@ async def _fill_form(session, page, conditions):
         if not conditions.get(field):continue
         rows = [i for i, o in enumerate(form.get('other') or []) if o.get('title') == title and o.get('select') and o.get('visible')]
         if len(rows) != 1:skipped.append(field)
-        else:await guarded(field, fill_select, field, [('search.other_item', rows[0]), ('search.item_select', None)], form['other'][rows[0]].get('value'))
+        else:await optional(field, fill_select, field, [('search.other_item', rows[0]), ('search.item_select', None)], form['other'][rows[0]].get('value'))
     return skipped
 
 
 def _plain(texts):
-    return [x for x in dict.fromkeys(texts or []) if x and x != UNLIMITED]
+    return [x for x in dict.fromkeys(texts or []) if x and x != UNLIMITED and len(x) <= OPTION_TEXT_LIMIT]  # 太长的存不进去，不列出来
 
 
 async def _options(session, page):
@@ -732,7 +742,7 @@ async def _options(session, page):
     读不到的键不出现；某个下拉被浮层盖住、控件不在或点击超时只跳过这一项。读完再查一次页面（登录、验证、风险提示、弹窗照页面级问题报出）。"""
     form = await _settle_form(page)
     if not isinstance(form, dict) or not form.get('ready'):raise _item('猎聘找人页条件区没有画出来，未读取选项')
-    found = {k: _plain(form.get(k)) for k in ('city', 'expected_city', 'school')}
+    found = {**{k: _plain(form.get(k)) for k in ('city', 'expected_city')}, 'school': _plain([o.get('text') for o in form.get('school') or []])}
     rows = {o.get('title'): i for i, o in enumerate(form.get('other') or []) if o.get('select') and o.get('visible')}
     chains = {'enrollment': [('search.enrollment', None)]}
     for field, title in (('active', ACTIVE_TITLE), ('job_hop', HOP_TITLE)):
@@ -975,7 +985,7 @@ async def open_list(session, case):
             if narrowed and not _action_room(session, RESEARCH_ACTION_NEED):skip('actions');break
         # 12-04 统一找人收窄方案：上一批效果好就沿用那组条件（不问模型）。12-23：结果超过 GOOD_MAX 当批收紧重搜一次，做不成就照读第一次的结果。
         level = next_level(history)
-        reused = reusable(case, history) if not attempt else None
+        reused = reusable(case, history, getattr(session.manager, 'db', None)) if not attempt else None
         try:conditions = reused or await plan_search(session.manager, case, history)
         except ScreeningUnavailable:
             if not narrowed:raise

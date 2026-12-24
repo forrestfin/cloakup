@@ -352,3 +352,26 @@ def test_recent_searches_say_what_did_not_apply_12_23():
     run = lambda at, **kw: {'kind': 'search_run', 'at': at, 'details': {'conditions': GOOD, 'total': 100, 'skipped': [], **kw}}
     out = sp.recent_searches({'audit': [run(1.0), run(2.0, not_applied=None), run(3.0, not_applied=['school'])]})
     assert [x['not_applied'] for x in out] == [['school'], [], []]   # 旧记录没有这一项、那次页面没读出来都不显示
+
+
+def test_reused_activity_must_still_be_a_page_option_12_23():
+    # 12-23 审查：以前搜得好的条件里带着页面没有的活跃度，沿用时也要去掉；管理员固定的不动，没读过选项时照旧。
+    last = {'conditions': {**GOOD, 'active': '活跃'}, 'total': 200, 'passed': 2, 'reviewed': 3};case = {'job_sourcing': {}}
+    assert sp.reusable(case, [last], _options_db(OPTS)) == GOOD
+    for db in (None, _options_db(None)):assert sp.reusable(case, [last], db)['active'] == '活跃'
+    listed = {**last, 'conditions': {**GOOD, 'active': '选项乙'}}
+    assert sp.reusable(case, [listed], _options_db(OPTS))['active'] == '选项乙'
+    fixed = {'job_sourcing': {'search_preset': {'fixed': {'active': '活跃'}, 'note': ''}}}
+    assert sp.reusable(fixed, [last], _options_db(OPTS))['active'] == '活跃'
+
+
+async def test_long_page_options_can_be_saved_and_used_12_23():
+    # 12-23 审查：超过 20 字的选项能选却存不进去，报错还写着英文字段名。
+    long = '近五年' * 9
+    fields = {k: [long] for k in ('expected_city', 'enrollment', 'school', 'active', 'job_hop')};fixed = {k: long for k in fields}
+    assert sp.checked_preset({'fixed': fixed, 'note': ''}, {'fields': fields})['fixed'] == fixed
+    assert sp.checked({**GOOD, **fixed})
+    out = await sp.plan_search(NS(cases=Cases(), db=_options_db({'fields': fields})), job_case(), [], llm=FakeLLM({**GOOD, 'active': long}))
+    assert out['active'] == long   # 模型照选项填的也合格
+    for field, name in (('school', '院校要求'), ('active', '活跃度'), ('years', '工作年限'), ('titles', '职位名称')):
+        with pytest.raises(ValueError, match='固定条件「' + name + '」格式不对'):sp.checked_preset({'fixed': {field: 3}, 'note': ''})

@@ -31,6 +31,9 @@ UNSUPPORTED = ('unified', 'industry', 'current_title')
 _WORD = {'type': 'string', 'minLength': 1, 'maxLength': 20}
 _WORDS = {'type': 'array', 'maxItems': MAX_WORDS, 'items': _WORD}
 _TEXT = {'anyOf': [{'type': 'null'}, {'type': 'string', 'minLength': 1, 'maxLength': 20}]}
+# 找人页上的选项文字（活跃度和管理员专设的几项）最长这么多字；更长的读取时就不收（liepin_search.read_options），保证列出来的都存得进去。
+OPTION_TEXT_LIMIT = 60
+_OPTION = {'anyOf': [{'type': 'null'}, {'type': 'string', 'minLength': 1, 'maxLength': OPTION_TEXT_LIMIT}]}
 _SCOPED = {'type': 'object', 'additionalProperties': False, 'required': ['scope', 'words'],
            'properties': {'scope': {'type': 'string', 'enum': list(SCOPES)}, 'words': _WORDS}}
 SEARCH_SCHEMA = {
@@ -44,12 +47,12 @@ SEARCH_SCHEMA = {
                             {'type': 'array', 'minItems': 2, 'maxItems': 2, 'items': {'type': 'integer', 'minimum': 0, 'maximum': 50}}]},
         'education': {'anyOf': [{'type': 'null'}, {'type': 'string', 'enum': list(EDUCATION)}]},
         'unified': {'type': ['boolean', 'null']},
-        'industry': _TEXT, 'current_title': _TEXT, 'active': _TEXT,
+        'industry': _TEXT, 'current_title': _TEXT, 'active': _OPTION,
     },
 }
 # 12-23：只由管理员设置的条件，值是找人页上的选项文字。模型的输出格式（SEARCH_SCHEMA）里没有这四项；程序用的条件（CONDITION_SCHEMA）里可有可无，旧审计仍合格。
 ADMIN_FIELDS = ('expected_city', 'enrollment', 'school', 'job_hop')
-CONDITION_SCHEMA = {**SEARCH_SCHEMA, 'properties': {**SEARCH_SCHEMA['properties'], **{k: _TEXT for k in ADMIN_FIELDS}}}
+CONDITION_SCHEMA = {**SEARCH_SCHEMA, 'properties': {**SEARCH_SCHEMA['properties'], **{k: _OPTION for k in ADMIN_FIELDS}}}
 
 SYSTEM = (
     '你是招聘寻访助手，为人才库找人页定搜索条件。输入 job 是职位名和职位描述中可引用的句子，facts 是已确认的岗位事实，'
@@ -80,6 +83,7 @@ SYSTEM = (
 # 由管理员定死、覆盖模型给的同名字段。补充说明脱敏后送给模型参考。不进寻访配置与发布快照，由岗位变更在执行器安全点换上。
 PRESET_FIELDS = ('years', 'education', 'city', 'titles', 'companies', 'keywords', 'active') + ADMIN_FIELDS
 OPTION_NAMES = {'city': '城市', 'expected_city': '期望城市', 'enrollment': '统招要求', 'school': '院校要求', 'active': '活跃度', 'job_hop': '跳槽频率'}
+FIELD_NAMES = {'years': '工作年限', 'education': '学历', 'titles': '职位名称', 'companies': '公司名称', 'keywords': '关键词', **OPTION_NAMES}
 NOTE_LIMIT = 200
 
 
@@ -110,7 +114,7 @@ def checked_preset(value, options=None) -> dict:
         fixed = {**fixed, 'city': city or None}
     for field, item in fixed.items():
         try: jsonschema.validate(item, CONDITION_SCHEMA['properties'][field])
-        except jsonschema.ValidationError: raise ValueError('固定条件「' + field + '」格式不对') from None
+        except jsonschema.ValidationError: raise ValueError('固定条件「' + FIELD_NAMES[field] + '」格式不对') from None
     years = fixed.get('years')
     if isinstance(years, list) and years[0] > years[1]:raise ValueError('工作年限的最少年数不能大于最多年数')
     if options is not None:_check_options(fixed, options)
@@ -125,6 +129,11 @@ OPTIONS_KIND = 'liepin_search_options'
 def options(db) -> dict:
     try:return db.get(OPTIONS_KIND, 'liepin')
     except FileNotFoundError:return {}
+
+
+def _active_options(db) -> list:
+    """读到过的活跃度选项；没读到过（或没有库）为空，这时活跃度不核对。"""
+    return (options(db).get('fields') or {}).get('active') or [] if db is not None else []
 
 
 def _preset(case) -> dict:
@@ -239,12 +248,14 @@ def adjust(conditions, level, fixed=()) -> tuple[dict, list]:
     return checked(out), steps
 
 
-def reusable(case, history):
-    """上一次搜索效果好（结果在 MIN_RESULTS～GOOD_MAX、审阅至少 2 人且通过过半）就返回这组条件（叠上管理员现在的固定条件），否则 None。"""
+def reusable(case, history, db=None):
+    """上一次搜索效果好（结果在 MIN_RESULTS～GOOD_MAX、审阅至少 2 人且通过过半）就返回这组条件（叠上管理员现在的固定条件；读到过选项时去掉页面没有的活跃度），否则 None。"""
     last = (history or [None])[-1]
     if not isinstance(last, dict) or type(last.get('total')) is not int or type(last.get('reviewed')) is not int:return None
     if not MIN_RESULTS <= last['total'] <= GOOD_MAX or last['reviewed'] < 2 or last.get('passed', 0) * 2 <= last['reviewed']:return None
-    try: return checked({**_model_fields(last['conditions']), **_preset(case)['fixed']})  # 12-23：管理员取消固定的四项不残留
+    active = _active_options(db)
+    drop = {'active': None} if active and (last.get('conditions') or {}).get('active') not in active else {}
+    try: return checked({**_model_fields(last['conditions']), **drop, **_preset(case)['fixed']})  # 12-23：管理员取消固定的四项不残留
     except (ScreeningUnavailable, TypeError, AttributeError): return None
 
 
@@ -273,8 +284,7 @@ def build_payload(case: dict, history) -> dict:
 
 async def plan_search(manager, case: dict, history: list[dict], *, llm=None) -> dict:
     payload = build_payload(case, history)
-    db = getattr(manager, 'db', None)
-    active = (options(db).get('fields') or {}).get('active') if db is not None else None  # 12-23：读到过活跃度的选项，模型只能从里面选
+    active = _active_options(getattr(manager, 'db', None))  # 12-23：读到过活跃度的选项，模型只能从里面选
     if active:payload['active_options'] = active
     llm = _model(manager, llm)
     try: result = await llm.json(system=SYSTEM, content=json.dumps(payload, ensure_ascii=False), schema=SEARCH_SCHEMA, effort='low')

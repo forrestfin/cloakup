@@ -680,12 +680,12 @@ const five=['expected_city','enrollment','school','active','job_hop'],names=['�
 const c=state.cases.find(x=>x.id==='cl');c.job_sourcing={search_preset:{fixed:{active:'旧<活跃'},note:''}};ui.searchPresetEdit='tl:cl';
 const label=(html,name)=>{const m=html.match(new RegExp('<label>'+name+'(?:(?!</label>).)*</label>'));assert(m,'missing '+name+' '+html);return m[0];};
 let html=searchPresetPanel(c);
-for(const n of names){const l=label(html,n);assert(/<select disabled/.test(l)&&l.includes('请先读取猎聘选项'),n+' not disabled '+l);}
-for(const k of five)assert(!html.includes('<select name="'+k+'"'),k+' can be picked without options');
-assert(html.includes('<input type="hidden" name="active" value="旧&lt;活跃">'),'stored value would be dropped silently');
+for(const [i,n] of names.entries())if(five[i]!=='active'){const l=label(html,n);assert(/<select disabled/.test(l)&&l.includes('请先读取猎聘选项')&&!html.includes('name="'+five[i]+'"'),n+' not disabled '+l);}
+// 存着旧值又没读过选项：可以保留（保存时服务端请先读取）或清掉，不用隐藏域
+const kept=label(html,'活跃度');assert(kept.includes('name="active"')&&!kept.includes('disabled')&&kept.includes('<option value="">不固定</option>')&&/<option value="旧&lt;活跃" selected>旧&lt;活跃（请先读取猎聘选项/.test(kept)&&!html.includes('type="hidden"'),kept);
 state.liepin_search_options={at:1,fields:{expected_city:['武汉'],enrollment:['选项甲'],school:['选项丁'],active:['选项乙'],job_hop:['选项丙']},missing:[]};
 c.job_sourcing.search_preset.fixed.enrollment='选项甲';html=searchPresetPanel(c);
-for(const k of five)assert(html.includes('<select name="'+k+'"')&&!html.includes('<input name="'+k+'"')&&!html.includes('type="hidden" name="'+k+'"'),k+' is not a select');
+for(const k of five)assert(html.includes('<select id="sp-cl-'+k+'" name="'+k+'"')&&!new RegExp('<input[^>]*name="'+k+'"').test(html),k+' is not a select');
 assert(/<option value="选项甲" selected>选项甲</.test(label(html,'统招要求')),'enrollment not prefilled');
 assert(label(html,'活跃度').includes('<option value="旧&lt;活跃" selected>旧&lt;活跃（猎聘上没有这一项，请重选）</option>'),label(html,'活跃度'));
 assert(!label(html,'期望城市').includes('请重选'),'unset field flagged');
@@ -708,3 +708,15 @@ const reh=rehearsalConditions({expected_city:'武汉',enrollment:'选项甲',sch
 assert(reh==='期望城市：武汉；统招要求：选项甲；院校要求：选项丁；活跃度：选项乙；跳槽频率：选项丙',reh);
 for(const [k,n] of [['expected_city','期望城市'],['enrollment','统招要求'],['school','院校要求'],['job_hop','跳槽频率']])assert(RH_SKIP[k]===n,'RH_SKIP '+k);
 ''',with_sourcing=True)
+
+
+def test_search_preset_form_keeps_unsaved_edits_on_rerender_12_23():
+    # 12-23 审查：rememberForms 只记有 id 的输入；没有 id 时，点“读取猎聘选项”引起的重画会丢掉没保存的修改。重新点“编辑”从已保存的内容开始。
+    run_js(r'''
+const c=state.cases.find(x=>x.id==='cl');c.job_sourcing={search_preset:{fixed:{active:'旧'},note:''}};ui.searchPresetEdit='tl:cl';
+const html=searchPresetPanel(c),tags=html.match(/<(?:input|select|textarea)[^>]*>/g).filter(t=>/ name="/.test(t)),ids=tags.map(t=>(t.match(/ id="([^"]+)"/)||[])[1]);
+assert(tags.length===13&&ids.every((id,i)=>id==='sp-cl-'+tags[i].match(/ name="([^"]+)"/)[1])&&new Set(ids).size===ids.length,JSON.stringify(ids));
+ui.searchPresetEdit=null;ui.forms={'sp-tl:cl':{'sp-cl-note':{value:'取消掉的修改'}},other:{}};
+const b={dataset:{spEdit:'tl:cl'},closest(q){return q.includes('data-sp-edit')?b:null;}};for(const [type,fn] of handlers)if(type==='click')fn({target:b,preventDefault(){}});
+assert(ui.searchPresetEdit==='tl:cl'&&!ui.forms['sp-tl:cl']&&ui.forms.other,'old edits restored');
+''',with_agents=True)

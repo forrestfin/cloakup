@@ -1340,3 +1340,60 @@ async def test_missing_enrollment_control_is_recorded_and_the_search_goes_on_12_
     monkeypatch.setitem(globals(), 'search_html', lambda total='128', real=search_html: real(total).replace('edu-tz-select', 'edu-tz-gone'))
     assert len(await ls.open_list(s, CASE)) == 4
     assert 'enrollment' in audits[0]['skipped'] and audits[0]['not_applied'] == ['enrollment', 'keywords']
+
+
+async def test_refill_does_not_click_a_selected_school_again_12_23(monkeypatch):
+    # 12-23 审查：期望城市没留住、整份再填一次时，已选上的院校不能再点（再点会取消）。
+    _planned(monkeypatch, **ADMIN);s = Session();audits = _audited(s);normal = s.clicks[ls.SEARCH_URL];lost = []
+    def redraw(page, info):
+        normal(page, info)
+        if info['title'].strip() == '期望城市' and not lost:lost.append(1);page.html = page.html.replace('<label class="tag-item selected">示例城市乙', '<label class="tag-item">示例城市乙')
+    s.clicks[ls.SEARCH_URL] = redraw
+    assert len(await ls.open_list(s, CASE)) == 4
+    assert clicked_texts(s).count('示例城市乙') == 2 and clicked_texts(s).count('示例院校甲') == 1 and audits[0]['not_applied'] == ['keywords']
+
+
+def _is_control(info, field):
+    title = {'school': '院校要求', 'enrollment': '统招要求', 'active': '活跃度', 'job_hop': '跳槽频率'}[field]
+    return bool(info['select'] or 'tag-item' in info['cls']) and _select_title(info) == title
+
+
+@pytest.mark.parametrize('field', ['school', 'enrollment', 'active', 'job_hop'])
+async def test_click_timeout_on_an_optional_condition_only_skips_it_12_23(monkeypatch, field):
+    # 12-23 审查：院校、统招、活跃度、跳槽频率点击超时只记没生效，其余条件照填、照常搜索。
+    _planned(monkeypatch, **ADMIN);s = Session();audits = _audited(s);normal = s.clicks[ls.SEARCH_URL]
+    def on_click(page, info):
+        if _is_control(info, field):raise TimeoutError('Locator.click: Timeout 15000ms exceeded.')
+        normal(page, info)
+    s.clicks[ls.SEARCH_URL] = on_click
+    assert len(await ls.open_list(s, CASE)) == 4
+    [kw] = audits
+    assert field in kw['skipped'] and kw['not_applied'] == [field, 'keywords'] and len(_submits(s)) == 1 and s.context.keys == ['Escape'] * 2  # 关键词联想 1 次、超时收起 1 次
+
+
+async def test_page_problem_or_stop_behind_an_optional_condition_still_stops_12_23(monkeypatch):
+    # 超时是弹窗盖住的：报出弹窗、不按 Esc 关它；管理员接管、任务暂停这类没标类型的停止照常抛出。两种都不搜索。
+    def dialog(page, info):page.html = page.html.replace('</body>', DIALOG + '</body>');raise TimeoutError('Locator.click: Timeout 15000ms exceeded.')
+    def stop(page, info):raise SourcingError('岗位任务已暂停，取消后续页面操作')
+    for act, match in ((dialog, None), (stop, '任务已暂停')):
+        _planned(monkeypatch, **ADMIN);s = Session();normal = s.clicks[ls.SEARCH_URL]
+        s.clicks[ls.SEARCH_URL] = lambda page, info, act=act, normal=normal: (act if _is_control(info, 'enrollment') else normal)(page, info)
+        with pytest.raises(SourcingError, match=match) as raised:await ls.open_list(s, CASE)
+        assert raised.value.error_code == ('unknown_dialog' if act is dialog else None)
+        assert _submits(s) == [] and s.context.keys == ['Escape']  # 只有关键词联想那一次
+
+
+async def test_reused_list_conditions_follow_the_page_activity_options_12_23(monkeypatch):
+    # 沿用上一批条件时，活跃度不在读到的选项里就去掉（open_list 把选项带给 reusable）。
+    from cloakup import liepin_search_plan as sp
+    s = Session();audits = _audited(s);s.manager.db = NS(get=lambda kind, key: {'fields': {'active': ['今天活跃']}} if kind == sp.OPTIONS_KIND else {})
+    monkeypatch.setattr(ls, '_prior_history', lambda case, db=None: [{'conditions': COND, 'total': 200, 'passed': 2, 'reviewed': 2, 'level': 0}])
+    await ls.open_list(s, CASE)
+    assert audits[0]['reused'] and audits[0]['conditions'] == {**COND, 'active': None}
+
+
+async def test_read_options_leaves_out_texts_too_long_to_save_12_23():
+    from cloakup.liepin_search_plan import OPTION_TEXT_LIMIT
+    fits, over = '长' * OPTION_TEXT_LIMIT, '长' * (OPTION_TEXT_LIMIT + 1)
+    s = options_session(pages={ls.SEARCH_URL: lambda: search_html().replace('示例院校甲', fits).replace('示例院校乙', over)})
+    assert (await ls.read_options(s))['school'] == [fits]
