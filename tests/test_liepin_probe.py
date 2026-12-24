@@ -181,7 +181,7 @@ async def test_search_page_capture_keeps_option_texts_but_no_people_12_23():
               '<div class="antd-lp-city"><span>示例城市戊</span></div>' +
               '<div class="ant-popover"><span>示例职能甲</span></div>' +
               '<div class="ant-select-dropdown"><div class="ant-select-item-option">近三天活跃</div></div>')
-    options, dumped = await _options(_search_page(popups))
+    options, dumped = await _options(_search_page(popups).replace('<span class="btn-choose">', '<span class="btn-choose ant-popover-open">', 1))  # 浮层从条件区打开
     assert {'选择行业', '示例行业甲', '示例行业乙', '示例城市戊', '示例职能甲', '近三天活跃', '目前城市', '示例城市甲', '活跃度', '跳槽频率'} <= set(options)
     for secret in ('赵某某', '示例隐名公司', '37岁'):
         assert secret not in dumped
@@ -240,3 +240,57 @@ async def test_only_the_admin_capture_keeps_option_texts_12_23(tmp_path):
     manager.root = tmp_path
     summary = await lp.probe(manager)
     assert '示例行业甲' in (tmp_path / summary['file']).read_text(encoding='utf-8')
+
+
+# ---- 12-23 Task 6 审阅第 1 轮：关掉的弹窗仍在页面里、卡片上点出来的浮层挂在 body 上、antd 多选框把打的字复制到镜像节点。----
+async def test_closed_popups_keep_no_option_12_23():
+    closed = ('<div class="ant-modal-root"><div class="ant-modal-wrap" style="display: none;">%s</div></div>' % _modal('关掉的弹窗', '<p>甲某某</p>')
+              + '<div style="visibility: hidden;"><div class="antd-lp-city"><span>藏着的城市</span></div></div>'
+              + '<div class="ant-select-dropdown" style="display:none"><span>藏着的下拉</span></div>')
+    options, dumped = await _options(_search_page(closed))
+    for secret in ('关掉的弹窗', '甲某某', '藏着的城市', '藏着的下拉'):
+        assert secret not in dumped
+    assert '示例城市甲' in options
+
+
+async def test_popover_keeps_options_only_when_opened_from_the_form_12_23():
+    popover = '<div class="ant-popover"><span>浮层里的字</span></div>'
+    opened = lambda html, cls: html.replace('<%s' % cls, '<span class="ant-popover-open">触发</span><%s' % cls, 1)
+    # 触发点认不出（没有打开着的触发节点）：不记。
+    options, dumped = await _options(_search_page(popover))
+    assert '浮层里的字' not in dumped
+    # 从结果卡片上打开的：不记。
+    html = _search_page(popover).replace('<span class="name">赵某某</span>', '<span class="name ant-popover-open">赵某某</span>')
+    assert 'ant-popover-open' in html
+    options, dumped = await _options(html)
+    assert '浮层里的字' not in dumped
+    # 从条件区打开的：记。
+    html = _search_page(popover).replace('<span class="btn-choose">', '<span class="btn-choose ant-popover-open">', 1)
+    assert 'ant-popover-open' in html
+    options, dumped = await _options(html)
+    assert '浮层里的字' in options
+    # 两边同时有打开着的触发点：分不清归谁，不记。
+    options, dumped = await _options(html.replace('<span class="name">赵某某</span>', '<span class="name ant-popover-open">赵某某</span>'))
+    assert '浮层里的字' not in dumped
+
+
+async def test_popup_naming_a_shown_card_keeps_nothing_12_23():
+    # 没登记过类名的弹窗里出现结果列表上正显示着的称呼或单位：整个弹层不记。
+    for shown in ('测**', '示例公司A', '示例公司B'):
+        popups = (_modal('某个弹窗', '<span> %s </span><span>同一弹窗的别的字</span>' % shown)
+                  + '<div class="antd-lp-city"><span>%s</span><span>同一城市层的别的字</span></div>' % shown)
+        options, dumped = await _options(_search_page(popups))
+        assert '某个弹窗' not in dumped and '同一弹窗的别的字' not in dumped and '同一城市层的别的字' not in dumped, shown
+        assert shown not in options and '示例城市甲' in options
+    # 城市、学历这类卡片上也有的字不算：弹层照记。
+    options, _ = await _options(_search_page(_modal('选择城市', '<li>示例城市甲</li><li>本科</li>')))
+    assert '选择城市' in options
+
+
+async def test_input_mirror_and_card_fields_keep_no_option_12_23():
+    mirror = _modal('选择行业', '<span class="ant-select-selection-search-mirror">打了一半的字</span><li>示例行业甲</li>')
+    options, dumped = await _options(_search_page(mirror))
+    assert '打了一半的字' not in dumped and '示例行业甲' in options
+    for cls in ('new-resume-personal-detail', 'new-resume-personal-expect', 'new-resume-status'):
+        options, dumped = await _options(_search_page(_modal('乙某某', '<div class="%s"><span>某段资料</span></div>' % cls)))
+        assert '乙某某' not in dumped and '某段资料' not in dumped, cls

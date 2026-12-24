@@ -2,9 +2,13 @@
 
 只读：每个标签页只用 read_dom 读一次 SKELETON_JS；不跳转、不刷新、不点击、不输入、不滚动。
 留下的只有标签名、类名、data-* 属性名（不含值）、子元素数和层级；文字只留 UI_VOCAB 里的固定界面用词，链接只留路径（不留查询串和锚点，路径里的平台标识换成 :id），
-不留页面标题、属性值和任何候选人文字。
-12-23 例外（猎聘搜索先收紧 Task 6）：只在找人页，条件区和弹层（OPTION_AREAS）里的节点另记 option＝自身的短文字（最多 OPTION_MAX 字，用来登记行业、当前职位、其他城市的选项）；
-结果列表、卡片、简历区和年龄、性别区域一律不记（与前者重叠时以不记为准），里面有简历或卡片、或是开聊弹窗、推荐窗的弹层整个不记；收起的下拉和浮层、输入框里的字也不记。只有管理员点的采集（probe）带选项文字，系统自己记骨架不带。
+不留页面标题和属性值；除下面的选项文字外不留其他页面文字。
+12-23 例外（猎聘搜索先收紧 Task 6）：只在找人页，条件区和弹层（OPTION_AREAS）里的节点另记 option＝自身的短文字（最多 OPTION_MAX 字，用来登记行业、当前职位、其他城市的选项）。不记的：
+结果列表、登记的简历与卡片定位、年龄和性别区域（与允许区域重叠时以不记为准）；input／textarea／contenteditable 和 antd 的输入镜像节点；
+没有画出来的弹层（收起、关掉、隐藏）；里面有登记的简历或卡片定位、或标题是开聊弹窗、推荐窗的弹层；不是从条件区打开（认不出打开它的节点也算）的浮层；
+.ant-modal 和条件区外的城市弹层里有结果列表上正显示着的称呼或单位时，整个弹层。
+残余风险：画出来的、认不出类名和标题、也不含结果列表上称呼或单位的弹窗，里面的短文字仍会被记下。
+只有管理员点的采集（probe）带选项文字，系统自己记骨架不带。
 深度上限 MAX_DEPTH，节点上限 MAX_NODES，碰到上限的页记 truncated。
 入口 POST /api/platform-probe 只给管理员（带 token），且只在猎聘任务暂停或停止、执行器不在运行或只在待机、猎聘浏览器开着时可用（blocker）。
 """
@@ -38,10 +42,14 @@ SEARCH_PATH, OPTION_MAX = LANDMARKS['search']['path'], 20
 OPTION_POPUPS = '.ant-modal,.ant-popover,.ant-select-dropdown,.antd-lp-city'
 OPTION_AREAS = '.search-filter,' + OPTION_POPUPS
 # 简历、候选人卡片、开聊弹窗的登记定位：节点命中就不记；弹层里面有任何一个，整个弹层不记（旁边的称呼、标题也算）。
-PEOPLE_MARKS = inject('@@resume.root@@,@@resume.section@@,@@resume.skip@@,@@search.card@@,@@search.card_personal@@,@@search.card_name@@,@@contact.greeting@@')
-OPTION_BANNED = inject('.result-list,.age-box,.sexSelectStyle,@@search.age@@,@@search.gender@@,.ant-select-dropdown-hidden,.ant-popover-hidden,') + PEOPLE_MARKS
+PEOPLE_MARKS = inject('@@resume.root@@,@@resume.section@@,@@resume.skip@@,@@search.card@@,@@search.card_personal@@,@@search.card_name@@,@@search.card_detail@@,@@search.card_expect@@,@@search.card_status@@,@@contact.greeting@@')
+OPTION_BANNED = inject('.result-list,.age-box,.sexSelectStyle,@@search.age@@,@@search.gender@@,.ant-select-dropdown-hidden,.ant-popover-hidden,.ant-select-selection-search-mirror,') + PEOPLE_MARKS
 # 年龄、性别的下拉挂在 body 上、认不出属于谁：这两处有下拉开着时，任何下拉都不记。
 OPTION_PRIVATE_OPEN = '.sexSelectStyle.ant-select-open,.age-box .ant-select-open'
+# 浮层按打开它的节点认归属（antd 在触发节点上加 .ant-popover-open）：只认从条件区打开的，结果列表上同时有打开着的也不认。
+POPOVER_FORM, POPOVER_LIST = '.search-filter .ant-popover-open', '.result-list .ant-popover-open'
+# 结果卡片上的称呼和单位（单位是个人信息块之后各段经历里 p 的第一段文字）：只在页面里拿来比对，不输出。
+CARD_PARTS = {name: inject('@@search.' + name + '@@') for name in ('card', 'card_name_text', 'card_personal', 'card_bottom')}
 
 # 节点：d 层级（body 为 0）、tag、cls 类名、data 的 data-* 属性名、n 子元素数、text 自身文字或 placeholder／aria-label／title 恰为界面用词时才有；
 # option 只按上面的范围记（opt 为 null 表示这一页不记）。
@@ -49,9 +57,24 @@ SKELETON_JS = r'''((vocab,maxDepth,maxNodes,maxLinks,opt)=>{const V=new Set(voca
  const word=s=>{const t=String(s||'').replace(/\s+/g,'');if(t&&V.has(t)){seen.add(t);return t}return null};
  const otherDialog=e=>Array.from(e.querySelectorAll('.ant-modal-title')).some(h=>{const t=String(h.textContent||'').replace(/\s+/g,'');
   return t===opt.contact||(t.startsWith(opt.head)&&t.includes(opt.part))});
+ // 画出来的弹层：有布局框，自己和祖先都没有 display:none、visibility:hidden（antd 关掉的弹窗还留在页面里）。
+ const shown=e=>{if(!e.getClientRects().length)return false;for(let n=e;n&&n.nodeType===1;n=n.parentElement){const s=getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden')return false}return true};
+ const bare=s=>String(s||'').replace(/\s+/g,'');const own_=e=>bare(Array.from(e.childNodes||[]).filter(c=>c.nodeType===3).map(c=>c.nodeValue||'').join(''));
+ const all=e=>[e].concat(Array.from(e.querySelectorAll('*')));
+ let who=null;const cardWords=()=>{if(who)return who;who=new Set();const C=opt.card;
+  for(const card of Array.from(document.querySelectorAll(C.card))){for(const n of Array.from(card.querySelectorAll(C.card_name_text)))who.add(bare(n.textContent));
+   const p=card.querySelector(C.card_personal);if(!p||!p.parentElement)continue;let after=false;
+   for(const s of Array.from(p.parentElement.children).filter(x=>x.nodeType===1)){if(s===p){after=true;continue}
+    if(!after)continue;if(s.matches(C.card_bottom)||s.querySelector(C.card_bottom))break;
+    for(const line of Array.from(s.querySelectorAll('p'))){const first=all(line).map(own_).find(Boolean);if(first)who.add(first)}}}
+  who.delete('');return who};
+ const dropPopup=e=>!shown(e)||!!e.querySelector(opt.people)||otherDialog(e)
+  ||(e.matches('.ant-popover')&&!(document.querySelector(opt.popoverForm)&&!document.querySelector(opt.popoverList)))
+  ||(e.matches('.ant-select-dropdown')&&!!document.querySelector(opt.privateOpen))
+  ||((e.matches('.ant-modal')||(e.matches('.antd-lp-city')&&!e.closest('.search-filter')))&&all(e).some(x=>cardWords().has(own_(x))));
  const walk=(e,d,area,banned)=>{if(nodes.length>=maxNodes){cut=true;return}const kids=Array.from(e.childNodes||[]);const els=kids.filter(c=>c.nodeType===1);
   if(opt){banned=banned||e.matches(opt.banned)||(e.matches('.search-item')&&!!e.querySelector('.sexSelectStyle'));  // 性别那一行连行标题一起算性别区域
-   if(!banned&&e.matches(opt.popups))banned=!!e.querySelector(opt.people)||otherDialog(e)||(e.matches('.ant-select-dropdown')&&!!document.querySelector(opt.privateOpen));
+   if(!banned&&e.matches(opt.popups))banned=dropPopup(e);
    area=area||e.matches(opt.areas)}
   const node={d,tag:String(e.tagName||'').toLowerCase(),cls:Array.from(e.classList||[]).slice(0,12).map(c=>String(c).slice(0,80)),
    data:(e.getAttributeNames?e.getAttributeNames():[]).filter(n=>/^data-/.test(n)).slice(0,12),n:els.length};
@@ -109,6 +132,7 @@ async def capture_tabs(session, options=False) -> dict:
     """读会话里所有 h.liepin.com 标签页的骨架；每页只读一次。读不到或结果不对的页放进 skipped（reason：no_isolated_world、timeout 或异常类名），不影响其他页。options＝True 时找人页另记选项文字。"""
     tabs, skipped = [], []
     rules = {'areas': OPTION_AREAS, 'popups': OPTION_POPUPS, 'banned': OPTION_BANNED, 'people': PEOPLE_MARKS, 'privateOpen': OPTION_PRIVATE_OPEN, 'max': OPTION_MAX,
+               'popoverForm': POPOVER_FORM, 'popoverList': POPOVER_LIST, 'card': CARD_PARTS,
                'contact': CONTACT_DIALOG_TITLE, 'head': CONTACT_RECOMMEND_TITLE_HEAD, 'part': CONTACT_RECOMMEND_TITLE_PART}
     for page in list(getattr(session.context, 'pages', None) or []):
         url = str(getattr(page, 'url', '') or '')
