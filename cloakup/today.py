@@ -86,6 +86,7 @@ def _status(member,jobs,availability,todos,tz):
     state,next_at=first.get('state'),first.get('next_at')
     if state=='outside_window':return 'outside_window',('下一段 '+_clock(next_at,tz)+' 开始' if next_at else ''),next_at
     if state=='resting':return 'resting',(_clock(next_at,tz)+' 继续' if next_at else ''),next_at
+    if state=='action_budget_burst':return 'resting','BOSS 低速期，稍等再继续'+('，'+_clock(next_at,tz)+' 继续' if next_at else ''),next_at
     if state=='action_budget_navigate':return 'resting','本小时整页跳转已达上限'+('，'+_clock(next_at,tz)+' 继续' if next_at else ''),next_at
     if state in ('action_budget_hour','action_budget_day'):return 'resting',('本小时' if state=='action_budget_hour' else '今天')+'页面操作已达上限'+('，'+_clock(next_at,tz)+' 继续' if next_at and state=='action_budget_hour' else '，下一个执行时段继续'),next_at
     return 'running','',None

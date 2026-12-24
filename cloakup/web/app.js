@@ -64,7 +64,7 @@ async function startJobs(ids,continuous=true,readOnly=false){
  const task=found||await api('/api/tasks',{config:{name:ids.map(jobName).join('、')+' · 寻访',website:'https://www.zhipin.com/',scenario:'候选人寻访与跟进',engine:'boss_sourcing',case_ids:ids,goal:'按各岗位 JD 推进候选人，获取简历及联系方式，不承诺未经确认的信息。',max_cycles:continuous?3:1}});
  await launchTask(task.id);
 }
-const stageNames={selection_retry:'会话选择自动恢复中',selection_blocked:'任务受阻 · 等待管理员',outside_window:'非执行时段 · 保留会话',resting:'休息中 · 保留会话',action_budget_hour:'本小时页面操作已达上限 · 整点后继续',action_budget_navigate:'本小时整页跳转已达上限 · 整点后继续',action_budget_day:'今天页面操作已达上限 · 下一个执行时段继续',waiting_policy:'等待策略生效',release_changed:'发布版本已变化 · 需暂停并恢复任务',needs_rebind:'账号已交接 · 部分岗位待重新绑定',read_retry:'页面读取待重试',harness_deciding:'Harness 正在决策',harness_executing:'正在执行已校验的动作',sync_history:'同步沟通历史',first_contact:'主动联系',waiting_next_cycle:'等待下一轮',draft_preparation:'准备沟通草稿',preflight_issue:'等待核对',contact:'联系候选人'};
+const stageNames={selection_retry:'会话选择自动恢复中',selection_blocked:'任务受阻 · 等待管理员',outside_window:'非执行时段 · 保留会话',resting:'休息中 · 保留会话',action_budget_hour:'本小时页面操作已达上限 · 整点后继续',action_budget_navigate:'本小时整页跳转已达上限 · 整点后继续',action_budget_burst:'低速期 · 稍等再继续',action_budget_day:'今天页面操作已达上限 · 下一个执行时段继续',waiting_policy:'等待策略生效',release_changed:'发布版本已变化 · 需暂停并恢复任务',needs_rebind:'账号已交接 · 部分岗位待重新绑定',read_retry:'页面读取待重试',harness_deciding:'Harness 正在决策',harness_executing:'正在执行已校验的动作',sync_history:'同步沟通历史',first_contact:'主动联系',waiting_next_cycle:'等待下一轮',draft_preparation:'准备沟通草稿',preflight_issue:'等待核对',contact:'联系候选人'};
 function execution(){
  const job=businessRuns().find(r=>r.id===ui.run);if(job)return runView(job);
  const runs=businessRuns(),current=runs.find(r=>active.has(r.status));

@@ -112,6 +112,9 @@ EVENT_RULES = [
     ('executor_rest', 'waiting', ('msg', '执行器已连续运行约 50 分钟')),
     ('action_budget', 'waiting', ('msg', '本小时页面操作已达上限')),
     ('action_budget', 'waiting', ('msg', '本小时整页跳转已达上限')),
+    ('action_budget', 'waiting', ('msg', 'BOSS 低速期内最近 10 分钟的页面操作已较多')),
+    ('action_budget', 'waiting', ('msg', 'BOSS 低速期内本小时往下滚动沟通列表已达上限')),
+    ('platform_risk', 'outreach_held', ('msg', 'BOSS 账号异常恢复后的低速期内不首聊')),
     ('action_budget', 'waiting', ('msg', '今天的页面操作已达上限')),
     ('action_budget', 'waiting', ('msg', '页面操作已达上限，本次未点击打招呼')),
     # 11-29 Fix round 2：开始多步页面操作前余量不够（ActionBudgetExhausted 带 need）的说法。

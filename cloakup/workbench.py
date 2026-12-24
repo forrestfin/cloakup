@@ -1657,6 +1657,7 @@ class Workbench:
                '休息中 · 保留会话' if current and current.get('autopilot_stage')=='resting' else
                '本小时页面操作已达上限 · 整点后继续' if current and current.get('autopilot_stage')=='action_budget_hour' else
                '本小时整页跳转已达上限 · 整点后继续' if current and current.get('autopilot_stage')=='action_budget_navigate' else
+               '低速期 · 稍等再继续' if current and current.get('autopilot_stage')=='action_budget_burst' else
                '今天页面操作已达上限 · 下一个执行时段继续' if current and current.get('autopilot_stage')=='action_budget_day' else
                '发布版本已变化 · 需暂停并恢复任务' if current and current.get('autopilot_stage')=='release_changed' else
                '等待规划或策略更新' if current and current.get('autopilot_stage')=='waiting_policy' else
@@ -2221,6 +2222,7 @@ class Workbench:
         cooling=Workbench.risk_cooldown(self) if boss else Workbench.risk_cooldown(self,platform=platform)
         if cooling:return 'platform_risk_cooldown',f'没有在 {label} 上执行：'+platform_cooldown_text(cooling,platform)
         if internal:return None
+        if boss and mode=='boss_contact' and account_incident.limited(self.account_execution.db):return 'low_speed',f'没有在 {label} 上执行：账号异常恢复后的低速期内不首聊，低速期结束后再试'
         from .task_policy import window_status_for
         window=window_status_for(platform,{'enabled':False})  # 11-30 按平台取执行时段上限
         # 12-06 管理员：岗位维护的代办运行（读职位列表、绑定、读 JD）任何时候都可以，不看执行时段；休息照旧。

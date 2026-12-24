@@ -776,7 +776,7 @@ async def test_each_programmatic_list_scroll_step_spends_the_page_budget(monkeyp
  async def scroll(mode):scrolled.append(mode);return {'end':False}
  async def found():return next(seen)
  assert await bc._reveal(scroll,found,session)==(True,False)
- assert spent==['scroll']*3 and len(scrolled)==3
+ assert spent==['scroll','scroll_down','scroll_down'] and len(scrolled)==3  # 12-24：往下滚单独记类型，低速期按它限制
  class Exhausted(SourcingError):pass
  def refuse(kind,**kw):raise Exhausted('本小时页面操作已达上限')
  scrolled.clear()
@@ -976,7 +976,7 @@ async def test_each_reveal_step_goes_through_pacing_and_stops_at_20(monkeypatch)
  async def scroll(mode):return {'end':False}
  async def never():return False
  assert await bc._reveal(scroll,never,session)==(False,False)
- assert spent==['scroll']*20 and paced==['scroll','mark']*20
+ assert spent==['scroll']+['scroll_down']*19 and paced==['scroll','mark']*20
  assert .3 not in sleeps and all(s<=1.0 for s in sleeps)
 
 

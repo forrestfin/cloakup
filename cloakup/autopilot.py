@@ -23,7 +23,7 @@ from .logbook import log
 from .sourcing import TERMINAL, page_level
 from .sourcing_platform import (ChatSelectionUnavailable, GreetingVerificationError, ObservationUnavailable, PlatformRiskNotice, ProfileChanged,
                                 SendAborted, SourcingError, adapter_for, adapter_of)
-from .account_execution import ACTION_HEADROOM, NAVIGATE_HEADROOM, ActionBudgetExhausted, _env_kw, poll_seconds
+from .account_execution import ACTION_HEADROOM, NAVIGATE_HEADROOM, ActionBudgetExhausted, ScrollLimited, _env_kw, _low_speed, poll_seconds
 from . import account_incident, job_members, job_quota, outreach_level
 from .job_quota import attempted_on
 from .task_policy import effective_task
@@ -1348,6 +1348,42 @@ def review_missed_chats(manager,case,P):
     inbox_catchup.review(db,P.platform,outcome)
 
 
+# 12-24 issue #86（设计 4.3）：BOSS 低速期内最近 10 分钟已操作 10 次，下一个会话、下一轮等一会儿；首聊等低速期结束。
+BURST_WAIT_MESSAGE='BOSS 低速期内最近 10 分钟的页面操作已较多，等一会儿再打开下一个会话；不需要处理'
+LOW_SPEED_NO_OUTREACH='BOSS 账号异常恢复后的低速期内不首聊，收件和回复放慢；低速期结束后自动恢复正常'
+
+
+async def wait_for_burst(manager,job,case,P):
+    """打开下一个会话之前：低速期最近 10 分钟操作较多就原地等（最多约 10 分钟），不碰页面；等的过程中任务暂停、时段结束就停下。"""
+    if P.platform!='boss':return
+    until=getattr(getattr(manager,'account_execution',None),'burst_until',None)
+    if until is None or not until():return
+    manager.event(job,'step',BURST_WAIT_MESSAGE)
+    from .logbook import log
+    log('state',type='low_speed_wait',platform=P.platform,case_id=case['id'],actor='executor',reason='burst',until=until())
+    while until():
+        await manager.checkpoint(job)
+        if job.get('account_runner') and not manager.account_execution.can_send(case['id'],budget=False):raise SourcingError('到达任务执行边界，等待期间没有操作页面')
+        await asyncio.sleep(1)
+
+
+def set_aside_unseen(store,job,case_id,chat_ids):
+    """低速期滚动到上限、待核验的原会话没看到：放下这一条、稍后再复核（与其他放下的会话同一套退避），不计失败，也不让整轮算没做完。"""
+    from .logbook import log
+    fresh=store.load(case_id);now=time.time()
+    for chat_id in sorted(chat_ids):
+        if chat_id not in fresh.setdefault('deferred_chat_ids',[]):fresh['deferred_chat_ids'].append(chat_id)
+        fresh.setdefault('deferred_chat_since',{}).setdefault(chat_id,now)
+        fresh.setdefault('deferred_chat_next_at',{})[chat_id]=now+jitter(3600)
+    store.save(fresh)
+    record=(job.get('selection_recovery') or {}).get(case_id) or {}
+    if record.get('failures'):
+        record['failures']=[c for c in record['failures'] if c not in chat_ids]
+        for chat_id in chat_ids:(record.get('chat_attempts') or {}).pop(chat_id,None)
+        if not record['failures']:record.update(status='recovered',next_check_at=None)
+    log('state',type='low_speed_set_aside',case_id=case_id,chat_ids=sorted(chat_ids),actor='executor',reason='scroll_limit')
+
+
 async def sync_and_follow(manager,job,session,case):
     store=manager.cases
     verified=set();P=adapter_of(session)
@@ -1366,6 +1402,8 @@ async def sync_and_follow(manager,job,session,case):
     db=getattr(store,'db',None)
     catching=db is not None and P.writes_enabled and not withdrawn and not job['params'].get('recovery_round')
     gap=catching and hasattr(P.chat,'read_further') and inbox_catchup.due(db,P.platform,case['id'])
+    slow=P.platform=='boss' and db is not None and account_incident.limited(db)
+    owed_gap=gap and slow;gap=gap and not slow  # 12-24：低速期不往下补读、不滚动找漏掉的来信，结束后再补（inbox_catchup.finish 先不记）
     menu={'further':inbox_catchup.GREETING_PAGES} if gap and hasattr(P.chat,'greetings_offscreen') and not inbox_catchup.reusable(P,session) else {}
     if FM and FM.wants_initiated(store.list(),P.outreach_enabled):menu['initiated']=True
     rows=await P.chat.open_menu(session,**menu)
@@ -1409,7 +1447,7 @@ async def sync_and_follow(manager,job,session,case):
         look=missed_chats(manager,case,P,listed&opened_from)
         # 单独滚一次：本小时余量不够整段滚动时先不找；滚到一半预算用完也不影响已经读到的会话。每找一次都计次数。
         room=getattr(session,'page_budget_headroom',None)
-        if look and (room is None or room(MISSED_SCROLL_ROOM)):
+        if look and not slow and (room is None or room(MISSED_SCROLL_ROOM)):
             from .account_execution import ActionBudgetExhausted
             inbox_catchup.note_tried(db,P.platform,look,f"{job.get('id')}:{job['autopilot_cycle']}" if job.get('autopilot_cycle') else None)
             try:rows=await P.chat.include_chat_rows(session,rows,look)
@@ -1420,7 +1458,8 @@ async def sync_and_follow(manager,job,session,case):
             if offscreen:rows=[dict(r,new_greeting=True) if r['chat_id'] in look and 'initiated' not in r else r for r in rows]
         rows=[r for r in rows if r['chat_id'] in opened_from or bind_chat(case,r)]
     elif strays:rows=[r for r in rows if r['chat_id'] in opened_from or r['chat_id'] not in strays or bind_chat(case,r)]
-    case=note_deferred_not_listed(store,case,rows,reveal)  # 12-14：滚过仍没出现的到期放下会话记一次失败并退避，不每轮重滚
+    capped=slow and getattr(P.chat,'scroll_capped',lambda s:False)(session)  # 低速期滚动到上限：没看到不等于找不到
+    if not capped:case=note_deferred_not_listed(store,case,rows,reveal)  # 12-14：滚过仍没出现的到期放下会话记一次失败并退避，不每轮重滚
     probe=None;counted=None
     if hasattr(P.chat,'unread_probe'):
         # 诊断读取不能影响这一轮：会话对象不完整等读不出的情况直接跳过；风险提示、页面级问题照常抛出。
@@ -1474,10 +1513,11 @@ async def sync_and_follow(manager,job,session,case):
             owner=claimed_elsewhere(manager,case,row['chat_id'])
             if owner:
                 case=release_deferred_chat(manager,case,row['chat_id'],owner)
-            elif withdrawn:
-                if await _recheck_withdrawn_chat(manager,job,session,case,row) is not None:await _release_selection(P,session,row['chat_id'])
-            elif await _recheck_active_deferred_chat(manager,job,session,case,row) is not None:
-                await _release_selection(P,session,row['chat_id'])
+            else:
+                recheck=_recheck_withdrawn_chat if withdrawn else _recheck_active_deferred_chat
+                try:
+                    if await recheck(manager,job,session,case,row) is not None:await _release_selection(P,session,row['chat_id'])
+                except ScrollLimited:capped=True  # 12-24：低速期滚动到上限，这条下次再复核
             continue
         await manager.checkpoint(job)
         case=store.load(case['id']);c=bind_chat(case,row)
@@ -1540,6 +1580,7 @@ async def sync_and_follow(manager,job,session,case):
         reasons=idle_open_filter(c,reasons,keep=delivery_due)  # 12-08：打开后什么都没变的会话按次数退避
         if not reasons:continue
         if _read_only_skip(reasons,job['params'].get('read_only'),P.writes_enabled,recovery=job['params'].get('recovery_round')):continue
+        await wait_for_burst(manager,job,case,P)
         if delivery_due:
             # 回执到期是打开原因之一（11-28 终审：不只是唯一原因）就先记次数再打开，打开失败也按退避间隔，不回到每 4–8 分钟。
             fresh=store.load(case['id']);note_receipt_recheck(store.candidate(fresh,c['id']));store.save(fresh)
@@ -1594,6 +1635,11 @@ async def sync_and_follow(manager,job,session,case):
             # 11-28 第三批 C：列表行对不上时每条会话每天最多整页重载一次，当天再对不上按单条问题放下。
             opened_as=open_signature(c)
             snap=await P.chat.open_conversation(session,**c['conversation'],reload_gate=P.chat.daily_reload_gate(store.db))
+        except ScrollLimited:
+            # 12-24：低速期滚动到上限，这一条这次滚不到；不算失败，继续处理其余看得到的会话，下一轮再看。
+            from .logbook import log
+            log('state',type='low_speed_skip',case_id=case['id'],chat_id=row['chat_id'],actor='executor',reason='scroll_limit');capped=True
+            continue
         except ChatSelectionUnavailable as exc:
             store.audit(case,'conversation_visit',chat_id=row['chat_id'],
                         triggers=reasons,result='identity_unverified')
@@ -1672,7 +1718,7 @@ async def sync_and_follow(manager,job,session,case):
     await _flush_release(P,session)
     if catching:
         review_missed_chats(manager,store.load(case['id']),P)
-        if caught_up or not gap:inbox_catchup.finish(db,P.platform,case['id'],caught_up=caught_up)  # 预算用完没读完的，下一轮再补读
+        if caught_up or not (gap or owed_gap):inbox_catchup.finish(db,P.platform,case['id'],caught_up=caught_up)  # 预算用完没读完的，下一轮再补读
     if FM:settle_first_contacts(manager,job,case['id'],rows,FM,P.platform)
     if deferred_row:
         raise deferred_row
@@ -1682,6 +1728,7 @@ async def sync_and_follow(manager,job,session,case):
         # Fix round 1：记下是哪几条申请还没核验到，快速重读按申请计次（_quick_resume_reread）。
         job.setdefault('inbound_resume_offer_ids',{})[case['id']]=sorted(chat_id for chat_id in resume_offers if chat_id and chat_id not in verified)
     missing=pending_chat_ids-verified
+    if missing and capped:set_aside_unseen(store,job,case['id'],missing);missing=set()
     if missing and P.writes_enabled:  # 只读接入的平台不打开会话，待核验的会话无从核验，不按找不到处理
         exc=ChatSelectionUnavailable('待恢复会话仍未从当前列表核验',stage='locate',reason='target_missing')
         exc.chat_id=next(iter(missing))
@@ -3271,6 +3318,7 @@ async def run_account_executor(manager,job,session):
         available=[cid for cid in ids if manager.account_execution.can_send(cid,**ekw)]
         # 11-28 警告后降强度：本小时整页跳转用完（round_availability 的 action_budget_navigate）也不开始新的一轮，等下一个整点。
         if available and not getattr(manager.account_execution,'navigation_room',lambda need:True)(1,**ekw):available=[]
+        if available and getattr(manager.account_execution,'burst_until',lambda **kw:None)(**ekw):available=[]  # 12-24：低速期最近 10 分钟操作较多，不开始下一轮
         if not available:
             states=[(getattr(manager.account_execution,'round_availability',None) or manager.account_execution.availability)(cid,**ekw) for cid in ids]
             next_at=min((s['next_at'] for s in states if s and s.get('next_at')),default=None)
@@ -3279,6 +3327,7 @@ async def run_account_executor(manager,job,session):
                    'needs_rebind' if any(s and s.get('state')=='needs_rebind' for s in states) else
                    'action_budget_day' if any(s and s.get('state')=='action_budget_day' for s in states) else 'action_budget_hour' if any(s and s.get('state')=='action_budget_hour' for s in states) else
                    'action_budget_navigate' if any(s and s.get('state')=='action_budget_navigate' for s in states) else
+                   'action_budget_burst' if any(s and s.get('state')=='action_budget_burst' for s in states) else
                    'resting' if any(s and s.get('state')=='resting' for s in states) else 'outside_window' if any(s and s.get('state')=='outside_window' for s in states) else 'waiting_policy')
             if job.get('autopilot_stage')!=stage:
                 job.update(autopilot_stage=stage,active_case_id=None,next_check_at=next_at)
@@ -3290,6 +3339,7 @@ async def run_account_executor(manager,job,session):
                               else '账号已交接，部分岗位要在新账号里重新绑定职位，这些岗位暂停收件和首聊，其他岗位继续' if stage=='needs_rebind'
                               # 11-28 第二批 D：页面操作预算用完只等不碰页面；当天用完由 attention 生成待办，次日自动关闭。
                               else f'本小时页面操作已达上限（{budget["hour_used"]}/{budget["hour_limit"]}），等到下一个整点再操作页面；期间不点击、不输入、不刷新、不打开会话，整点后收件和回复照常继续，系统自行恢复，不需要处理' if stage=='action_budget_hour'
+                              else BURST_WAIT_MESSAGE if stage=='action_budget_burst'
                               else f'本小时整页跳转已达上限（{budget["navigate_used"]}/{budget["navigate_limit"]}），等到下一个整点再操作页面；期间不点击、不输入、不刷新、不打开会话，整点后收件和回复照常继续，系统自行恢复，不需要处理' if stage=='action_budget_navigate'
                               else f'今天的页面操作已达上限（{budget["day_used"]}/{budget["day_limit"]}），今天不再操作页面，任务保持运行，下一个执行时段开始后自动继续，没处理完的来信顺延到那时；已生成待办，过了今天自动关闭，暂不需要处理' if stage=='action_budget_day'
                               else '任务等待允许的执行时段或规划完成；保留登录资料，不操作网站')
@@ -3457,6 +3507,10 @@ async def run_account_executor(manager,job,session):
         if round_read and hasattr(manager,'incident_round_done'):manager.incident_round_done(P.platform,round_started)
         # 还有没打开的简历接收申请时，先回到收件，本轮不新增开聊。只读接入的平台不同意接收、不首聊、不排开聊批次。
         if not (P.writes_enabled and P.outreach_enabled):pass  # 12-01 3a 设计 5.1：可写不等于可首聊
+        elif P.platform=='boss' and job['params'].get('new_contacts') and _low_speed(env,getattr(manager.account_execution,'db',None)):
+            # 12-24 issue #86：账号异常恢复后低速到次日 24 点，期间不首聊；每天说一次。
+            if job.get('low_speed_noted')!=day_key():
+                job['low_speed_noted']=day_key();manager.persist(job);manager.event(job,'step',LOW_SPEED_NO_OUTREACH)
         elif job.get('inbound_resume_cases'):
             manager.event(job,'step','有候选人正在申请发送简历，先完成同意接收，本轮不新增开聊')
         elif job['params'].get('new_contacts') and not inbox_waiting and _reply_backlog(manager,ids,P.platform):
