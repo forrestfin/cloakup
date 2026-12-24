@@ -2,8 +2,8 @@
 
 找人（open_list）：条件由 liepin_search_plan.plan_search 定（独立模型调用，只送岗位资料）；本模块把条件填进找人页（12-13 日报起在单独的找人标签页里整页跳转 1 次，沟通页留在原标签页；
 找不到唯一的沟通页时照旧在会话所在标签页跳转），
-勾“隐藏已查看”“隐藏已沟通”，点“搜索”，只读第 1 页。结果数为 0 或超过 SEARCH_MAX_RESULTS 时带着本批以往的条件和结果数再定一次条件、再搜一次，
-每批最多 MAX_SEARCHES 次。history 来自本岗位以往几批与本批 plan_search 的输出、读到的结果数和通过初筛的人数（整数，12-01 起跨批），不取页面上的任何文字（条件标签、卡片等）。
+勾“隐藏已查看”“隐藏已沟通”，点“搜索”，只读第 1 页。结果数为 0 时带着本批以往的条件和结果数再定一次条件（放宽）、再搜一次；
+超过 GOOD_MAX 时读卡片前先收紧重搜一次（12-23；页面操作、整页跳转不够、定不出条件或条件没变就用第一次的结果），每批最多 MAX_SEARCHES 次。history 来自本岗位以往几批与本批 plan_search 的输出、读到的结果数和通过初筛的人数（整数，12-01 起跨批），不取页面上的任何文字（条件标签、卡片等）。
 页面表达不了的条件（城市不在常用城市里、统招、行业、当前职位、页面上没有的选项）跳过并记在 session._liepin_search 里，不编造。年龄、性别永不碰。
 详情（open_profile）：点卡片上的姓名，简历详情在新标签页打开（按 1 次整页跳转计预算，打开前要求整页跳转至少还剩 DETAIL_NAV_NEED 次，不够抛
 ActionBudgetExhausted 让调用方收尾）；读完由 close_profile 只关这个新开的简历标签页，回到找人页。沟通页标签永不关闭；会话所在标签页一批里停在找人页，
@@ -28,10 +28,11 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 from . import liepin_access, liepin_chat, liepin_jobs, liepin_readonly
-from .liepin_search_plan import HISTORY_LIMIT, plan_search, reusable, run_history
+from .liepin_search_plan import GOOD_MAX, HISTORY_LIMIT, LEVEL_MAX, next_level, plan_search, reusable, run_history
 from .liepin_selectors import CONTACT_DIALOG_TITLE, CONTACT_RECOMMEND_TITLE_PART, REGISTRY, inject, selector
 from .logbook import log
 from .pacing import lognormal
+from .screening import ScreeningUnavailable
 from .sourcing import SourcingError
 
 HOST = 'h.liepin.com'
@@ -47,6 +48,8 @@ MAX_SEARCHES = 2
 DETAIL_NAV_NEED = 2
 # 找人页、打招呼语页：去 1 次、回 1 次。
 SEARCH_NAV_NEED = GREETING_NAV_NEED = 2
+# 12-23：收紧重搜前本小时和今天的页面操作都要剩这么多：一次搜索约 20 次 + autopilot.ACTION_HEADROOM + OUTREACH_INBOX_RESERVE。
+RESEARCH_ACTION_NEED = 50
 WAIT_READS = 8
 TAB_WAIT_READS = 10
 MAX_CARDS = 60
@@ -194,6 +197,15 @@ def _room(session, need):
     if not room(need, **kw):
         from .account_execution import ActionBudgetExhausted, _budget_clock
         raise ActionBudgetExhausted('navigate', _budget_clock(time.time())[2])
+
+
+def _action_room(session, need):
+    """本小时和今天的页面操作都至少还剩 need 次。不计预算的会话（测试替身、无账号）总是够。"""
+    account = getattr(getattr(session, 'manager', None), 'account_execution', None)
+    room = getattr(account, 'budget_headroom', None)
+    if not callable(room):return True
+    kw = session._env_kw() if callable(getattr(session, '_env_kw', None)) else {}
+    return bool(room(need, **kw))
 
 
 def _locator(page, chain):
@@ -780,12 +792,13 @@ def finish(session, left):
 
 def _why_not(session, case_id=None):
     """上一批的找人列表为什么不能接着看（只读、不碰页面）；能接着看返回 None。原因：no_list（没有结束的一批或没搜到人）、other_case（换了岗位）、
-    list_done（卡片看完了或没有计数）、batches_full（连着做满 LIST_CONTINUE_BATCHES 批）、expired（超过 LIST_CONTINUE_SECONDS）、
+    list_done（卡片看完了或没有计数）、too_wide（超过 GOOD_MAX 且还能再收紧，下一批重新搜）、batches_full（连着做满 LIST_CONTINUE_BATCHES 批）、expired（超过 LIST_CONTINUE_SECONDS）、
     tab_missing（找人标签页不在了或已不在找人页；12-13 前同一标签页读过沟通列表就是这样）。"""
     state = getattr(session, '_liepin_search', None)
     if not isinstance(state, dict) or not state.get('ended') or not state.get('total'):return 'no_list'
     if case_id is not None and state.get('case_id') != case_id:return 'other_case'
     if not state.get('left'):return 'list_done'
+    if state['total'] > GOOD_MAX and state.get('level', LEVEL_MAX) < LEVEL_MAX:return 'too_wide'
     if state.get('batches', 1) >= LIST_CONTINUE_BATCHES:return 'batches_full'
     if time.time() - (state.get('started_at') or 0) > LIST_CONTINUE_SECONDS:return 'expired'
     return None if _on(_tab(session) or getattr(session, 'page', None), SEARCH_PATH) else 'tab_missing'
@@ -875,24 +888,35 @@ async def open_list(session, case):
     state = session._liepin_search = {'case_id': case.get('id'), 'job_id': job_id, 'searches': [], 'total': None, 'started_at': time.time()}
     history = _prior_history(case, getattr(getattr(session, 'manager', None), 'db', None))  # 12-01：带上本岗位以往几批的搜索，不再每批从零定条件
     for attempt in range(MAX_SEARCHES):
+        narrowed = bool(attempt) and state['total'] > 0  # 12-23：上一次超过 GOOD_MAX，这次是收紧重搜；上一次 0 人则是放宽
+        skip = lambda reason: log('state', type='liepin_search', step='narrow_skipped', case_id=case.get('id'), reason=reason)
         if attempt:
             try:_room(session, SEARCH_NAV_NEED + DETAIL_NAV_NEED)
             except SourcingError:
-                log('state', type='liepin_search', step='retry_skipped_budget', case_id=case.get('id'));break
-        # 12-04 统一找人收窄方案：上一批效果好就沿用那组条件（不问模型）；每批最多搜一次，结果太宽也照读第 1 页，收紧留给下一批；只有一个都没搜到才放宽再搜。
+                if narrowed:skip('navigation')
+                else:log('state', type='liepin_search', step='retry_skipped_budget', case_id=case.get('id'))
+                break
+            if narrowed and not _action_room(session, RESEARCH_ACTION_NEED):skip('actions');break
+        # 12-04 统一找人收窄方案：上一批效果好就沿用那组条件（不问模型）。12-23：结果超过 GOOD_MAX 当批收紧重搜一次，做不成就照读第一次的结果。
+        level = next_level(history)
         reused = reusable(case, history) if not attempt else None
-        conditions = reused or await plan_search(session.manager, case, history)
+        try:conditions = reused or await plan_search(session.manager, case, history)
+        except ScreeningUnavailable:
+            if not narrowed:raise
+            skip('plan_unavailable');break
+        if narrowed and conditions == state['searches'][-1]['conditions']:
+            state['level'] = level;skip('same');break  # 已经没有更窄的条件：档位照记，列表可以接着看
         total, skipped = await _search(session, conditions)
         applied = getattr(session, '_liepin_applied', None);missed = _not_applied(conditions, applied)  # 12-22 issue #75：审计另记页面读回的实际条件，与计划值不同就标出来
         state['searches'].append({'conditions': conditions, 'total': total, 'skipped': skipped})
-        state['total'] = total
+        state.update(total=total, level=level)
         # 12-13 日报：continued=False 照常写；另记这次是否在找人标签页里搜、上一批的列表为什么没接着看（why，见 _why_not；result_changed／unreadable 来自接着看时的重读）。
-        log('action', type='liepin_search', case_id=case.get('id'), attempt=attempt + 1, total=total, skipped=skipped, not_applied=missed, reused=bool(reused), continued=False, tab=_tab_used(session), why=why)
+        log('action', type='liepin_search', case_id=case.get('id'), attempt=attempt + 1, total=total, skipped=skipped, not_applied=missed, reused=bool(reused), level=level, narrowed=narrowed, continued=False, tab=_tab_used(session), why=why)
         cases = getattr(session.manager, 'cases', None)
-        if cases is not None:cases.audit(case, 'search_run', conditions=conditions, total=total, skipped=skipped, applied=applied, not_applied=missed, reused=bool(reused))
-        if total > 0:break
-        # 只用本批 plan_search 的输出和读到的结果数（还没初筛，passed 为 0），不取页面上的文字。
-        history = history + [{'conditions': conditions, 'total': total, 'passed': 0, 'reviewed': 0, 'skipped': skipped}]  # 12-04：本批这次搜索接在批前历史后面（search_run 审计已写，不重读免得重复）
+        if cases is not None:cases.audit(case, 'search_run', conditions=conditions, total=total, skipped=skipped, applied=applied, not_applied=missed, reused=bool(reused), level=level, narrowed=narrowed)
+        if 0 < total <= GOOD_MAX:break
+        # 只用本批 plan_search 的输出和读到的结果数（还没初筛，passed 为 0），不取页面上的文字；形状与 run_history 相同。
+        history = history + [{'conditions': conditions, 'total': total, 'passed': 0, 'reviewed': 0, 'rejected_by': {}, 'skipped': skipped, 'level': level}]  # 12-04：本批这次搜索接在批前历史后面（search_run 审计已写，不重读免得重复）
     if not state['total']:return []
     return await read_cards(session)
 

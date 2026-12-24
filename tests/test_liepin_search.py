@@ -324,19 +324,87 @@ async def test_open_list_retries_once_when_results_are_empty(plans):
     s = Session(totals=(0, 0))
     assert await ls.open_list(s, CASE) == []
     # 第 2 次带着 history：只有本批 plan_search 的输出、读到的结果数和没用上的条件名，没有页面文字；第 3 次不会发生。
-    assert plans == [[], [{'conditions': COND, 'total': 0, 'passed': 0, 'reviewed': 0, 'skipped': ['unified', 'industry']}]]  # 12-01 起也带没用上的条件名
+    assert plans == [[], [{'conditions': COND, 'total': 0, 'passed': 0, 'reviewed': 0, 'rejected_by': {}, 'skipped': ['unified', 'industry'], 'level': 0}]]  # 12-01 起也带没用上的条件名；12-23 起带档位
     assert s.navs == [ls.SEARCH_URL, ls.SEARCH_URL] and [x['total'] for x in s._liepin_search['searches']] == [0, 0]
 
 
-async def test_too_many_results_are_read_without_a_second_search_12_04(plans):
-    # 12-04 管理员“统一的找人收窄方案”第 4 条：以前结果超过 500 就再定一次条件、再搜一次，下午每批都是 3000+ 两次，白用一次整页跳转。
-    # 现在每批最多搜一次：结果太宽照样读第 1 页（“隐藏已查看”保证是新的人），收紧留给下一批（liepin_search_plan.adjust）；只有一个都没搜到才放宽再搜。
-    audits = []
-    s = Session(totals=('3000+', 60));s.manager.cases = NS(audit=lambda case, kind, **d: audits.append((kind, d)))
-    cards = await ls.open_list(s, CASE)
-    assert len(plans) == 1 and len(cards) == 4 and s.navs == [ls.SEARCH_URL] and [x['total'] for x in s._liepin_search['searches']] == [3001]
-    applied = audits[0][1].pop('applied');assert applied['total'] == 3001 and audits[0][1].pop('not_applied') == ['keywords']  # 12-22 issue #75 起另记页面实际条件
-    assert audits == [('search_run', {'conditions': COND, 'total': 3001, 'skipped': ['unified', 'industry'], 'reused': False})]
+def _audited(s):
+    runs = [];s.manager.cases = NS(audit=lambda case, kind, **d: runs.append(d) if kind == 'search_run' else None);return runs
+
+
+async def test_wide_result_is_searched_once_more_before_reading_people_12_23(plans, monkeypatch):
+    # 12-17～12-19 日报：猎聘搜索结果中位数 3000+，每批照样从第 1 页看人。超过 500 人先收紧重搜一次，再读卡片。
+    reads = [];real = ls.read_cards
+    async def read_cards(session):
+        reads.append(session._liepin_search['total']);return await real(session)
+    monkeypatch.setattr(ls, 'read_cards', read_cards)
+    s = Session(totals=(501, 60));runs = _audited(s)
+    assert len(await ls.open_list(s, CASE)) == 4 and reads == [60]
+    assert [(r['total'], r['level'], r['narrowed']) for r in runs] == [(501, 0, False), (60, 1, True)]
+    assert plans[1][-1]['total'] == 501 and plans[1][-1]['level'] == 0
+    # 12-22 issue #75：审计另记页面读回的实际条件和没生效的条件名
+    assert runs[0]['applied']['total'] == 501 and runs[0]['not_applied'] == ['keywords']
+    assert runs[0]['conditions'] == COND and runs[0]['skipped'] == ['unified', 'industry'] and runs[0]['reused'] is False
+
+
+async def test_result_of_500_is_not_searched_again_12_23(plans):
+    s = Session(totals=(500,));await ls.open_list(s, CASE);assert len(plans) == 1
+
+
+async def test_still_wide_after_the_retry_is_used_12_23(plans):
+    s = Session(totals=('3000+', '3000+', 60))
+    assert len(await ls.open_list(s, CASE)) == 4 and len(plans) == 2 and s._liepin_search['level'] == 1
+    ls.finish(s, 20);assert ls.continuable(s) == 'case1'   # 档位已到头：照旧接着看
+
+
+async def test_retry_that_finds_nobody_ends_the_batch_12_23(plans):
+    s = Session(totals=(3000, 0, 60));runs = _audited(s)
+    assert await ls.open_list(s, CASE) == [] and len(plans) == 2
+    assert ls.next_level(runs) == 0                        # 1 档搜到 0 人，下一批回到 0 档
+
+
+@pytest.mark.parametrize('why', ['navigation', 'actions'])
+async def test_no_retry_without_budget_and_the_wide_list_is_not_continued_12_23(plans, monkeypatch, why):
+    logs = [];monkeypatch.setattr(ls, 'log', lambda category, **kw: logs.append(kw))
+    s = Session(totals=(3000, 60), left=3 if why == 'navigation' else 6)
+    if why == 'actions':s.manager.account_execution.budget_headroom = lambda need, **_kw: need < 50
+    assert len(await ls.open_list(s, CASE)) == 4 and len(plans) == 1 and s._liepin_search['level'] == 0
+    assert [x['reason'] for x in logs if x.get('step') == 'narrow_skipped'] == [why]
+    ls.finish(s, 20);assert ls.continuable(s) is None and ls._why_not(s) == 'too_wide'
+
+
+async def test_same_conditions_are_not_searched_again_12_23(monkeypatch):
+    async def plan_search(manager, case, history, *, llm=None):return COND
+    monkeypatch.setattr(ls, 'plan_search', plan_search)
+    s = Session(totals=(3000, 60))
+    assert len(await ls.open_list(s, CASE)) == 4 and s.navs == [ls.SEARCH_URL]
+    ls.finish(s, 20);assert ls.continuable(s) == 'case1'   # 已经没有更窄的条件：别每批都重搜
+
+
+async def test_wide_result_is_kept_when_replanning_fails_12_23(monkeypatch):
+    calls = []
+    async def plan_search(manager, case, history, *, llm=None):
+        calls.append(1)
+        if len(calls) > 1:raise ls.ScreeningUnavailable('模型定搜索条件暂不可用')
+        return COND
+    monkeypatch.setattr(ls, 'plan_search', plan_search)
+    s = Session(totals=(3000,))
+    assert len(await ls.open_list(s, CASE)) == 4 and s.navs == [ls.SEARCH_URL] and len(calls) == 2
+
+
+async def test_replanning_failure_after_nobody_found_still_raises_12_23(monkeypatch):
+    calls = []
+    async def plan_search(manager, case, history, *, llm=None):
+        calls.append(1)
+        if len(calls) > 1:raise ls.ScreeningUnavailable('模型定搜索条件暂不可用')
+        return COND
+    monkeypatch.setattr(ls, 'plan_search', plan_search)
+    with pytest.raises(ls.ScreeningUnavailable):await ls.open_list(Session(totals=(0,)), CASE)
+
+
+def test_retry_room_covers_the_search_and_the_usual_reserve_12_23():
+    from cloakup import autopilot
+    assert ls.RESEARCH_ACTION_NEED == 20 + autopilot.ACTION_HEADROOM + autopilot.OUTREACH_INBOX_RESERVE
 
 
 async def test_good_conditions_from_the_last_batch_are_reused_12_04(plans):
@@ -346,6 +414,10 @@ async def test_good_conditions_from_the_last_batch_are_reused_12_04(plans):
     audits = []
     s = Session();s.manager.cases = NS(audit=lambda c, kind, **d: audits.append((kind, d)))
     assert len(await ls.open_list(s, case)) == 4 and plans == [] and audits[0][1]['reused'] is True and audits[0][1]['conditions'] == COND
+    assert audits[0][1]['level'] == 0 and audits[0][1]['narrowed'] is False
+    narrower = {**case, 'audit': [{**case['audit'][0], 'details': {**case['audit'][0]['details'], 'level': -1}}]}
+    s2 = Session();runs = _audited(s2);await ls.open_list(s2, narrower)
+    assert plans == [] and runs[0]['reused'] is True and runs[0]['level'] == -1  # 12-23：沿用的条件照样记档位，下一批不会掉回 0 档
     bad = {**case, 'candidates': {'a': {'screening': {'at': 110.0, 'outcome': 'reject', 'items': []}}, 'b': {'screening': {'at': 120.0, 'outcome': 'pass', 'items': []}}}}
     s = Session();await ls.open_list(s, bad)
     assert len(plans) == 1 and plans[0][-1]['reviewed'] == 2 and plans[0][-1]['passed'] == 1
