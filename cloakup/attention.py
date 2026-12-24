@@ -324,7 +324,7 @@ class AttentionStore:
                 what+'，任务保持暂停，没有发送任何消息。需要：在 Agent 工作空间查看这次验收结果，建立草案、完成隔离验收并发布；'
                 '发布后此待办自动关闭，但任务不会自动恢复，确认新账号正常后请在任务页点继续。',
                 task_id=tid,failure_code=record['result'],job_label='、'.join(filter(None,(case_labels.get(cid,'') for cid in member.get('case_ids',[])))))
-        # 平台风险提示（操作过于频繁／环境存在异常／账号存在异常）：系统已立即暂停任务，看护、自愈、重启后恢复都不会拉起，只能管理员处理。
+        # 平台风险提示（操作过于频繁／环境存在异常／账号存在异常／异常访问行为）：系统已立即暂停任务，看护、自愈、重启后恢复都不会拉起，只能管理员处理。
         # 任务恢复运行（或管理员改成其他状态）后自动解除。
         for member in members:
             last=(member.get('history') or [{}])[-1]

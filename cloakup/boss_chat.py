@@ -13,8 +13,8 @@ import time
 from urllib.parse import urlparse
 
 from .boss_contact import _observation
-from .access import RISK_FLASH_JS,RISK_NOTICE_JS,boss_risk_notice,boss_risk_source,state_risk,stop_for_risk_notice
-from .boss_selectors import inject,selector as registered,chat_row_for,observe as observe_locators,mark_healthy
+from .access import RISK_FLASH_JS,RISK_NOTICE_JS,is_boss_url,boss_risk_notice,boss_risk_source,state_risk,stop_for_risk_notice
+from .boss_selectors import CHALLENGE_RE,inject,selector as registered,chat_row_for,observe as observe_locators,mark_healthy
 from .sourcing import SourcingError
 
 CHAT_URL = 'https://www.zhipin.com/web/chat/index'
@@ -354,9 +354,9 @@ RECOVERY_GUARD_JS=inject(r'''(()=>{
      !!Array.from(document.querySelectorAll('button')).find(e=>visible(e)&&/^(登录\/注册|扫码登录|密码登录|短信登录)$/.test((e.innerText||'').trim())),
    risk_notice:__RISK_NOTICE__,
    risk_flash:__RISK_FLASH__,
-   challenge:/请完成安全验证|请完成验证|拖动滑块/.test(text)||
+   challenge:__CHALLENGE__.test(text)||
      !!Array.from(document.querySelectorAll('iframe[src*="captcha"],iframe[src*="verify"],[class*="captcha"]')).find(visible)};
-})()''').replace('__RISK_NOTICE__',RISK_NOTICE_JS).replace('__RISK_FLASH__',RISK_FLASH_JS)
+})()''').replace('__RISK_NOTICE__',RISK_NOTICE_JS).replace('__RISK_FLASH__',RISK_FLASH_JS).replace('__CHALLENGE__',CHALLENGE_RE)
 
 
 # 浏览器刚启动或刚打开沟通页时，编辑器和会话列表都还没画出来（两者都是 0）。
@@ -383,13 +383,35 @@ async def _settled_guard_state(page,session=None):
     return state
 
 
+LOGIN_PATHS=('/web/user','/login','/passport','/signin')
+
+
+async def off_chat_problem(session):
+    """当前标签页不是沟通页时只读看一次它是什么页：平台风险提示立即暂停并抛出 PlatformRiskNotice；登录表单、平台验证、登录地址返回原因，都不是返回 None。
+    12-24 现场（issue #86）：沟通页被换成“账号可能存在异常访问行为，请完成以下验证”，原来只看地址，判成登录失效或页面变化。"""
+    from .dom_reader import read_dom
+    page=session.page;url=getattr(page,'url','') or '';state=None
+    if is_boss_url(url):
+        try:state=await read_dom(page,RECOVERY_GUARD_JS)
+        except asyncio.CancelledError:raise
+        except Exception:pass  # 读不出来时按地址判断，与原来相同
+    state=state if isinstance(state,dict) else {}
+    notice,source=state_risk(state)
+    if notice:stop_for_risk_notice(session,notice,source)
+    if state.get('login'):return 'login_required'
+    if state.get('challenge'):return 'verification_required'
+    return 'login_required' if any(p in urlparse(url).path.lower() for p in LOGIN_PATHS) else None
+
+
 async def recover_chat_selection(session):
     """One guarded menu reload. Never discard drafts, bypass login or send."""
     def blocked(reason):return {'status':'blocked','reason':reason,'requires_admin':True,'page_reloaded':False}
     path=urlparse(getattr(session.page,'url','')).path.lower()
-    if any(p in path for p in ('/web/user','/login','/passport','/signin')):return blocked('login_required')
+    if any(p in path for p in LOGIN_PATHS):return blocked(await off_chat_problem(session) or 'login_required')
     try:page=_selection_page(session)
     except ChatSelectionUnavailable as exc:
+        problem=await off_chat_problem(session)
+        if problem:return blocked(problem)
         # 浏览器刚启动时往往还没有沟通页。先打开沟通页再核验，不把整个任务停掉。
         if exc.diagnostics.get('reason')!='page_missing' or not hasattr(session,'navigate'):
             return blocked(exc.diagnostics['reason'])
@@ -399,9 +421,9 @@ async def recover_chat_selection(session):
         except ChatSelectionUnavailable as again:return blocked(again.diagnostics['reason'])
     stage='recover_guard'
     async def guard():
-        if session.page is not page or not is_chat_page(page):return blocked('page_changed')
+        if session.page is not page or not is_chat_page(page):return blocked(await off_chat_problem(session) or 'page_changed')
         state=await _settled_guard_state(page,session)
-        if session.page is not page or not is_chat_page(page):return blocked('page_changed')
+        if session.page is not page or not is_chat_page(page):return blocked(await off_chat_problem(session) or 'page_changed')
         if not isinstance(state,dict):return blocked('editor_unavailable')
         if state.get('login'):return blocked('login_required')
         if state.get('challenge'):return blocked('verification_required')

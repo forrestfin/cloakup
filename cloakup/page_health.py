@@ -44,9 +44,9 @@ HEALTH_JS = _SELECTORS.inject(r'''(()=>{
    !!Array.from(document.querySelectorAll('button')).find(e=>visible(e)&&/^(登录\/注册|扫码登录|密码登录|短信登录)$/.test((e.innerText||'').trim())),
   risk_notice:__RISK_NOTICE__,
   risk_flash:__RISK_FLASH__,
-  challenge:/请完成安全验证|请完成验证|拖动滑块/.test(t)||
+  challenge:__CHALLENGE__.test(t)||
    !!Array.from(document.querySelectorAll('iframe[src*="captcha"],iframe[src*="verify"],[class*="captcha"]')).find(visible)};
-})()''').replace('__RISK_NOTICE__', RISK_NOTICE_JS).replace('__RISK_FLASH__', RISK_FLASH_JS)
+})()''').replace('__RISK_NOTICE__', RISK_NOTICE_JS).replace('__RISK_FLASH__', RISK_FLASH_JS).replace('__CHALLENGE__', _SELECTORS.CHALLENGE_RE)
 
 ADMIN_REASONS = {'login_required', 'verification_required', 'draft_present', 'platform_risk_notice'}
 
@@ -80,14 +80,17 @@ def verdict(kind, url, frames):
     has_draft = any(f.get('has_draft') for f in frames)
     def result(reason):
         return {'healthy': reason is None, 'reason': reason, 'needs_admin': reason in ADMIN_REASONS, 'has_draft': has_draft}
-    if any(p in path for p in ('/web/user', '/login', '/passport', '/signin')) or any(f.get('login') for f in frames):
-        return result('login_required')
     # 当场看到的（risk_notice）和记录器取出的（risk_flash）都算；有硬风控词优先（11-28 外挂警告加固）。
     notice = pick_risk(*[f.get('risk_notice') for f in frames], *[f.get('risk_flash') for f in frames])
     if notice:
         return {**result('platform_risk_notice'), 'notice': notice, 'source': 'surface' if any(f.get('risk_notice') == notice for f in frames) else 'flash'}
+    # 12-24 BOSS 现场（issue #86）：验证页的地址也带 /web/user、/passport，先看页面内容（风险提示 → 登录表单 → 验证），最后才按地址判登录失效。
+    if any(f.get('login') for f in frames):
+        return result('login_required')
     if any(f.get('challenge') for f in frames):
         return result('verification_required')
+    if any(p in path for p in ('/web/user', '/login', '/passport', '/signin')):
+        return result('login_required')
     if path != PAGES[kind][1]:
         return result('wrong_page')
     if any(f.get('loading') for f in frames):

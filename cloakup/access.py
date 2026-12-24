@@ -26,7 +26,8 @@ def boss_login_required(obs):
 # 平台风险提示：出现就立即暂停任务交给管理员，不等提示消失、不自动重启（2026-11-28 第一批 D）。验证码类校验不在此列。
 # 11-28：另一套环境 15:46 出现一闪而过的“不要使用外挂插件工具”（反自动化工具的硬风控）却没被认出。同类硬风控提示一律即停交给管理员。
 # 只在平台提示的位置（toast、对话框等）认；候选人消息、简历里同样字样不算（只进整页兜底提醒）。
-RISK_NOTICES=('操作过于频繁','环境存在异常','账号存在异常','外挂','插件工具','第三方工具','违规','封禁','限制使用')
+# 12-24 BOSS 现场（issue #86，管理员确认）：“账号可能存在异常访问行为，请完成以下验证”按一般风控，不当成登录失效或普通验证码。
+RISK_NOTICES=('操作过于频繁','环境存在异常','账号存在异常','异常访问行为','外挂','插件工具','第三方工具','违规','封禁','限制使用')
 # 11-28 外挂警告加固 B：硬风控（反自动化类警告）停得更久——管理员恢复后当天和次日都不首聊；其余为一般风控，只停恢复当天。
 HARD_RISK_NOTICES=('外挂','插件工具','第三方工具','违规','封禁','限制使用')
 
@@ -36,6 +37,8 @@ HARD_RISK_NOTICES=('外挂','插件工具','第三方工具','违规','封禁','
 # BOSS 没有登记，BOSS 的页面脚本、词表和级别逐字不变。
 PLATFORM_RISK={}
 PLATFORM_HARD_NOTICES=set()
+# 12-24：登记了自己词表的平台（猎聘）不用这几个词：猎聘的“异常”本来就按硬风控，先命中这里反而会降成一般风控。
+SHARED_ONLY_WHEN_UNREGISTERED=('异常访问行为',)
 
 
 def register_platform_risk(host_pattern,words,unlimited=''):
@@ -47,7 +50,8 @@ def register_platform_risk(host_pattern,words,unlimited=''):
 def _platform_words(host_pattern):
     """该平台页面脚本用的 (全部风险词, 硬风控词, 不限字数的提示位置 CSS)；没登记的（BOSS）就是通用词表。"""
     extra=PLATFORM_RISK.get(host_pattern) or {}
-    return (*RISK_NOTICES,*extra.get('words',())),(*HARD_RISK_NOTICES,*extra.get('words',())),extra.get('unlimited','')
+    shared=tuple(w for w in RISK_NOTICES if w not in SHARED_ONLY_WHEN_UNREGISTERED) if extra else RISK_NOTICES
+    return (*shared,*extra.get('words',())),(*HARD_RISK_NOTICES,*extra.get('words',())),extra.get('unlimited','')
 
 
 def risk_level(notice):
