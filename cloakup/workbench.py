@@ -139,6 +139,15 @@ def restart_blocked(reason):
     return not str(reason or '').startswith('executor_error:')
 
 
+def awaiting_system(member):
+    """暂停中、正等系统自己拉起的任务：执行器出错待重启、页面自愈、页面问题检查、服务重启后恢复，
+    以及等代码更新后自动发布的（release_waiting，11-28 二批终审：不算进来的话发布后会被系统恢复）。"""
+    from .selection_recovery import page_blocked,page_problem
+    last=(member.get('history') or [{}])[-1]
+    return (member['status']=='paused' and last.get('actor')=='system'
+            and (not restart_blocked(last.get('reason')) or bool(page_blocked(member) or page_problem(member)) or release_waiting(member) or last.get('reason')=='service_restart'))
+
+
 def error_needs_admin(exc):
     """执行器异常是否属于登录失效、平台验证、未发送草稿、授权或凭据问题：这些重启解决不了，只能等管理员。"""
     # 12-04：连不上授权服务器（CloakBrowser 退出码 78）是暂时的网络问题，按执行器出错有上限、带退避地自动重启；授权无效、席位用满仍等管理员。
@@ -727,6 +736,7 @@ class Workbench:
         # 再由 resume_after_restart 自动核验环境并恢复，不让任务显示“运行”却什么都不做。
         self.restart_resume=[]
         self.hold_legacy_access_pauses()
+        self.hold_after_manual_stop()
         for member in self.account_execution.members():
             if member['status']=='running':
                 self.restart_resume.append(member['id'])
@@ -748,6 +758,21 @@ class Workbench:
                                     if self.restart_resume else None)
         self.release_resume_future=(asyncio.run_coroutine_threadsafe(self.resume_release_waiting(),self.loop)
                                     if self.release_resume else None)
+
+    def hold_after_manual_stop(self):
+        """12-24 issue #86（18:23 人工停机，21:05 外部自动化又启动服务，任务自动恢复）：上次是人工停机（Windows 启动器写 launcher/manual_stop.json），
+        运行中和正等系统拉起的任务（两个平台都是）保持暂停，不管谁、用什么方式启动的服务，都等管理员点“继续”。"""
+        from .logbook import log
+        marker=self.root/'launcher'/'manual_stop.json'
+        if not marker.exists():return []
+        held=[]
+        for member in self.account_execution.members():
+            if member['status']!='running' and not awaiting_system(member):continue
+            if member.get('auto_restart'):self.account_execution.db.put('account_task',member['id'],{**member,'auto_restart':{**member['auto_restart'],'next_at':None}})
+            self.account_execution.set_task(member['id'],member['case_ids'],'paused',actor='system',reason='manual_stop');held.append(member['id'])
+        log('state',type='manual_stop',step='held',task_ids=held,actor='system',reason='manual_stop')
+        marker.unlink(missing_ok=True)  # 全部标好才删：中途退出的下次启动接着做
+        return held
 
     async def resume_release_waiting(self,delay=None):
         """服务启动时仍因 release_changed 暂停、等自动发布的任务：稍等后对每个任务发起代码更新后的自动验收发布（request_auto_release 自己核对
@@ -884,7 +909,6 @@ class Workbench:
         同一次运行重复命中只处理一次；运行记录上的 platform_risk_notice 让本次运行之后的安全点和页面动作都直接停下。
         source：surface＝当场看到，flash＝一闪提示记录器取出。job 为 None（管理员登录会话、诊断读到的）时停 platform（不给按 BOSS）上运行中的账号执行器；没有就只记下。"""
         from .logbook import log
-        from .selection_recovery import page_blocked,page_problem
         # 11-28 外挂警告加固 B：记下级别（hard：反自动化类警告，恢复后当天和次日都不首聊；general：只停恢复当天）。
         level=risk_level(notice);hard=level=='hard';access=level=='access'
         # 11-29 猎聘第 2 批 Task 3：没有运行（登录／打开浏览器会话、诊断）时只找读到提示的那个平台的执行器，不再取任意平台的；调用方不给平台按 BOSS。
@@ -929,10 +953,7 @@ class Workbench:
         if job is not None:job.update(platform_risk_notice=record,restart_blocked=True)
         paused=[]
         for member in members():
-            last=(member.get('history') or [{}])[-1]
-            # 11-28 二批终审：等代码更新后自动发布的任务（release_waiting）也算等系统拉起，否则发布后会被系统恢复。
-            waiting=member['status']=='paused' and last.get('actor')=='system' and (not restart_blocked(last.get('reason')) or page_blocked(member) or page_problem(member) or release_waiting(member) or last.get('reason')=='service_restart')
-            if member['status']!='running' and not waiting:continue
+            if member['status']!='running' and not awaiting_system(member):continue
             member['platform_risk']=_carry_risk(member,record)[0]
             if member.get('auto_restart'):member['auto_restart']={**member['auto_restart'],'next_at':None}
             db.put('account_task',member['id'],member)

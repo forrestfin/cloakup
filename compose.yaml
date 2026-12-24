@@ -35,6 +35,8 @@ services:
       CLOAKUP_MODEL: '${CLOAKUP_MODEL:-claude-opus-5-5}'
       CLOAKUP_API_COMPAT: '${CLOAKUP_API_COMPAT:-auto}'
       CLOAKBROWSER_LICENSE_KEY: '${CLOAKBROWSER_LICENSE_KEY:-}'
+      # 12-24 issue #86：浏览器不自己更新版本，由管理员安排；本机还没有浏览器时仍会下载。
+      CLOAKBROWSER_AUTO_UPDATE: '${CLOAKBROWSER_AUTO_UPDATE:-false}'
       LARK_APP_ID: '${LARK_APP_ID:-}'
       LARK_APP_SECRET: '${LARK_APP_SECRET:-}'
     secrets: [postgres_password]

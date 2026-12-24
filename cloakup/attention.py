@@ -159,7 +159,7 @@ def label_platform_todos(desired,members,cases,runs,errands):
         if isinstance(item.get('detail'),str):item['detail']=item['detail'].replace('BOSS',label)
 
 
-AUTO_CLOSE_ONLY=('plan_missing','schedule_never_runs','notifications_unconfigured','notifications_rejected','launcher_halted','audit_migration_failed','platform_report_failed','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift','browser_isolation',
+AUTO_CLOSE_ONLY=('manual_stop','plan_missing','schedule_never_runs','notifications_unconfigured','notifications_rejected','launcher_halted','audit_migration_failed','platform_report_failed','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift','browser_isolation',
                  # 12-02 猎聘第 3b 批 Task 5：招呼语含联系方式的待办只随岗位话术改好关闭。fix round 1：代点待办、开聊弹窗对不上的待办可以写说明手动关闭
                  # （分别是决定不联系这一位、让下一批在页面上重新核对；执行器在安全点照此处理记录）。
                  'liepin_greeting_contact',
@@ -694,11 +694,12 @@ class AttentionStore:
         from .account_execution import AccountExecution
         # 12-02 第 3b 批 Task 7（Task 3 评审）：每个登记的平台各看各的预算（猎聘的上限随首聊级别）；BOSS 的 key 和文字不变，其他平台的 key 带平台名，由 label_platform_todos 标上【猎聘】。
         from .sourcing_platform import registered as budget_platforms
+        from .account_incident import limited as low_speed
         for A in budget_platforms():
             boss=A.platform=='boss';budget=AccountExecution(self.db).action_budget() if boss else AccountExecution(self.db).action_budget(env=A.environment_id)
             if budget['exhausted']!='day':continue
             add('action_budget:day:'+('' if boss else A.platform+':')+budget['day'],'action_budget','今天的页面操作已达上限',
-                    '这个 BOSS 账号今天的页面操作（点击、输入、打开或刷新页面、打开会话、滚动列表一段各算 1 次）已用满每天 '+str(budget['day_limit'])+' 次的上限。'
+                    '这个 BOSS 账号今天的页面操作（点击、输入、打开或刷新页面、打开会话、滚动列表一段各算 1 次）已用满每天 '+str(budget['day_limit'])+' 次的上限'+('（BOSS 账号异常恢复后的低速期，次日 24 点后恢复原来的上限）' if boss and low_speed(self.db) else '')+'。'
                     '已做：今天不再操作页面，收件、回复和首聊都停下，任务保持运行，下一个执行时段（工作日）开始后自动继续；今天没处理完的来信顺延到那时。登录、验证和风险提示的检查不受影响。'
                     '需要：一般不需要处理；如果今天的操作量明显异常（例如来信不多却很早用满），请看一下日报。此待办过了今天自动关闭。',**({} if boss else {'platform':A.platform}))
         # 12-02 猎聘第 3b 批 Task 7 修正轮 1（设计 6.3）：连续两天回执不明、首聊级别退了一级（级别文档的 demoted，outreach_level.evaluate 记）。
@@ -1038,6 +1039,14 @@ class AttentionStore:
                 '已做：通知都留着，系统约每小时再试一次，没有丢；寻访不受影响。'
                 '需要：'+'；'.join(filter(None,('确认飞书应用机器人还在简历群里、群没有换过' if resumes else '','确认任务设置里的待办接收人属于这个飞书应用' if len(refused)>resumes else '','确认飞书开放平台里应用已启用、有发消息和上传文件的权限，凭据没有更换过')))
                 +'。处理好后系统自动补推，全部推出去后此待办自动关闭；不再需要飞书通知的，在任务设置里关掉。')
+        # 12-24 issue #86：人工停机后再启动，任务保持暂停（workbench.hold_after_manual_stop）；任务恢复或停止后自动关闭。
+        for member in self.db.list('account_task'):
+            last=(member.get('history') or [{}])[-1]
+            if member.get('status')!='paused' or last.get('reason')!='manual_stop':continue
+            labels='、'.join(filter(None,(case_labels.get(cid,'') for cid in member.get('case_ids',[]))))
+            add('manual_stop:'+member['id']+':'+str(last.get('at')),'manual_stop','人工停机后任务保持暂停',
+                '上次是人工停机，服务已重新启动。'+('任务「'+labels+'」' if labels else '这个任务')+'没有自动恢复，期间不收件、不回复。需要：确认可以继续后在任务页点“继续”；任务恢复后此待办自动关闭。',
+                task_id=member['id'],job_label=labels)
         # 12-03 Windows 本机迁移 Task 3：启动器 1 小时内满 5 次意外退出后停止自动重启（scripts/windows_run.py 写 halted.json），
         # 标记在就出待办，不在就自动关闭（管理员手动重启后，启动器等工作台连续运行满 10 分钟才删掉标记）。
         from datetime import datetime

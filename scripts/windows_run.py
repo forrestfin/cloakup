@@ -4,7 +4,9 @@
 - 启动前清掉浏览器资料目录里上次留下的单例锁（与 entrypoint 相同）。
 - 工作台意外退出后按 pacing.jitter 退避再起；1 小时内满 5 次就停止自动重启，写 data/launcher/halted.json（工作台据此生成待办）；
   管理员手动重启后，工作台连续运行满 STABLE_SECONDS 才删掉它，待办随之自动关闭。
-- 存在 data/launcher/stop 时（windows_up.py 写），先发 CTRL_BREAK 让工作台正常收尾，最多等 30 秒再强杀，然后退出。
+- 存在 data/launcher/stop 时，先发 CTRL_BREAK 让工作台正常收尾，最多等 30 秒再强杀，然后退出。
+- 停止请求里写着 update 的是更新脚本（windows_up.py），重启后任务照旧自动恢复；其余都算人工停机（12-24 issue #86），写 data/launcher/manual_stop.json，
+  工作台下次启动时让任务保持暂停，等管理员点“继续”。
 """
 import json
 import os
@@ -32,6 +34,8 @@ CONSOLE_KEEP_DAYS = 14     # 控制台输出文件保留天数
 # 事件文字（daily_report.EVENT_RULES 按这些字样归到“工作台进程意外退出”）。
 RESTART_MESSAGE = '工作台意外退出（退出码 {code}），启动器约 {delay} 秒后自动重启工作台（1 小时内第 {count}/{limit} 次），不需要处理'
 HALTED_MESSAGE = '工作台 1 小时内意外退出 {count} 次（最近一次退出码 {code}），启动器已停止自动重启工作台；已生成待办，请管理员查看错误日志后在任务计划程序里手动运行 cloakup-workbench'
+UPDATE_REQUEST = 'update'  # windows_up.py 写在 stop 里的内容
+MANUAL_STOP_MESSAGE = '收到人工停机请求，启动器已停止工作台并退出；下次启动后任务保持暂停，需要管理员在任务页点“继续”'
 STOPPED_MESSAGE = '收到停止请求，启动器已停止工作台并退出（更新脚本会重新运行任务计划程序里的 cloakup-workbench），不需要处理'
 LOCK_NAMES = ('SingletonLock', 'SingletonCookie', 'SingletonSocket')
 # 调用方环境里这些键是空值时去掉，避免空值盖住 runtime.env（与 docker/entrypoint.py 一致）。
@@ -56,6 +60,7 @@ def load_env(root: Path) -> dict[str, str]:
     password = folder / 'postgres-password'
     if not password.exists():raise SystemExit('找不到 ' + str(password) + '：没有数据库密码，工作台无法连接本机 Postgres。请先按迁移文档建好数据库并放入密码文件，再运行启动器。')
     values.setdefault('CLOAKUP_SCHEME_SOURCE', '0')  # 12-04：Windows 机器默认跟随仓库里的方案；调方案的那台在 runtime.env 写 CLOAKUP_SCHEME_SOURCE=1
+    if not os.environ.get('CLOAKBROWSER_AUTO_UPDATE'):values.setdefault('CLOAKBROWSER_AUTO_UPDATE', 'false')  # 12-24：浏览器不自己更新版本，由管理员安排（手册 §10.2）；已显式设置的值优先
     values['DATABASE_URL'] = 'postgresql+psycopg://cloakup:' + quote(password.read_text(encoding='utf-8').strip(), safe='') + '@127.0.0.1:5432/cloakup'
     values.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8', CLOAKUP_BIND_HOST='127.0.0.1', CLOAKUP_PUBLIC_PORT=PORT)  # 12-09 Windows 上不提供 VNC 画面：不再设 noVNC 目录和 VNC 端口
     return {k: v for k, v in values.items() if v}
@@ -86,6 +91,17 @@ def _paths(root: Path):
 
 def stop_file_requested(root: Path) -> bool:
     return _paths(root)[2].exists()
+
+
+def take_stop_request(root: Path) -> bool:
+    """处理掉停止请求；人工停机的先留下 manual_stop.json（工作台启动时读、处理完删）。返回是不是人工停机。"""
+    folder, _, stop = _paths(root)
+    if not stop.exists():return False
+    try:manual = stop.read_text(encoding='utf-8', errors='replace').strip() != UPDATE_REQUEST
+    except OSError:manual = True
+    if manual:(folder / 'manual_stop.json').write_text(json.dumps({'at': time.time()}), encoding='utf-8')
+    stop.unlink(missing_ok=True)
+    return manual
 
 
 def console_log(root: Path, at: float) -> Path:
@@ -124,8 +140,8 @@ def _supervise(root, args, env, flags, *, spawn, sleep, now, stop_requested) -> 
     folder, marker, stop = _paths(root)
     exits = []
     def stopped():
-        stop.unlink(missing_ok=True)
-        logbook.log('state', type='launcher', step='stopped', actor='admin', reason='stop_requested', message=STOPPED_MESSAGE)
+        manual = take_stop_request(root)
+        logbook.log('state', type='launcher', step='stopped', actor='admin', reason='manual_stop' if manual else 'stop_requested', message=MANUAL_STOP_MESSAGE if manual else STOPPED_MESSAGE)
         return 0
     while True:
         # 工作台的控制台输出（含启动阶段、日志还没配好时的报错）追加到当天的 workbench-console 文件，按子进程启动那天算。
@@ -156,7 +172,7 @@ def _supervise(root, args, env, flags, *, spawn, sleep, now, stop_requested) -> 
 
 def main() -> int:
     logbook.configure(REPO / 'data')   # 与工作台同一个 <--root>/logs
-    _paths(REPO)[2].unlink(missing_ok=True)  # 上次没被处理的停止请求不能让这次一启动就退出
+    take_stop_request(REPO)  # 上次没被处理的停止请求不能让这次一启动就退出；是人工停机的照样让任务保持暂停
     clear_profile_locks(REPO)
     return run(REPO)
 

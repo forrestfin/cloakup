@@ -155,3 +155,13 @@ def test_daily_report_and_home_page_know_the_low_speed_wait():
     assert dr._classify({'kind': 'step', 'message': LOW_SPEED_NO_OUTREACH})[0] == 'platform_risk'
     status, text, _ = today._status({'status': 'running'}, ['c'], lambda cid: {'state': 'action_budget_burst', 'next_at': NOON}, [], ZoneInfo('Asia/Shanghai'))
     assert status == 'resting' and '低速' in text
+
+
+@pytest.mark.parametrize('slow', [True, False])
+def test_used_up_day_todo_names_the_low_speed_limit(low, tmp_path, monkeypatch, slow):
+    from cloakup.attention import AttentionStore
+    account = low
+    account.db.put('account_incident', 'boss', {'id': 'boss', 'open': False, 'low_speed_until': time.time() + 3600 if slow else 0})
+    monkeypatch.setattr(AccountExecution, 'action_budget', lambda self, now=None, env=None: {'exhausted': 'day' if env is None else None, 'day_limit': 100, 'day': '2026-12-24'})
+    todo = next(t for t in AttentionStore(account.db).reconcile([], []) if t['kind'] == 'action_budget')
+    assert ('低速期' in todo['detail']) is slow
