@@ -429,5 +429,12 @@ class ScenarioWorkspace:
     next(r for r in job['results'] if r['task_id']==tid).update(status='applied',task_revision=release['task_revision']);self.db.put('scenario_apply',ident,job)
    job.update(status='applied',version_id=version_id)
   except asyncio.CancelledError:job.update(status='interrupted',error='应用被中断，未应用任务保留原配置');raise
-  except Exception as exc:job.update(status='partial' if any(r['status']=='applied' for r in job['results']) else 'failed',error=str(exc) if isinstance(exc,ValueError) else '应用未完成，请查看各任务验证记录')
+  except Exception as exc:
+   error=str(exc)
+   if not isinstance(exc,ValueError):
+    # 12-24：程序出错要写日志；一次验收都没开始时不能让人去看验证记录（那里没有这次的）
+    from .logbook import exception as log_exception
+    log_exception('error',exc,type='scenario_apply_failed',apply_id=ident,template_id=job['template_id'],task_ids=job['task_ids'])
+    error=('应用未完成，请查看各任务验证记录' if job['results'] else '应用未完成：建草案时程序出错，隔离验收还没有开始')+'（'+type(exc).__name__+'，详见错误日志）；没有发布的任务保留原配置'
+   job.update(status='partial' if any(r['status']=='applied' for r in job['results']) else 'failed',error=error)
   finally:job['finished_at']=time.time();self.db.put('scenario_apply',ident,job)

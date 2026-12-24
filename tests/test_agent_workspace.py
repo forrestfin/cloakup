@@ -965,6 +965,47 @@ def test_draft_allows_job_without_anonymous_job_issue2_12_11(setup):
     with pytest.raises(Exception):lab.draft(t['id'],{'draft_id':draft['id'],'expected_revision':1,'bundle':bad})
 
 
+def _without_jd(m,c):
+    """12-24 猎聘现场：从平台职位列表新建的岗位还没绑定职位、没读 JD，job.snapshot 是 None。"""
+    case=m.cases.load(c['id']);case['job']['snapshot']=None;case['anonymous_job']=None;m.cases.save(case)
+
+
+def test_draft_and_publish_allow_job_without_jd_12_24(setup):
+    # 12-24 21:38 猎聘现场：三个岗位都没读 JD，应用方案建草案时 AttributeError（None.pop），隔离验收没开始。
+    lab,m,t,c=setup;_without_jd(m,c)
+    draft=lab.draft(t['id'],{})
+    assert draft['bundle']['sources'][0]['job']['snapshot'] is None and default_fixtures(draft['bundle'])
+    lab.publish(t['id'],{'draft_id':draft['id'],'expected_revision':draft['revision'],'test_id':passing_test(lab,draft)['id']})
+    assert m.cases.load(c['id'])['job']['snapshot'] is None
+
+
+def test_draft_takes_the_jd_read_after_the_release_12_24(setup):
+    # 12-24：生效版本存的是空快照，岗位之后绑定职位读到了 JD（岗位名也可能换成职位名）：草案用岗位当前的，发布后 JD 不丢。
+    lab,m,t,c=setup;_without_jd(m,c);lab.bootstrap(t['id'])
+    m.cases.bind_job(m.cases.load(c['id']),{'title':'资深招聘顾问','requirements':'负责人才寻访。'})
+    draft=lab.draft(t['id'],{});job=draft['bundle']['sources'][0]['job']
+    assert job==m.cases.load(c['id'])['job'] and job['snapshot']['requirements']=='负责人才寻访。'
+    lab.publish(t['id'],{'draft_id':draft['id'],'expected_revision':draft['revision'],'test_id':passing_test(lab,draft)['id']})
+    assert m.cases.load(c['id'])['job']==job
+
+
+def test_draft_cannot_write_a_jd_the_job_never_read_12_24(setup):
+    # 岗位没读过 JD 时，草案里手写 JD 给出明确原因，不是程序错误。
+    lab,m,t,c=setup;_without_jd(m,c);draft=lab.draft(t['id'],{})
+    bundle=copy.deepcopy(draft['bundle']);bundle['sources'][0]['job']['snapshot']={'requirements':'手写的要求'}
+    with pytest.raises(ValueError,match='还没有读到 JD'):lab.draft(t['id'],{'draft_id':draft['id'],'expected_revision':1,'bundle':bundle})
+
+
+def test_runtime_only_change_with_job_without_jd_12_24(setup):
+    # 更新重启后的自动验收发布也要比较 JD：两边都是空快照算没变；之后读到了 JD 算变了，不自动发布。
+    from cloakup.agent_workspace import runtime_only_change
+    lab,m,t,c=setup;_without_jd(m,c);draft=lab.draft(t['id'],{})
+    lab.publish(t['id'],{'draft_id':draft['id'],'expected_revision':draft['revision'],'test_id':passing_test(lab,draft)['id']})
+    assert runtime_only_change(m,t['id']) is None
+    m.cases.bind_job(m.cases.load(c['id']),{'title':c['job']['label'],'requirements':'负责人才寻访。'})
+    assert 'JD 与生效版本不一致' in runtime_only_change(m,t['id'])
+
+
 def test_saving_a_draft_whose_base_was_published_over_rebases_it_12_12(setup):
     # 12-12 issue #4：草案建立后本任务又发布过别的改动，再保存这份草案时按当前生效版本重建：保留本草案的改动、带上别人已发布的改动，之后能正常发布。
     lab,m,t,c=setup;stale=lab.draft(t['id'],{})
