@@ -50,7 +50,7 @@ STEPS = {'job_list': '读取推荐页岗位下拉与职位管理列表', 'job_bi
 OPEN = ('pending', 'running')
 MAX_BIND = 20
 STUCK_SECONDS = 30 * 60
-# 没有执行器时一次运行最多做几个绑定；剩下的留给执行器或下一次请求，免得长时间占着浏览器挡住任务启动。
+# 没有执行器时一次运行最多做几个绑定；剩下的由执行器在安全点做，或到点自动再起一次（_schedule_leftovers），免得长时间占着浏览器挡住任务启动。
 # BOSS 每个绑定都要读 JD、调模型；猎聘每个绑定要 4 次整页跳转（职位列表来回、职位详情来回），每小时上限 6 次，一次直接运行只做 1 个（fix round 1）。
 DIRECT_BINDS = 3
 PLATFORM_DIRECT_BINDS = {'liepin': 1}
@@ -875,6 +875,24 @@ async def maintenance_at_safe_point(manager, job, session):
     return await _at_safe_point(manager, job, session, kinds=MAINTENANCE_KINDS)
 
 
+def _schedule_leftovers(manager, platform, session, left, progressed):
+    """12-25 现场（第三个猎聘绑定排队一整夜）：一次直接运行有绑定条数上限，起运行时又清掉了整个队列的等待信息，做完一批后剩下的没人再排。
+    这里给剩下的写明下次时间：预算不够排到下个整点后，预算还够就过几分钟再起一次（都由 resume_due 起，照旧过各道闸）。
+    这次做成或做失败了至少一条就把自动续做次数清零（队列只会变短，不会没完没了）；一条都没做、又不是预算问题的交还管理员。返回写进运行摘要的话。"""
+    if progressed:
+        for record in left:
+            current = manager.db.get(KIND, record['id'])
+            if current.pop('auto_resumes', None) is not None:manager.db.put(KIND, current['id'], current)
+    reason = _hold_for_budget(manager, platform, session, actor='system')
+    if reason:return reason
+    if not progressed:
+        reason = '沟通页暂时读不出来，这次没有处理；请查看执行浏览器后在岗位导入页点“继续处理”'
+        _wait(manager, left, reason, actor='system');return reason
+    at = time.time() + jitter(AUTO_RESUME_DELAY);reason = '一次只做几条；约 ' + _clock(at) + ' 系统自动接着做，不用再点'
+    _wait(manager, left, reason, actor='system', next_at=at, auto=True)
+    return reason
+
+
 async def run_direct(manager, job, session):
     """执行器未运行时的一次 BOSS 操作：只做开始时已排队的代办，且最多 DIRECT_BINDS 个绑定；时段外不操作网站。"""
     settle(manager)
@@ -893,9 +911,9 @@ async def run_direct(manager, job, session):
         reason = _hold_for_budget(manager, 'boss', session)
         return {'status': 'succeeded', 'summary': (reason or _shortfall_text(budget_exhausted(manager, session)) + '，未操作网站') + '；' + str(len(snapshot)) + ' 条代办保持排队。', 'errand_ids': []}
     done = await run_pending(manager, job, session, actor='admin', ids=set(snapshot), binds=DIRECT_BINDS)
-    failed = [r for r in done if r['status'] == 'failed'];left = [r for r in _queue(manager.db) if r['id'] in snapshot]
+    failed = [r for r in done if r['status'] == 'failed'];left = [r for r in _queue(manager.db, 'boss') if r['id'] in snapshot]
     summary = '已处理 ' + str(len(done)) + ' 条浏览器代办' + ('，' + str(len(failed)) + ' 条未完成：' + '；'.join(label(r) + '（' + (r.get('error') or '')[:60] + '）' for r in failed) if failed else '，全部完成' if done else '')
-    if left:summary += '；还有 ' + str(len(left)) + ' 条在排队，执行器运行时在安全点处理，或在岗位导入页点“继续处理”'
+    if left:summary += '；还有 ' + str(len(left)) + ' 条在排队：' + _schedule_leftovers(manager, 'boss', session, left, bool(done))
     return {'status': 'failed' if failed else 'succeeded', 'summary': summary + '；平台内容未修改。', 'errand_ids': [r['id'] for r in done]}
 
 
@@ -912,7 +930,7 @@ async def _run_direct_platform(manager, job, session, platform):
     done = await run_pending(manager, job, session, actor='admin', ids=set(snapshot), binds=direct_binds(platform), kinds=READ_KINDS)
     failed = [r for r in done if r['status'] == 'failed'];left = [r for r in _queue(manager.db, platform) if r['id'] in snapshot]
     summary = '已处理 ' + str(len(done)) + ' 条浏览器代办' + ('，' + str(len(failed)) + ' 条未完成：' + '；'.join(label(r) + '（' + (r.get('error') or '')[:60] + '）' for r in failed) if failed else '，全部完成' if done else '')
-    if left:summary += '；还有 ' + str(len(left)) + ' 条在排队（一次直接运行最多做 ' + str(direct_binds(platform)) + ' 个绑定，整页跳转有上限），在岗位导入页点“继续处理”，或由运行中的账号执行器在安全点处理'
+    if left:summary += '；还有 ' + str(len(left)) + ' 条在排队（一次直接运行最多做 ' + str(direct_binds(platform)) + ' 个绑定，整页跳转有上限）：' + _schedule_leftovers(manager, platform, session, left, bool(done))
     return {'status': 'failed' if failed else 'succeeded', 'summary': summary + '；只读页面，平台内容未修改。', 'errand_ids': [r['id'] for r in done]}
 
 
