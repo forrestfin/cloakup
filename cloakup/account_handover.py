@@ -153,7 +153,8 @@ def refusals(manager,platform:str,*,abandon_resumes:bool=False,now:float|None=No
     if any(t.get('kind')=='platform_risk_suspect' and t.get('status')!='resolved' and (t.get('platform') or 'boss')==platform for t in db.list('attention')):
         add('risk_suspect',f'{label}页面出现过疑似风险提示的字样，待办还没关闭。请先看一眼平台账号状态并关闭该待办，再交接账号。')
     members=[m for m in manager.account_execution.members() if m.get('environment_id',BOSS_ENV)==A.environment_id]
-    if any(autopilot.risk_notice_holds_outreach(m,now) for m in members):add('risk_hold',f'{label}账号在平台风险提示后的暂停首聊期内。请等恢复期过去后再交接账号。')
+    # 12-24：登录失效、要求验证不拦交接——换新账号正是处理办法之一；真正的风险提示照旧要先过恢复期。
+    if any(autopilot.risk_notice_holds_outreach(m,now) for m in members if access.risk_record_level(m.get('platform_risk'))!='access'):add('risk_hold',f'{label}账号在平台风险提示后的暂停首聊期内。请等恢复期过去后再交接账号。')
     sending=sum(1 for c in manager.cases.list() if (c.get('platform') or 'boss')==platform for p in (c.get('candidates') or {}).values() for m in p.get('outbox') or [] if m.get('status')=='sending')
     if sending:add('sending',f'{label}还有 {sending} 条消息处于发送中。请等回执核验完成后再交接账号。',sending)
     busy=sp.busy_on(manager,platform)
@@ -199,7 +200,7 @@ def _account_docs(db,platform:str)->list[tuple[str,str]]:
     from .greeting_policy import key as greeting_key
     A=sp.adapter_for(platform);env=A.environment_id
     want=[('action_budget',env),('executor_duty',env),('platform_quota',platform),('outreach_level',platform),(LIST,LIST_ID if platform=='boss' else platform),
-          ('page_health',A.state_key),('page_recovery',page_problem_key(platform)),('system_draft',A.state_key),('inbox_catchup',platform)]
+          ('page_health',A.state_key),('page_recovery',page_problem_key(platform)),('system_draft',A.state_key),('inbox_catchup',platform),('account_incident',platform)]
     found=[(k,i) for k,i in want if db.revision(k,i)]
     for kind in ('chat_import_job_'+platform,'chat_reload_day' if platform=='boss' else 'chat_reload_day_'+platform):found+=[(kind,i) for i,_ in db.revisions(kind)]
     cases={c['id'] for c in _platform_cases(db,platform)}
@@ -244,6 +245,9 @@ def apply(manager,platform:str,handover_id:str,now:float,snapshot:dict)->None:
     db=manager.db;mark={'at':now,'id':handover_id};used=in_use(db,platform)
     for kind,docs in snapshot['docs'].items():
         for key in docs:db.delete(kind,key)
+    # 12-24 issue #86：旧账号的异常不带给新账号（否则没点过“继续”就不能重新绑定职位，没重新绑定又点不了“继续”）；还没过完的低速期照旧过完。
+    low=((snapshot['docs'].get('account_incident') or {}).get(platform) or {}).get('low_speed_until') or 0
+    if low>now:db.put('account_incident',platform,{'id':platform,'open':False,'low_speed_until':low})
     for rid,rec in snapshot['errands'].items():db.put('browser_errand',rid,{**rec,'status':'failed','finished_at':now,'error':ERRAND_ERROR})
     marked=0
     for raw in snapshot['cases'].values():

@@ -462,7 +462,7 @@ curl.exe http://127.0.0.1:8766/api/health
 ### 9.6 上线头几天
 
 - **先放慢**：新账号、新设备最容易触发平台风控。前两个工作日“每日首聊总额”保持 0，只收件和回复；没有异常，再在任务页“岗位与首聊额度 → 每日首聊总额”调上去、点“保存总额”。系统的首聊额度本身也会从最低一级起步、逐级上调。
-- **停机恢复验证**（第一天做一次）：在执行器正在同步时按 §10.1 停止工作台，等 `running` 和 `stop` 都消失后 `schtasks /Run /TN cloakup-workbench` 启动回来。
+- **停机恢复验证**（第一天做一次）：在执行器正在同步时运行 `.venv\Scripts\python.exe scripts\windows_up.py`（更新方式的停机会自动恢复；按 §10.1 手动停止的不会，见那一节）。
   ✅ 任务自动恢复；`data\logs\error-<日期>.jsonl` 在停机之后没有新的失败记录；待办里没有新增条目。任何一项不符合就暂停任务，把现象交给维护方。
 - **盯日志**：第一天看日志、日报和待办，重点看风险提示、读取超时和编码报错：
   ```bat
@@ -499,7 +499,8 @@ curl.exe http://127.0.0.1:8766/api/health
   type nul > data\launcher\stop
   dir data\launcher
   ```
-  等到 `dir` 里 `running` 和 `stop` 都没有了，就停好了。如果写 `stop` 之前 `running` 就不存在，说明启动器本来没在运行：直接 `del data\launcher\stop`（否则下次启动器一起来就会读到它、马上停下）。
+  等到 `dir` 里 `running` 和 `stop` 都没有了，就停好了。如果写 `stop` 之前 `running` 就不存在，说明启动器本来没在运行：直接 `del data\launcher\stop`（留着的话，下次启动会当作人工停机，任务保持暂停）。
+  **这样停下算人工停机**：再启动后，之前在运行的、正等系统自动恢复的任务（BOSS、猎聘都是）都保持暂停，并生成待办“人工停机后任务保持暂停”，要在任务页点“继续”才运行。不管谁、用什么方式启动服务都一样，包括之后再运行 `windows_up.py`。直接结束进程、关机认不出是人工停机，仍会自动恢复；要确保不恢复，请先在任务页点“暂停”。
 - **看状态**：`curl.exe http://127.0.0.1:8766/api/health`；`schtasks /Query /TN cloakup-workbench`；`data\launcher\running` 存在表示启动器在运行。
 - 尽量不要在任务计划程序里点“结束”：那是强杀，工作台来不及收尾。只在正常停止不起作用时用；用了之后检查有没有残留的进程（`tasklist /fi "imagename eq python.exe"`），有就结束掉，再删掉 `data\launcher\running`，然后正常启动。
 
@@ -515,6 +516,11 @@ cd /d D:\cloakup
   ```bat
   del data\launcher\running
   .venv\Scripts\python.exe scripts\windows_up.py
+  ```
+- 更新脚本自己发出的停止请求写明是更新，重启后任务照旧自动恢复；更新之前已经人工停机的，任务仍保持暂停。
+- **更新浏览器**：执行浏览器不会自己更新版本（`CLOAKBROWSER_AUTO_UPDATE` 默认 `false`；要改回自动更新，在 `data\docker\runtime.env` 写 `CLOAKBROWSER_AUTO_UPDATE=true`）。浏览器的安全更新不要长期不做，建议每月一次、在执行时段外：先停止工作台（上面的“正常停止”），再运行下面的命令，然后启动工作台、点“继续”。每次启动用的版本记在 `data\logs\state-<日期>.jsonl` 的 `browser_started`。
+  ```bat
+  .venv\Scripts\python.exe -m cloakbrowser update
   ```
 - 更新之后按上线流程发布（只改了执行代码、发布内容没变时系统会自动起草、验收、发布并恢复）。
 
@@ -568,7 +574,7 @@ BOSS、猎聘的执行浏览器各用自己的资料目录（登录状态、缓�
 | 工作台过一阵就没了，日志里没有报错 | 多半是从 AI 助手的后台任务或 SSH 会话里启动的，会话结束时被一起结束。改用 `schtasks /Run /TN cloakup-workbench`（§10.1）。 |
 | `schtasks /Run` 提示“拒绝访问”或找不到任务 | 任务不是用 `cloakup` 建的，删掉后按 §6.1 用 `cloakup` 重建。 |
 | `schtasks /Run` 失败、任务显示“已禁用” | 附录 A 或回滚时禁用过：`schtasks /Change /TN cloakup-workbench /ENABLE`。 |
-| 启动后马上又停了 | `data\launcher\stop` 残留：`del data\launcher\stop` 后再启动（§10.1）。 |
+| 启动后任务都是暂停，待办写“人工停机后任务保持暂停” | 上次是用 `data\launcher\stop` 停的（§10.1）。确认可以继续后在任务页点“继续”。 |
 | 导入配置提示库不空 | （附录 A）工作台在导入前启动过。按附录 A 清空数据库后重新导入。 |
 | 隔离验收全部失败，`data\agent-lab\<验收>\harness\calls\*\cloakup-trace.json` 里是 `TransportClosedError: DeepSeek Harness runtime stdout closed`、`gateway_requests=0` | Harness SDK（`deepseek-harness` 0.2.2rc2）的 Windows 运行程序找不到原生模块 `koffi.node`（它按打包机器上的绝对路径找，wheel 里也没带）。12-11 现场：手动从 npm 取 `@koromix/koffi-win32-x64@3.1.1`，把 `win32_x64\koffi.node` 放进 `.venv` 里 `deepseek_harness_runtime\runtime\win-x64\` 下对应位置，**重启一次工作台**后通过。同一文件里有 `gateway_errors` 时，那是本机桥接口记下的上游失败原因（12-11 起），按原因处理。 |
 | 部署在 D: 盘，隔离验收全部失败（0／N），`cloakup-trace.json` 里 `RuntimeError: Harness未正常完成`、`gateway_requests=0`，运行事件里是 `The specified module could not be found. \\?\D:\snapshot\...\koffi.node` | 打包的 harness 运行时按运行目录所在盘的 `\snapshot` 解析 `koffi.node`，运行目录在 D: 盘就加载失败。12-20 起（issue #52）运行目录不在系统盘时自动放到 `%LOCALAPPDATA%\cloakup\harness`；仍失败就设 `CLOAKUP_HARNESS_RUNTIME_ROOT` 指到 C: 盘上的目录，重启工作台。 |
@@ -591,7 +597,7 @@ BOSS、猎聘的执行浏览器各用自己的资料目录（登录状态、缓�
 | 数据库 | PostgreSQL 17，`127.0.0.1:5432`，库和用户都是 `cloakup` |
 | 计划任务 | `cloakup-workbench`（登录时，只在用户登录时运行）、`cloakup-backup`（每天 03:00） |
 | 凭据 | `data\docker\postgres-password`、`runtime.env`、`lark.env`、`pgpass.conf` |
-| 启动器标记 | `data\launcher\running`（在运行）、`stop`（停止请求）、`halted.json`（停止自动重启） |
+| 启动器标记 | `data\launcher\running`（在运行）、`stop`（停止请求，内容 `update` 表示更新脚本发的）、`manual_stop.json`（人工停机，下次启动后任务保持暂停）、`halted.json`（停止自动重启） |
 | 停止／启动 | `type nul > data\launcher\stop`／`schtasks /Run /TN cloakup-workbench` |
 | 更新 | `.venv\Scripts\python.exe scripts\windows_up.py` |
 | 方案 | 以仓库 `cloakup\schemes\default.json` 为准，启动时自动同步（`CLOAKUP_SCHEME_SOURCE=0`，Windows 默认）；方案机器设 `=1`，用 `scripts\export_scheme.py --default` 写出后提交推送；同步后按待办“应用到全部待更新任务” |
@@ -716,7 +722,7 @@ BOSS、猎聘的执行浏览器各用自己的资料目录（登录状态、缓�
 10. 开 SSH 隧道，打开 `http://127.0.0.1:8766`，打开执行浏览器，在专用机桌面上（在机器前或经远程工具，§3）左边的 BOSS 窗口里**手动扫码登录**；猎聘同样，在右边的猎聘窗口登录。
 11. 给每个任务手动发布一次：起草 → 隔离验收（validate）→ 发布（发布记录没有迁，本来就要重新验收；流程同 CLAUDE.md「发布签名」）。
 12. 恢复任务。恢复后的第一轮是只读的，之后按正常流程收件、回复；首聊额度是 0，不会首聊。
-    - **停机恢复验证**：在执行器正在同步时按 §10.1 停止工作台，等 `running` 和 `stop` 都消失后 `schtasks /Run /TN cloakup-workbench` 启动回来。
+    - **停机恢复验证**：在执行器正在同步时运行 `.venv\Scripts\python.exe scripts\windows_up.py`（按 §10.1 手动停止的不会自动恢复）。
       ✅ 任务自动恢复；`data\logs\error-<日期>.jsonl` 在停机之后没有新的失败记录；待办里没有新增条目。任何一项不符合就暂停任务，记下现象交给维护方，需要时按附录 B 回滚。
     - 新库里没有候选人记录，系统把沟通列表里的会话当成第一次见到：猎聘上最早一条是我方发出的会话按原有规则判为“管理员手动发起”、不接手；候选人主动发起的会话按正常流程回复（可能是迟到的回复）。第一天在执行浏览器里抽看几条回复是否合适。
 13. 第一天盯日志、日报和待办，重点看风险提示、读取超时和编码报错：

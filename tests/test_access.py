@@ -37,80 +37,6 @@ def job():
             'events':[],'task_snapshot':{'config':{'engine':'boss_sourcing'}}}
 
 
-def test_handoff_keeps_task_and_verifies_button(manager,monkeypatch):
-    value=[observation()]
-    async def read(session): return value[0]
-    monkeypatch.setattr(manager,'access_observation',read)
-    async def scenario():
-        j=job();manager.jobs[j['id']]=j
-        waiting=asyncio.create_task(manager.wait_for_access(j,object(),'login'))
-        manager.tasks[j['id']]=waiting
-        await asyncio.sleep(0)
-        assert j['status']=='waiting' and j['interaction']['kind']=='browser_access'
-        assert manager.busy()['id']==j['id']
-        interaction=j['interaction']['id']
-        with pytest.raises(ValueError,match='尚未核验'):
-            await manager.action(j['id'],{'action':'answer','interaction_id':interaction,'value':'已登录'})
-        with pytest.raises(ValueError,match='尚未核验'):
-            await manager.action(j['id'],{'action':'check_access','interaction_id':interaction})
-        assert not waiting.done() and j['status']=='waiting'
-        value[0]=observation('/web/chat/index',('沟通',))
-        await manager.action(j['id'],{'action':'check_access','interaction_id':interaction})
-        await waiting
-        assert j['status']=='running' and j['interaction'] is None
-        assert [e['kind'] for e in j['events']]==['access_required','access_restored']
-        assert not manager.answers and not manager.access_sessions
-        manager.tasks.pop(j['id'])
-        j['status']='succeeded'
-    manager.call(scenario())
-
-
-def test_handoff_detects_login_automatically(manager,monkeypatch):
-    async def read(session):return observation('/web/chat/index',('沟通',))
-    monkeypatch.setattr(manager,'access_observation',read)
-    async def scenario():
-        j=job();manager.jobs[j['id']]=j
-        await manager.wait_for_access(j,object(),'login')
-        assert j['status']=='running' and j['interaction'] is None
-        assert len(manager.db.trace(j['id']))==2
-        j['status']='succeeded'
-    manager.call(scenario())
-
-
-def test_cancel_during_login_cleans_waiters(manager,monkeypatch):
-    async def read(session):return observation()
-    monkeypatch.setattr(manager,'access_observation',read)
-    async def scenario():
-        j=job();manager.jobs[j['id']]=j
-        waiting=asyncio.create_task(manager.wait_for_access(j,object(),'login'))
-        manager.tasks[j['id']]=waiting
-        await asyncio.sleep(0)
-        await manager.action(j['id'],{'action':'cancel'})
-        with pytest.raises(asyncio.CancelledError):await waiting
-        assert not manager.answers and not manager.access_sessions
-        assert j['interaction'] is None and j['status']=='cancelling'
-        manager.tasks.pop(j['id']);j['status']='cancelled'
-    manager.call(scenario())
-
-
-def test_observation_restores_target_and_invalidates_auth_caches(manager,monkeypatch):
-    calls=[];observations=[observation(),observation('/web/chat/index',('沟通',))]
-    async def read(self,screenshot,*args,**kwargs):
-        calls.append(('observe',screenshot));return observations.pop(0)
-    async def navigate(self,url):calls.append(('navigate',url));return ''
-    async def handoff(j,session,reason):
-        assert reason=='login';calls.append(('wait',j['id']))
-    monkeypatch.setattr(BrowserSession,'observe',read)
-    monkeypatch.setattr(BrowserSession,'navigate',navigate)
-    monkeypatch.setattr(manager,'wait_for_access',handoff)
-    j=job();session=WebSession(manager,j)
-    session._boss_greeting={'old':True};session._boss_recommend_detail={'old':True}
-    result=manager.call(session.observe(False))
-    assert boss_access_ready(result)
-    assert all(not c[1] for c in calls if c[0]=='observe')
-    assert ('navigate','https://www.zhipin.com/web/chat/index') in calls
-    assert session._boss_greeting is None and session._boss_recommend_detail is None
-
 
 def test_legacy_login_failure_recovery_is_read_only_and_versioned(manager,monkeypatch):
     t=manager.definitions.save({'config':{'name':'Test','website':'https://example.com/','scenario':'Read','goal':'Read'}})
@@ -194,38 +120,6 @@ def test_badge_counts_are_valid_recruiter_navigation():
     assert not boss_access_ready(observation('/web/chat/index',('请沟通这个职位',)))
 
 
-@pytest.mark.parametrize('authenticated', [True,False])
-def test_access_selects_verified_tab_only_inside_owned_context(manager,monkeypatch,authenticated):
-    login=NS(url='https://www.zhipin.com/web/user/',is_closed=lambda:False)
-    other=NS(url='https://www.zhipin.com/web/chat/index',is_closed=lambda:False)
-    outside=NS(url='https://example.com/',is_closed=lambda:False)
-    session=NS(page=login,context=NS(pages=[login,other,outside]),last_obs='original',_observed_frames={'original':True})
-    calls=[]
-    async def observe(self,*a,**kw):
-        calls.append(self.page)
-        obs=observation('/web/chat/index',('沟通 1',)) if self.page is other and authenticated else observation()
-        self.last_obs=obs;self._observed_frames={'changed':True};return obs
-    monkeypatch.setattr(BrowserSession,'observe',observe)
-    result=manager.call(manager.access_observation(session))
-    assert boss_access_ready(result)==authenticated
-    if authenticated:assert session.page is other
-    else:assert session.page is login and session.last_obs=='original' and session._observed_frames=={'original':True}
-    assert outside not in calls
-
-
-def test_legacy_reply_triggers_real_check_after_login(manager,monkeypatch):
-    async def observe(session):return observation('/web/chat/index',('沟通 1',))
-    monkeypatch.setattr(manager,'access_observation',observe)
-    async def scenario():
-        j=job();manager.jobs[j['id']]=j
-        task=asyncio.create_task(manager.wait_for_access(j,object(),'login'))
-        await asyncio.sleep(0)
-        await manager.action(j['id'],{'action':'answer','interaction_id':j['interaction']['id'],'value':'已登录'})
-        await task
-        assert j['status']=='running' and j['interaction'] is None
-        j['status']='succeeded'
-    manager.call(scenario())
-
 
 def test_boss_popup_cannot_steal_conversation_focus(manager):
     session=WebSession(manager,job())
@@ -260,14 +154,11 @@ def test_risk_notice_pauses_the_task_at_once_without_waiting_for_it_to_clear(man
     # 11-28 诊断：频繁提示消失后照常继续。提示出现即暂停（system / platform_risk_notice），不进入等待人工校验，本次运行不再做任何页面动作。
     seen=[observation('/web/chat/index',('沟通',),text='操作过于频繁，请稍后再试',risk_notice='操作过于频繁')]
     async def read(self,screenshot,*args,**kwargs):return seen[0]
-    waits=[];logs=[]
-    async def handoff(j,session,reason):waits.append(reason)
+    logs=[]
     monkeypatch.setattr(BrowserSession,'observe',read)
-    monkeypatch.setattr(manager,'wait_for_access',handoff)
     monkeypatch.setattr('cloakup.logbook.log',lambda category,**fields:logs.append((category,fields)))
     j=_runner_job(manager);session=WebSession(manager,j)
     with pytest.raises(PlatformRiskNotice):manager.call(session.observe(False))
-    assert waits==[]
     member=manager.account_execution.members()[0]
     assert member['status']=='paused' and member['history'][-1]['actor']=='system' and member['history'][-1]['reason']=='platform_risk_notice'
     assert member['platform_risk']['text']=='操作过于频繁'
@@ -282,32 +173,6 @@ def test_risk_notice_pauses_the_task_at_once_without_waiting_for_it_to_clear(man
     with pytest.raises(PlatformRiskNotice):manager.call(session._tidy('clear',act))
     j['status']='failed'
 
-
-def test_captcha_still_waits_for_the_human_to_finish_it(manager,monkeypatch):
-    seen=[observation('/web/chat/index',('沟通',),challenge=['captcha']),observation('/web/chat/index',('沟通',))]
-    async def read(self,screenshot,*args,**kwargs):return seen.pop(0)
-    async def navigate(self,url):return ''
-    waits=[]
-    async def handoff(j,session,reason):waits.append(reason)
-    monkeypatch.setattr(BrowserSession,'observe',read);monkeypatch.setattr(BrowserSession,'navigate',navigate)
-    monkeypatch.setattr(manager,'wait_for_access',handoff)
-    j=_runner_job(manager)
-    manager.call(WebSession(manager,j).observe(False))
-    assert waits==['verification'] and manager.account_execution.members()[0]['status']=='running'
-    j['status']='succeeded'
-
-
-def test_risk_notice_during_a_captcha_wait_stops_instead_of_resuming(manager,monkeypatch):
-    seen=[observation('/web/chat/index',('沟通',),risk_notice='环境存在异常')]
-    async def read(session):return seen[0]
-    monkeypatch.setattr(manager,'access_observation',read)
-    async def scenario():
-        j=_runner_job(manager)
-        with pytest.raises(PlatformRiskNotice):await manager.wait_for_access(j,object(),'verification')
-        assert j['interaction'] is None and not manager.answers
-        assert manager.account_execution.members()[0]['history'][-1]['reason']=='platform_risk_notice'
-        j['status']='failed'
-    manager.call(scenario())
 
 
 # ---- 11-28 终审：风险提示的匹配用了整页文字（body innerText 加内嵌页面），候选人消息、列表摘要、简历里出现“环境存在异常”这类词
@@ -457,20 +322,16 @@ def test_isolated_test_page_and_login_job_are_not_blocked_by_the_budget(manager,
     j['status']='succeeded';login.job['status']='succeeded'
 
 
-def test_login_resume_and_risk_checks_are_never_blocked_by_the_budget(manager,monkeypatch):
-    # 预算用完不能让人看不到风险：风险提示照样立即暂停任务；登录完成后回到原页面也照常进行。
+def test_risk_checks_are_never_blocked_by_the_budget(manager,monkeypatch):
+    # 预算用完不能让人看不到风险：风险提示照样立即暂停任务。
     from cloakup.account_execution import ActionBudgetExhausted
     j,session,done=_budget_world(manager,monkeypatch)
     async def fn():return None
     for _ in range(40):manager.call(session._act('click',fn))
     with pytest.raises(ActionBudgetExhausted):manager.call(session._act('click',fn))
-    seen=[observation(),observation('/web/chat/index',('沟通',))]
+    seen=[observation('/web/chat/index',('沟通',),text='操作过于频繁',risk_notice='操作过于频繁')]
     async def read(self,screenshot,*args,**kwargs):return seen.pop(0)
-    async def handoff(j,session,reason):pass
-    monkeypatch.setattr(BrowserSession,'observe',read);monkeypatch.setattr(manager,'wait_for_access',handoff)
-    obs=manager.call(session.observe(False))
-    assert boss_access_ready(obs) and done[-1]=='navigate'
-    seen[:]=[observation('/web/chat/index',('沟通',),text='操作过于频繁',risk_notice='操作过于频繁')]
+    monkeypatch.setattr(BrowserSession,'observe',read)
     with pytest.raises(PlatformRiskNotice):manager.call(session.observe(False))
     assert manager.account_execution.members()[0]['status']=='paused'
     j['status']='failed'
@@ -925,23 +786,3 @@ def test_recorder_exclude_and_host_checks():
     a=access.risk_scripts(r'(^|\.)liepin\.com$','.notice-x')
     assert a is access.risk_scripts(r'(^|\.)liepin\.com$','.notice-x') and a!=access.risk_scripts(r'(^|\.)liepin\.com$')
     assert all('".notice-x"' in js for js in a)
-
-
-def test_liepin_login_prompt_names_liepin_not_boss_12_09(manager,monkeypatch):
-    # 12-09 管理员：猎聘的等待登录／校验提示写成了 BOSS（提示、事件、面板标题都写死 BOSS）。按会话所属平台写；BOSS 原文不变。
-    async def read(session): return observation()
-    monkeypatch.setattr(manager,'access_observation',read)
-    async def scenario(session,reason):
-        j=job();manager.jobs[j['id']]=j
-        waiting=asyncio.create_task(manager.wait_for_access(j,session,reason))
-        await asyncio.sleep(0)
-        q=dict(j['interaction']);msg=j['events'][-1]['message']
-        waiting.cancel()
-        with pytest.raises(asyncio.CancelledError):await waiting
-        return q,msg
-    q,msg=asyncio.run(scenario(NS(platform='liepin'),'login'))
-    assert 'BOSS' not in q['prompt']+msg and '猎聘' in q['prompt'] and q['label']=='猎聘' and msg=='等待 猎聘 登录'
-    q,_=asyncio.run(scenario(NS(platform='liepin'),'verification'))
-    assert 'BOSS' not in q['prompt'] and q['prompt'].startswith('猎聘')
-    q,msg=asyncio.run(scenario(object(),'login'))
-    assert q['prompt']=='请在操作浏览器完成 BOSS 招聘者账号登录。平台会自动检测，核验后继续当前任务。' and q['label']=='BOSS' and msg=='等待 BOSS 登录'

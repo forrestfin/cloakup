@@ -22,7 +22,7 @@ NUMBERS=('quota_used','quota_share','first_contacts_sent','incoming','replies_se
 ANSWERING=('sending','sent','delivery_unknown')  # 已发出或可能已发出的我方消息，算作“已回”
 AUDIT_TEXT={'resume_file_archived':'收到一份简历','candidate_opt_out':'候选人表示不考虑','consultant_handoff':'转顾问接续'}
 TODO_LIMIT,ACTIVITY_LIMIT,DETAIL_LIMIT=5,10,120
-PAUSE_KINDS=('browser_health','execution','execution_recovery','login','verification','task_not_validated')  # 会暂停任务的待办；系统暂停的原因只取这几类
+PAUSE_KINDS=('browser_health','manual_stop','execution','execution_recovery','login','verification','platform_risk_notice','task_not_validated')  # 会暂停任务的待办；系统暂停的原因只取这几类
 ACCOUNT_KINDS=('login','verification')  # 按执行器 run_id 记录、没有 task_id；账号只有一个执行浏览器，对每个任务都算
 
 
@@ -86,6 +86,7 @@ def _status(member,jobs,availability,todos,tz):
     state,next_at=first.get('state'),first.get('next_at')
     if state=='outside_window':return 'outside_window',('下一段 '+_clock(next_at,tz)+' 开始' if next_at else ''),next_at
     if state=='resting':return 'resting',(_clock(next_at,tz)+' 继续' if next_at else ''),next_at
+    if state=='action_budget_burst':return 'resting','BOSS 低速期，稍等再继续'+('，'+_clock(next_at,tz)+' 继续' if next_at else ''),next_at
     if state=='action_budget_navigate':return 'resting','本小时整页跳转已达上限'+('，'+_clock(next_at,tz)+' 继续' if next_at else ''),next_at
     if state in ('action_budget_hour','action_budget_day'):return 'resting',('本小时' if state=='action_budget_hour' else '今天')+'页面操作已达上限'+('，'+_clock(next_at,tz)+' 继续' if next_at and state=='action_budget_hour' else '，下一个执行时段继续'),next_at
     return 'running','',None

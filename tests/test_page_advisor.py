@@ -314,7 +314,13 @@ class Browser(Session):
         self.reset += 1;return NS(url='about:blank', is_closed=lambda: False, mouse=NS(click=self._click), go_back=self._back)
 
 
-async def test_heal_success_through_the_advisor(world, monkeypatch):
+@pytest.fixture
+def ladder(monkeypatch):
+    """12-24 起页面空白只刷新 1 次；逐级自愈（刷新 2 次、重开标签页、菜单、顾问）只用于其他原因。这里关掉空白判断，沿用“加载中”的假页面测这套步骤。"""
+    monkeypatch.setattr(ph, 'BLANK_REASONS', ())
+
+
+async def test_heal_success_through_the_advisor(world, monkeypatch, ladder):
     b = Browser()
     async def items(session, kind, labels=None):return [] if labels is None else [{'label': labels[0], 'x': 40, 'y': 300, 'hit': True}]
     monkeypatch.setattr(ph, '_menu_targets', items)
@@ -328,7 +334,7 @@ async def test_heal_success_through_the_advisor(world, monkeypatch):
     assert any('页面恢复顾问已让' in e for e in b.events)
 
 
-async def test_heal_exhaustion_keeps_the_advisor_reason_for_the_todo(world, monkeypatch, tmp_path):
+async def test_heal_exhaustion_keeps_the_advisor_reason_for_the_todo(world, monkeypatch, tmp_path, ladder):
     from cloakup.attention import AttentionStore
     from cloakup.storage import Database
     b = Browser();b.manager.db = Database(tmp_path)
@@ -346,7 +352,7 @@ async def test_heal_exhaustion_keeps_the_advisor_reason_for_the_todo(world, monk
     assert any('页面恢复顾问未能恢复' in e for e in b.events)
 
 
-async def test_heal_without_advisor_context_still_ends_exhausted(world):
+async def test_heal_without_advisor_context_still_ends_exhausted(world, ladder):
     # 没有数据库或模型（旧调用方、环境检查前的测试会话）：顾问不介入，结果与原来一样。
     b = Browser();b.manager = NS(db=NS(put=lambda *a: None))
     world.checks = [stuck()]
@@ -377,7 +383,7 @@ def test_cap_constants():
 # ---- 修正轮 1（11-28 审阅）----
 
 @pytest.mark.parametrize('error', ['budget', 'takeover'])
-async def test_budget_and_takeover_errors_are_not_swallowed(world, error):
+async def test_budget_and_takeover_errors_are_not_swallowed(world, error, ladder):
     # 页面操作预算用完、任务被接管暂停是 SourcingError：照原样抛给调用方，不记成“执行出错”。
     from cloakup.account_execution import ActionBudgetExhausted
     from cloakup.sourcing import SourcingError
@@ -440,7 +446,7 @@ async def test_environment_check_heal_with_advisor_off_ends_exhausted_without_sn
     assert result['exhausted'] and world.reads == [] and world.llm.calls == [] and 'advisor' not in result
 
 
-async def test_already_healthy_at_the_first_probe_is_not_reported_as_advisor_recovery(world, monkeypatch):
+async def test_already_healthy_at_the_first_probe_is_not_reported_as_advisor_recovery(world, monkeypatch, ladder):
     b = Browser()
     async def items(session, kind, labels=None):return []
     monkeypatch.setattr(ph, '_menu_targets', items)

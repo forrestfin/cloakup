@@ -21,6 +21,7 @@ from typing import Any, Optional
 
 from .access import frame_risk_notice, pick_risk, risk_scripts
 from .config import BrowserConfig, PacingConfig
+from .logbook import log as event_log
 from .observe import Observation, build_observation, observe_script
 from .pacing import Pacer, lognormal
 from .sourcing_platform import adapter_for_url, adapter_of
@@ -84,6 +85,7 @@ class BrowserSession:
             kwargs["env"] = {**os.environ, "DISPLAY": self.cfg.display}
 
         self.context = await launch_persistent_context_async(self.cfg.profile_dir, **kwargs)
+        self._log_version()
         self.context.on("page", self._on_new_page)
         self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
         if '--restore-last-session' in self.cfg.extra_args:
@@ -97,6 +99,16 @@ class BrowserSession:
         # 12-02：恢复的标签页里前台可能是别的页（空白页、候选人详情页）；后台标签页不跑动画帧，Playwright 等不到元素稳定，
         # 点击会超时、单页应用可能卡在加载。把要驱动的页面切到前台；切不了不影响启动。
         await self._bring_page_to_front()
+
+    def _log_version(self) -> None:
+        # 12-24 issue #86：每次启动记下浏览器版本，便于对照“换版本”和“出问题”的时间。读不出不影响启动。
+        try:
+            import cloakbrowser
+            version = getattr(getattr(self.context, "browser", None), "version", None) or cloakbrowser.binary_info().get("version")
+            event_log("state", type="browser_started", platform=getattr(self, "platform", None), version=version,
+                      package=cloakbrowser.__version__, auto_update=os.environ.get("CLOAKBROWSER_AUTO_UPDATE") or "default")
+        except Exception as exc:
+            log.debug("browser version unavailable: %s", exc)
 
     async def _bring_page_to_front(self) -> None:
         front = getattr(self.page, "bring_to_front", None)

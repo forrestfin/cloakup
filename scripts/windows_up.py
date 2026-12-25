@@ -32,12 +32,13 @@ def update(root: Path, *, call=subprocess.call, sleep=time.sleep, now=time.monot
         print('==> 启动器现在没有运行（停止了自动重启、没能启动，或上次更新已停下），不用再停', flush=True)
     else:
         print('==> 请启动器停下工作台（最多等 ' + str(WAIT) + ' 秒）', flush=True)
-        folder.mkdir(parents=True, exist_ok=True);stop.write_text('', encoding='utf-8')
+        folder.mkdir(parents=True, exist_ok=True)
+        if not stop.exists():stop.write_text('update', encoding='utf-8')  # 写明是更新，重启后任务自动恢复；已有人工停机请求时不改它（12-24 issue #86）
         start = now()
         # 启动器停下工作台后删掉 stop 文件，退出时删掉 running：两个都没了才算它真的退出了。
         while (stop.exists() or (folder / 'running').exists()) and now() - start < WAIT:sleep(1)
         if stop.exists() or (folder / 'running').exists():
-            stop.unlink(missing_ok=True)
+            if stop.exists() and stop.read_text(encoding='utf-8', errors='replace').strip() == 'update':stop.unlink(missing_ok=True)  # 只撤回自己的请求
             return fail('更新停在「停下工作台」这一步：启动器 ' + str(WAIT) + ' 秒内没有响应停止请求，已撤回请求，没有安装依赖，工作台（如果在运行）仍是更新前的代码。'
                         '请在任务计划程序里查看 ' + TASK + ' 的状态：在运行就先结束它；已经不在运行（例如被强行结束过）就删掉 data\\launcher\\running。然后重新运行：' + RETRY)
         sleep(SETTLE)

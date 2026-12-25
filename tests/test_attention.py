@@ -5,13 +5,13 @@ from cloakup.attention import AttentionStore,sourcing_overview
 
 
 def test_access_dedup_clear_and_reopen(tmp_path):
-    s=AttentionStore(Database(tmp_path));r={'id':'a'*32,'status':'waiting','interaction':{'kind':'browser_access','reason':'login','prompt':'请登录'}}
+    s=AttentionStore(Database(tmp_path));r={'id':'a'*32,'status':'waiting','interaction':{'kind':'browser_capacity','prompt':'等待名额'}}
     first=s.reconcile([r],[]);assert len(first)==1 and first[0]['status']=='pending'
     assert len(s.reconcile([r],[])[0]['history'])==1
     with pytest.raises(ValueError):s.update(first[0]['id'],{'status':'resolved','note':'已登录'})
     r['interaction']=None;r['status']='running'
     assert s.reconcile([r],[])[0]['status']=='resolved'
-    r['interaction']={'kind':'browser_access','reason':'login'}
+    r['interaction']={'kind':'browser_capacity'}
     reopened=s.reconcile([r],[])[0]
     assert reopened['status']=='pending' and reopened['history'][-1]['action']=='reopened'
     assert AttentionStore(Database(tmp_path)).db.list('attention')[0]['id']==first[0]['id']
@@ -1572,12 +1572,12 @@ def test_browser_isolation_run_gets_no_generic_failure_todo(tmp_path):
     assert not [t for t in store.reconcile([run,login],[]) if t['kind']=='execution']
 
 
-def test_liepin_login_todo_carries_platform_for_the_browser_hint(tmp_path):
-    # 12-09 终审 #3：登录／校验待办要带上所属平台，页面据此给猎聘自己的浏览器窗口或链接；BOSS 的照旧不加字段。
+def test_liepin_browser_todo_carries_platform_for_the_browser_hint(tmp_path):
+    # 12-09 终审 #3：浏览器待办要带上所属平台，页面据此给猎聘自己的浏览器窗口或链接；BOSS 的照旧不加字段。
     s=AttentionStore(Database(tmp_path))
-    runs=[{'id':'l'*32,'mode':'login','params':{'platform':'liepin'},'status':'waiting','interaction':{'kind':'browser_access','reason':'login','prompt':'请登录'}},
-          {'id':'b'*32,'mode':'login','params':{},'status':'waiting','interaction':{'kind':'browser_access','reason':'login','prompt':'请登录'}}]
-    todos={t['run_id']:t for t in s.reconcile(runs,[]) if t['kind']=='login'}
+    runs=[{'id':'l'*32,'mode':'login','params':{'platform':'liepin'},'status':'waiting','interaction':{'kind':'browser_capacity','prompt':'等待名额'}},
+          {'id':'b'*32,'mode':'login','params':{},'status':'waiting','interaction':{'kind':'browser_capacity','prompt':'等待名额'}}]
+    todos={t['run_id']:t for t in s.reconcile(runs,[]) if t['kind']=='capacity'}
     assert todos['l'*32]['platform']=='liepin' and todos['l'*32]['title'].startswith('【猎聘】')
     assert 'platform' not in todos['b'*32]
 
@@ -1603,7 +1603,7 @@ def test_new_chat_unreadable_two_days_todo_opens_and_closes_12_10(tmp_path):
 def test_reconcile_does_not_rewrite_unchanged_todos_12_11(tmp_path):
     # 12-11：对账每 10 秒一次，原先每次把全部在册待办（线上约 65 条）原样重写一遍，库里一直“有变化”。
     db=Database(tmp_path);s=AttentionStore(db)
-    r={'id':'a'*32,'status':'waiting','interaction':{'kind':'browser_access','reason':'login','prompt':'请登录'}}
+    r={'id':'a'*32,'status':'waiting','interaction':{'kind':'browser_capacity','prompt':'等待名额'}}
     assert s.reconcile([r],[]);before=db.change_mark()
     assert s.reconcile([r],[]) and db.change_mark()==before
 

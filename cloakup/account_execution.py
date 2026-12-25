@@ -26,7 +26,8 @@ DUTY = 'executor_duty'
 DUTY_WORK_SECONDS = 3000
 DUTY_REST_SECONDS = 900
 DUTY_REST_BOUNDS = (600, 1200)
-BUDGET_TEXT = {'hour':'本小时页面操作已达上限，等到下一个整点','day':'今天的页面操作已达上限，下一个执行时段开始后自动继续','navigate':'本小时整页跳转已达上限，等到下一个整点'}
+BUDGET_TEXT = {'hour':'本小时页面操作已达上限，等到下一个整点','day':'今天的页面操作已达上限，下一个执行时段开始后自动继续','navigate':'本小时整页跳转已达上限，等到下一个整点',
+    'burst':'BOSS 低速期内最近 10 分钟的页面操作已较多，等一会儿再继续','scroll':'BOSS 低速期内本小时往下滚动沟通列表已达上限，等到下一个整点'}
 
 
 class ActionBudgetExhausted(SourcingError):
@@ -38,6 +39,14 @@ class ActionBudgetExhausted(SourcingError):
         text=BUDGET_TEXT[scope] if need is None or scope=='navigate' else ('本小时' if scope=='hour' else '今天')+f'剩下的页面操作不够这次连续操作（需要 {need} 次）'
         super().__init__(text+'；未执行页面操作');self.scope,self.next_at=scope,next_at
 
+
+class ScrollLimited(ActionBudgetExhausted):
+    """12-24 issue #86：BOSS 低速期内本小时往下滚动列表的次数已用完；只是这次滚不到，不是会话找不到。"""
+    def __init__(self,next_at):super().__init__('scroll',next_at)
+
+
+# 往下滚动列表一段的操作类型；滚回顶部仍记 'scroll'，不占低速期的滚动次数。
+SCROLL_KIND = 'scroll_down'
 
 # 12-09 管理员确认（12-08 现场：收件间隔天天落在同一档）：收件基准每个平台每天取一次，在原基准的 1–1.5 倍之间（约 20–30 分钟），再照常经 pacing.jitter；只会更慢。None 为不变。
 POLL_DAY_SPREAD = (1.0, 1.5)
@@ -77,17 +86,30 @@ def _level_limit(env,db,field,configured,ceiling):
     return getattr(level,field)
 
 
-def action_limits(env=BOSS_ENV,*,db=None):
+def _low_speed(env,db,now=None):
+    """BOSS 账号异常还没结束或在恢复后的低速期内（account_incident，12-24 issue #86）。"""
+    if env!=BOSS_ENV or db is None:return False
+    from .account_incident import limited
+    return limited(db,now)
+
+
+def action_limits(env=BOSS_ENV,*,db=None,now=None):
     """(每小时, 每天) 页面操作上限，取自配置（只能调低）。12-02 第 3b 批：猎聘按首聊级别（outreach_level，设计 6.2），BOSS 不变。"""
     from .config import ACTION_BUDGET_CEILING,PacingConfig
     cfg=PacingConfig()
-    return _level_limit(env,db,'actions_hour',cfg.max_actions_per_hour,ACTION_BUDGET_CEILING['hour']),_level_limit(env,db,'actions_day',cfg.max_actions_per_day,ACTION_BUDGET_CEILING['day'])
+    hour,day=_level_limit(env,db,'actions_hour',cfg.max_actions_per_hour,ACTION_BUDGET_CEILING['hour']),_level_limit(env,db,'actions_day',cfg.max_actions_per_day,ACTION_BUDGET_CEILING['day'])
+    if not _low_speed(env,db,now):return hour,day
+    from .account_incident import LOW_ACTIONS_DAY,LOW_ACTIONS_HOUR
+    return min(hour,LOW_ACTIONS_HOUR),min(day,LOW_ACTIONS_DAY)  # 低速期：与级别、配置、临时放宽取最小值
 
 
-def navigation_limit(env=BOSS_ENV,*,db=None):
+def navigation_limit(env=BOSS_ENV,*,db=None,now=None):
     """每小时整页跳转上限，取自配置（只能调低）。12-02 第 3b 批：猎聘按首聊级别，BOSS 不变。"""
     from .config import ACTION_BUDGET_CEILING,PacingConfig
-    return _level_limit(env,db,'navigations_hour',PacingConfig().max_navigations_per_hour,ACTION_BUDGET_CEILING['navigate_hour'])
+    limit=_level_limit(env,db,'navigations_hour',PacingConfig().max_navigations_per_hour,ACTION_BUDGET_CEILING['navigate_hour'])
+    if not _low_speed(env,db,now):return limit
+    from .account_incident import LOW_NAVIGATIONS_HOUR
+    return min(limit,LOW_NAVIGATIONS_HOUR)
 
 
 def _budget_clock(now):
@@ -152,6 +174,8 @@ class AccountExecution:
         now=time.time() if now is None else now
         kw=_env_kw(env);state=self.availability(cid,now,**kw)
         if state and state.get('allowed') and not self.navigation_room(1,now,**kw):return {'allowed':False,'state':'action_budget_navigate','reason':BUDGET_TEXT['navigate'],'next_at':_budget_clock(now)[2]}
+        burst=self.burst_until(now,**kw) if state and state.get('allowed') else None
+        if burst:return {'allowed':False,'state':'action_budget_burst','reason':BUDGET_TEXT['burst'],'next_at':burst}
         return state
     def _availability(self,cid,now,env=BOSS_ENV):
         from .task_policy import window_status_for
@@ -226,13 +250,13 @@ class AccountExecution:
     def action_budget(self,now=None,*,env=BOSS_ENV):
         """账号本小时、今天已用的页面操作次数与上限；exhausted 为 'day'／'hour'／None，next_at 为预算恢复时刻。"""
         now=time.time() if now is None else now
-        hour_limit,day_limit=action_limits(env,db=self.db);day,hour,hour_end,day_end=_budget_clock(now)
+        hour_limit,day_limit=action_limits(env,db=self.db,now=now);day,hour,hour_end,day_end=_budget_clock(now)
         try:doc=self.db.get(ACTION_BUDGET,env)
         except (FileNotFoundError,KeyError):doc={}
         day_used=doc.get('day_used',0) if doc.get('day')==day else 0
         hour_used=doc.get('hour_used',0) if doc.get('hour')==hour else 0
         exhausted='day' if day_used>=day_limit else 'hour' if hour_used>=hour_limit else None
-        navigate_used=doc.get('navigate_used',0) if doc.get('hour')==hour else 0;navigate_limit=navigation_limit(env,db=self.db)
+        navigate_used=doc.get('navigate_used',0) if doc.get('hour')==hour else 0;navigate_limit=navigation_limit(env,db=self.db,now=now)
         return {'day':day,'hour':hour,'day_used':day_used,'hour_used':hour_used,'day_limit':day_limit,'hour_limit':hour_limit,
                 'navigate_used':navigate_used,'navigate_limit':navigate_limit,'navigate_exhausted':navigate_used>=navigate_limit,
                 'exhausted':exhausted,'next_at':day_end if exhausted=='day' else hour_end if exhausted=='hour' else None}
@@ -244,8 +268,15 @@ class AccountExecution:
         if state['exhausted'] and not exempt:raise ActionBudgetExhausted(state['exhausted'],state['next_at'])
         navigate=kind==NAVIGATE_KIND
         if navigate and state['navigate_exhausted'] and not exempt:raise ActionBudgetExhausted('navigate',_budget_clock(now)[2])
+        low={}
+        if _low_speed(env,self.db,now):
+            # 12-24 issue #86：低速期另外数本小时往下滚动列表几屏、最近 10 分钟操作几次（burst_until）。
+            from .account_incident import BURST_SECONDS,LOW_SCROLLS_HOUR
+            used=self._low_used(now,env)
+            if kind==SCROLL_KIND and used['scroll_used']>=LOW_SCROLLS_HOUR and not exempt:raise ScrollLimited(_budget_clock(now)[2])
+            low={'recent':[*(t for t in used['recent'] if t>now-BURST_SECONDS),now],'scroll_used':used['scroll_used']+(kind==SCROLL_KIND)}
         state['day_used']+=1;state['hour_used']+=1;state['navigate_used']+=navigate
-        self.db.put(ACTION_BUDGET,env,{'id':env,'day':state['day'],'day_used':state['day_used'],'hour':state['hour'],'hour_used':state['hour_used'],'navigate_used':state['navigate_used'],'last_kind':kind,'updated_at':now})
+        self.db.put(ACTION_BUDGET,env,{'id':env,'day':state['day'],'day_used':state['day_used'],'hour':state['hour'],'hour_used':state['hour_used'],'navigate_used':state['navigate_used'],'last_kind':kind,'updated_at':now,**low})
         if navigate and state['navigate_used']==state['navigate_limit']:
             from .logbook import log
             log('state',type='action_budget_exhausted',scope='navigate',actor='system',reason='hourly_navigation_budget',used=state['navigate_used'],limit=state['navigate_limit'],until=_budget_clock(now)[2],kind=kind)
@@ -259,6 +290,17 @@ class AccountExecution:
             log('state',type='action_budget_exhausted',scope=hit,actor='system',reason='daily_action_budget' if hit=='day' else 'hourly_action_budget',
                 used=state['day_used' if hit=='day' else 'hour_used'],limit=state['day_limit' if hit=='day' else 'hour_limit'],until=state['next_at'],kind=kind)
         return state
+    def _low_used(self,now,env):
+        try:doc=self.db.get(ACTION_BUDGET,env)
+        except (FileNotFoundError,KeyError):doc={}
+        return {'recent':list(doc.get('recent') or []),'scroll_used':doc.get('scroll_used',0) if doc.get('hour')==_budget_clock(now)[1] else 0}
+    def burst_until(self,now=None,*,env=BOSS_ENV):
+        """低速期内最近 10 分钟已操作 10 次：返回少于 10 次的时刻；不用等返回 None。只用于打开下一个会话、开始下一轮之前，已经开始的会话照常做完。"""
+        now=time.time() if now is None else now
+        if not _low_speed(env,self.db,now):return None
+        from .account_incident import BURST_ACTIONS,BURST_SECONDS
+        recent=[t for t in self._low_used(now,env)['recent'] if t>now-BURST_SECONDS]
+        return recent[-BURST_ACTIONS]+BURST_SECONDS if len(recent)>=BURST_ACTIONS else None
     def budget_shortfall(self,need,now=None,*,env=BOSS_ENV):
         """11-28 二批终审：本小时或今天剩下的页面操作不够 need 次时返回 (scope, 预算恢复时刻)，够则返回 None。"""
         now=time.time() if now is None else now

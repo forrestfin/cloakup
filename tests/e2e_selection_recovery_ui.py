@@ -141,20 +141,6 @@ try:
         open_task(task['id'])
         expect(page.locator('[data-selection-recovery]').get_by_role('heading', name='会话已核验恢复', exact=True)).to_be_visible()
         assert '异常待处理' not in page.locator('body').inner_text()
-        # Login requirements take precedence over a generic pending recovery.
-        owner.update(status='waiting',active_case_id=case['id'],interaction={'id':'access-test','kind':'browser_access','reason':'login','prompt':'请完成登录'})
-        state['account_execution']['members'][0]['status']='running'
-        state['account_execution']['browser_alive']=True
-        update_recovery('retrying',3)
-        page.goto(base+'/?view=tasks',wait_until='networkidle')
-        expect(page.locator('#task-blocker-alert')).to_contain_text('需要重新登录')
-        expect(page.locator('tbody tr').filter(has_text='恢复验收任务')).to_contain_text('需要重新登录')
-        open_task(task['id'])
-        expect(page.locator('.access-panel')).to_contain_text('等待登录 BOSS')
-        expect(page.locator('[data-check-access="access-test"]')).to_have_attribute('data-check-run',owner['id'])
-        owner['interaction']=None;state['runtime_status']['selection_recovery']=[]
-        page.evaluate('refresh(true)')
-        expect(page.locator('#task-blocker-alert')).to_be_hidden()
         assert not errors, errors
         assert not writes, writes
         browser.close()

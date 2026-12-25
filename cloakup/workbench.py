@@ -47,13 +47,14 @@ from .boss_recommend import open_list as read_recommendations, run_recommend_rev
 from .autopilot import run_autopilot
 from .job_config import view_config, save_config, locked_tasks
 from .facts import draft_anonymous_job
-from .access import boss_login_required, boss_verification_required, can_recover_login, boss_risk_notice, boss_risk_source, boss_risk_suspect, PlatformRiskNotice, risk_level, risk_record_level, risk_cooldown_until, cooldown_end, cooldown_text, note_hard_risk
+from . import account_incident
+from .access import ACCESS_NOTICES, access_notice, boss_login_required, boss_verification_required, can_recover_login, boss_risk_notice, boss_risk_source, boss_risk_suspect, PlatformRiskNotice, risk_level, risk_record_level, risk_cooldown_until, cooldown_end, cooldown_text, note_hard_risk
 from .agent_workspace import StartBlocked, task_platform
 from .attention import AttentionStore, FAILURE_MARKS, sourcing_overview, release_waiting, risk_unacknowledged
 from .autonomy import day_key
 from .storage import Database
 from .platform import TaskStore, preflight, environment_signature, run_task
-from .sourcing_platform import adapter_for, adapter_of, busy_on, display_for, has_adapter, platform_of, registered, window_args
+from .sourcing_platform import adapter_for, adapter_of, busy_on, display_for, has_adapter, registered, window_args
 from .pacing import jitter
 
 BROWSER_LICENSE_RETRIES = 3
@@ -101,7 +102,7 @@ RESTART_BLOCKED_SELECTION = ('login_required', 'verification_required', 'draft_p
 # unknown_dialog：猎聘看不懂的模态弹窗（11-29 第 2 批 Task 7 修正轮 1）。同样标在成员记录上（待办据此说明），但只能管理员恢复：
 # 暂停期间的只读检查、看护都不恢复它（11-29 审阅修复 A1a，selection_recovery.admin_only_pause）。
 # tab_unreadable（12-13 Fix round 3）：开工时猎聘的找人页、简历详情标签页读不出来，标签页留着，暂停期间的只读检查读得出来、页面正常后自动恢复。
-PAGE_PROBLEM_CODES = ('login_required', 'verification_required', 'draft_present', 'unknown_dialog', 'tab_unreadable')
+PAGE_PROBLEM_CODES = ('login_required', 'verification_required', 'draft_present', 'unknown_dialog', 'tab_unreadable', 'page_blank')
 # 系统发起的恢复：恢复后第一轮只读（11-28 第二批 B 加上页面问题处理好后的 page_recovered）。
 READONLY_RESUME_REASONS = ('auto_restart_after_error', AUTO_RELEASE_REASON, 'page_recovered')
 # 12-04：执行浏览器在空闲时断开（Mac 睡眠等）后的自动重启：没有进行中的操作，不在上面，重启后照常收件回复。
@@ -124,7 +125,7 @@ def auto_restart_enabled():
     return os.environ.get('CLOAKUP_AUTO_RESUME', '1') != '0'
 
 
-RISK_UNACKNOWLEDGED='平台出现风险提示后管理员还没有恢复过这个任务，系统不会自动恢复；请管理员在执行浏览器查看账号状态后在任务页点继续'
+RISK_UNACKNOWLEDGED='平台出现风险提示或账号异常后管理员还没有恢复过这个任务，系统不会自动恢复；请管理员在执行浏览器查看账号状态后在任务页点继续'
 
 
 # 12-02 终审：平台风险提示让首聊级别退回第 1 级时写的事件（daily_report.EVENT_RULES 归“首聊额度调整”的 reset）。
@@ -136,6 +137,15 @@ def restart_blocked(reason):
     """这个暂停原因是否不允许系统自动重启。只有“执行器出错”（executor_error:<类型>）可以重启；
     管理员暂停／停止、平台风险提示（platform_risk_notice）、服务重启、会话选择阻塞、已到重启上限等一律不行。"""
     return not str(reason or '').startswith('executor_error:')
+
+
+def awaiting_system(member):
+    """暂停中、正等系统自己拉起的任务：执行器出错待重启、页面自愈、页面问题检查、服务重启后恢复，
+    以及等代码更新后自动发布的（release_waiting，11-28 二批终审：不算进来的话发布后会被系统恢复）。"""
+    from .selection_recovery import page_blocked,page_problem
+    last=(member.get('history') or [{}])[-1]
+    return (member['status']=='paused' and last.get('actor')=='system'
+            and (not restart_blocked(last.get('reason')) or bool(page_blocked(member) or page_problem(member)) or release_waiting(member) or last.get('reason')=='service_restart'))
 
 
 def error_needs_admin(exc):
@@ -178,13 +188,19 @@ def _exception_frames(exc):
     return frames[-16:]
 
 
+def _risk_stop_error(notice):
+    """因平台风险提示或 BOSS 账号异常结束的运行，写在运行记录上的错误。"""
+    if notice in ACCESS_NOTICES:return 'BOSS 账号异常（'+notice+'），任务已暂停；请管理员登录 BOSS 查看账号状态后，在任务页点“继续”'
+    return '平台出现风险提示（'+notice+'），任务已暂停，等待管理员处理后手动恢复'
+
+
 def _carry_risk(member,record):
     """11-28 外挂警告加固 Fix round 2：要给成员记下风险提示 record 时，返回 (实际写入的记录, 是否新记)。
     已有未经管理员确认（risk_unacknowledged）的硬风控记录不被一般风控覆盖（不缩短停首聊的天数）；同一天未确认的同级或更高级记录已在时
     只累计 repeat、保留原 at（待办 key 不变）。其余情况写入新记录。"""
     prior=member.get('platform_risk')
     if not prior or not prior.get('at') or not risk_unacknowledged(member):return record,True
-    rank={'general':0,'hard':1}
+    rank={'access':0,'general':0,'hard':1}
     old,new=rank[risk_record_level(prior)],rank[record.get('level') or risk_level(record.get('text'))]
     if old>new or (old==new and day_key(prior['at'])==day_key(record['at'])):
         kept={**prior,'repeat':prior.get('repeat',0)+1}
@@ -389,12 +405,6 @@ class WebSession(BrowserSession):
             return
         super()._on_new_page(page)
 
-    async def navigate(self, url):
-        from urllib.parse import urlparse
-        if self.is_boss_task() and urlparse(url).path.startswith('/web/chat/'):
-            self._requested_boss_url=url
-        return await super().navigate(url)
-
     async def observe(self, screenshot: bool = True, text_limit: int = 3500):
         # BOSS observations always stay local. Login screens are read without
         # screenshots and held before adapters can act on missing controls.
@@ -409,23 +419,12 @@ class WebSession(BrowserSession):
             self.manager.stop_on_risk_notice(self.job,obs)
             self.raise_access_problem(obs)
         elif self.is_boss_task() and self.job.get('mode') not in ('login','browser_open'):
-            # 平台风险提示不等人工校验、不等它消失：立即暂停任务并结束本次运行（等验证码前、验证码完成后各查一次）。
+            # 平台风险提示不等它消失：立即暂停任务并结束本次运行。
             self.manager.stop_on_risk_notice(self.job,obs)
-            while boss_login_required(obs) or boss_verification_required(obs):
-                resume_url=getattr(self,'_requested_boss_url','https://www.zhipin.com/web/chat/index')
-                await self.manager.wait_for_access(self.job,self,'login' if boss_login_required(obs) else 'verification')
-                # Auth redirects discard current selection and cached proofs.
-                self._boss_greeting=None
-                self._boss_recommend_list=None
-                self._boss_recommend_detail=None
-                self.last_obs=None
-                self._observed_frames={}
-                # 登录、验证处理完回到原页面属于停止类处理的收尾：照常计入页面操作预算，但不被预算拦下。
-                self._budget_exempt=True
-                try:await super().navigate(resume_url)
-                finally:self._budget_exempt=False
-                obs=await super().observe(False,text_limit)
-            self.manager.stop_on_risk_notice(self.job,obs)
+            # 12-24 issue #86：登录失效、要求验证不在运行里原地等，按账号异常立即停下，只能管理员恢复；从没登录过的新环境按页面级问题报出。
+            code='login_required' if boss_login_required(obs) else 'verification_required' if boss_verification_required(obs) else None
+            if code and self.manager.access_problem_stop(self.job,code):raise PlatformRiskNotice(access_notice(code))
+            if code:self.raise_access_problem(obs)
         elif self.is_sourcing_task() and obs.raw.get('risk_flash'):
             # 11-28 外挂警告加固 Fix round 1：登录、打开浏览器的观察也会取出一闪提示记录器；不丢弃：交给 platform_risk_stop 记下（有运行中任务就暂停、出待办），
             # 管理员自己的登录／打开浏览器会话不停。11-29 第 2 批 Task 9：猎聘同样记下，只停猎聘上运行中的执行器。
@@ -448,7 +447,7 @@ class WebSession(BrowserSession):
         return obs
 
     def raise_access_problem(self, obs):
-        """猎聘等非 BOSS 寻访平台：观察到登录失效、平台验证或看不懂的弹窗时按页面级问题抛出（错误类型与 liepin_chat 的同类报错一致），不等人。"""
+        """观察到登录失效、平台验证或看不懂的弹窗时按页面级问题抛出（错误类型与 liepin_chat 的同类报错一致），不等人。"""
         access=adapter_of(self).access;label=platform_label(self.platform)
         if access.login_required(obs):
             raise SourcingError(f'{label}登录已失效，请在专用窗口重新登录后继续；未执行任何操作',error_level='page',error_code='login_required')
@@ -650,8 +649,6 @@ class Workbench:
         self.tasks: dict[str, asyncio.Task] = {}
         self.gates: dict[str, asyncio.Event] = {}
         self.answers: dict[str, asyncio.Future] = {}
-        self.access_sessions = {}
-        self.access_locks = {}
         self.token = secrets.token_urlsafe(32)
         self.client: ModelClient | None = None
         # 11-29 猎聘第 2 批：每个平台保留一个浏览器会话（BOSS 仍可用 boss_session 读写）。
@@ -738,6 +735,8 @@ class Workbench:
         # 服务重启时，原先在运行的账号任务已经没有执行器了：先如实标成暂停（原因 service_restart），
         # 再由 resume_after_restart 自动核验环境并恢复，不让任务显示“运行”却什么都不做。
         self.restart_resume=[]
+        self.hold_legacy_access_pauses()
+        self.hold_after_manual_stop()
         for member in self.account_execution.members():
             if member['status']=='running':
                 self.restart_resume.append(member['id'])
@@ -759,6 +758,21 @@ class Workbench:
                                     if self.restart_resume else None)
         self.release_resume_future=(asyncio.run_coroutine_threadsafe(self.resume_release_waiting(),self.loop)
                                     if self.release_resume else None)
+
+    def hold_after_manual_stop(self):
+        """12-24 issue #86（18:23 人工停机，21:05 外部自动化又启动服务，任务自动恢复）：上次是人工停机（Windows 启动器写 launcher/manual_stop.json），
+        运行中和正等系统拉起的任务（两个平台都是）保持暂停，不管谁、用什么方式启动的服务，都等管理员点“继续”。"""
+        from .logbook import log
+        marker=self.root/'launcher'/'manual_stop.json'
+        if not marker.exists():return []
+        held=[]
+        for member in self.account_execution.members():
+            if member['status']!='running' and not awaiting_system(member):continue
+            if member.get('auto_restart'):self.account_execution.db.put('account_task',member['id'],{**member,'auto_restart':{**member['auto_restart'],'next_at':None}})
+            self.account_execution.set_task(member['id'],member['case_ids'],'paused',actor='system',reason='manual_stop');held.append(member['id'])
+        log('state',type='manual_stop',step='held',task_ids=held,actor='system',reason='manual_stop')
+        marker.unlink(missing_ok=True)  # 全部标好才删：中途退出的下次启动接着做
+        return held
 
     async def resume_release_waiting(self,delay=None):
         """服务启动时仍因 release_changed 暂停、等自动发布的任务：稍等后对每个任务发起代码更新后的自动验收发布（request_auto_release 自己核对
@@ -851,6 +865,42 @@ class Workbench:
         self.db.put('platform_risk_suspect',key,{'id':key,'day':day_key(),'phrase':phrase,'at':time.time(),'run_id':job.get('id')})
         log('state',type='platform_risk_suspect',run_id=job.get('id'),actor='system',reason='risk_phrase_outside_notice',phrase=phrase)
 
+    def access_problem_stop(self,job,code):
+        """12-24 issue #86：BOSS 登录失效（login_required）或要求人工验证（verification_required）：与平台风险提示走同一条路，立即停下、只能管理员恢复。
+        返回 True 表示已按账号异常停下；其他原因、别的平台、从没登录成功过的环境返回 False，由调用方按原来的页面问题处理。job 为 None：环境检查等没有运行时读到的。"""
+        if code not in ACCESS_NOTICES.values() or (job_platform(job or {}) or 'boss')!='boss':return False
+        if not account_incident.ever_logged_in(self.account_execution.db):return False
+        self.platform_risk_stop(job,access_notice(code),platform='boss');return True
+
+    def hold_legacy_access_pauses(self):
+        """启动时：更新前因登录失效、要求验证暂停、原来等系统自动检查的 BOSS 任务，改为只能管理员恢复。上线前的不算次数（account_incident）。"""
+        from .selection_recovery import page_problem
+        db=self.account_execution.db;held=[]
+        for member in platform_members(self.account_execution,BOSS_ENV):
+            code=page_problem(member)
+            if member['status']!='paused' or code not in ACCESS_NOTICES.values():continue
+            if not held and not account_incident.ever_logged_in(db):return []
+            member['platform_risk']=_carry_risk(member,{'text':access_notice(code),'at':time.time(),'run_id':None,'level':'access','source':'page_pause'})[0]
+            db.put('account_task',member['id'],member);self.account_execution.set_task(member['id'],member['case_ids'],'paused',actor='system',reason='platform_risk_notice');held.append(member['id'])
+        if held:
+            account_incident.note(db,'login_required',counted=False)
+            from .logbook import log
+            log('state',type='account_incident',step='legacy_pause',platform='boss',task_ids=held,actor='system',reason='platform_risk_notice')
+        return held
+
+    def incident_round_done(self,platform,started_at):
+        """执行器一轮收件正常做完：管理员恢复之后的第一轮，这次账号异常到此结束，开始低速。"""
+        if platform!='boss':return None
+        from .account_handover import waiting_login
+        if waiting_login(self.db,platform):self.note_platform_login_ok(platform)  # 账号交接：没经过登录会话、直接在执行浏览器里登录的，做完一轮就是登录好了
+        done=account_incident.close(self.account_execution.db,started_at)
+        if not done:return None
+        from datetime import datetime
+        from .daily_report import report_timezone
+        last=datetime.fromtimestamp(done['low_speed_until']-1,report_timezone())
+        self.runner_event(None,f'BOSS 账号恢复后第一轮只读核对正常：低速运行到 {last.month}月{last.day}日 24 点，期间不首聊、收件和回复放慢，之后自动恢复正常；请人工登录 BOSS 看一遍来信，以免回复太晚')
+        return done
+
     def platform_risk_stop(self,job,notice,source='surface',platform=None):
         """11-28 第一批 D：平台风险提示（RISK_NOTICES，硬风控另见 HARD_RISK_NOTICES）出现，立即暂停本账号的任务（actor=system，reason=platform_risk_notice）。
 
@@ -859,15 +909,19 @@ class Workbench:
         同一次运行重复命中只处理一次；运行记录上的 platform_risk_notice 让本次运行之后的安全点和页面动作都直接停下。
         source：surface＝当场看到，flash＝一闪提示记录器取出。job 为 None（管理员登录会话、诊断读到的）时停 platform（不给按 BOSS）上运行中的账号执行器；没有就只记下。"""
         from .logbook import log
-        from .selection_recovery import page_blocked,page_problem
         # 11-28 外挂警告加固 B：记下级别（hard：反自动化类警告，恢复后当天和次日都不首聊；general：只停恢复当天）。
-        level=risk_level(notice);hard=level=='hard'
+        level=risk_level(notice);hard=level=='hard';access=level=='access'
         # 11-29 猎聘第 2 批 Task 3：没有运行（登录／打开浏览器会话、诊断）时只找读到提示的那个平台的执行器，不再取任意平台的；调用方不给平台按 BOSS。
         if job is None:job=max((j for j in self.jobs.values() if j.get('account_runner') and j.get('status')=='running' and job_platform(j)==(platform or 'boss')),key=lambda j:j.get('created',0),default=None)
         db=self.account_execution.db
         # 11-29 猎聘第 2 批：冷静期、暂停只管本平台；平台取自运行，没有运行时取调用方给的平台，都没有按 BOSS。
         platform=job_platform(job or {}) or platform or 'boss';env=adapter_for(platform).environment_id
         def members():return platform_members(self.account_execution,env)
+        incident=None
+        if platform=='boss':
+            # 12-24 issue #86：BOSS 的登录失效、要求验证、一般风险提示记成一次账号异常（没结束之前是同一次），首聊级别当场退回第 1 级；反自动化警告不算次数。
+            incident=account_incident.note(db,ACCESS_NOTICES.get(notice,'platform_risk'),counted=not hard)
+            if incident['fresh']:Workbench.reset_outreach_level_for_risk(self,platform,job)
         if hard:
             # 11-28 警告后降强度 Fix round 1：任何一次硬风控都刷新账号级冷静期（任务全部停止、或已因风险提示暂停时同样生效）。
             until=note_hard_risk(db,notice,platform=platform)
@@ -888,13 +942,18 @@ class Workbench:
         hold='恢复后今天和明天都不首聊，只收件和回复' if hard else '恢复后今天不再首聊，只收件和回复'
         # 11-28 警告后降强度：硬风控后冷静 3 个自然日，期间任何启动／恢复都被拒绝。
         if hard:check=platform_cooldown_text(risk_cooldown_until(record),platform)+'；冷静期满后，'+check
+        if incident and not hard:
+            hold='恢复后先只读核对一轮，再低速运行到次日 24 点：期间不首聊、回复变慢，请每天人工登录 BOSS 看一遍来信'
+            cooling=cooldown_end(db)
+            if cooling:check=platform_cooldown_text(cooling,platform)+'；期满后，'+check
+        what=f'平台出现风险提示（{notice}，属于{kind}）'
+        if access:
+            what=f'BOSS 账号异常：{notice}（第 {incident["count"]} 次）'
+            check=check.replace('请管理员在执行浏览器查看账号状态','请管理员在执行浏览器登录 BOSS、查看账号状态和平台通知')
         if job is not None:job.update(platform_risk_notice=record,restart_blocked=True)
         paused=[]
         for member in members():
-            last=(member.get('history') or [{}])[-1]
-            # 11-28 二批终审：等代码更新后自动发布的任务（release_waiting）也算等系统拉起，否则发布后会被系统恢复。
-            waiting=member['status']=='paused' and last.get('actor')=='system' and (not restart_blocked(last.get('reason')) or page_blocked(member) or page_problem(member) or release_waiting(member) or last.get('reason')=='service_restart')
-            if member['status']!='running' and not waiting:continue
+            if member['status']!='running' and not awaiting_system(member):continue
             member['platform_risk']=_carry_risk(member,record)[0]
             if member.get('auto_restart'):member['auto_restart']={**member['auto_restart'],'next_at':None}
             db.put('account_task',member['id'],member)
@@ -917,14 +976,14 @@ class Workbench:
             if not recorded and job is None:return record
             log('state',type='platform_risk_notice',step='recorded',run_id=record['run_id'],task_ids=recorded,actor='system',reason='platform_risk_notice',notice=notice,level=level,source=source)
             if job is None:return record
-            self.event(job,'step',f'平台出现风险提示（{notice}，属于{kind}），当时没有在运行的任务：系统已记下这次提示并停止本次浏览器操作，任务保持原状态、不会自动恢复；'
+            self.event(job,'step',f'{what}，当时没有在运行的任务：系统已记下这次提示并停止本次浏览器操作，任务保持原状态、不会自动恢复；'
                                   f'{check}后再恢复任务，{hold}')
             self.persist(job)
             return record
         log('state',type='platform_risk_notice',step='paused',run_id=record['run_id'],task_ids=paused,actor='system',reason='platform_risk_notice',notice=notice,level=level,source=source)
         if job is None:return record
-        self.event(job,'step',f'平台出现风险提示（{notice}，属于{kind}），系统已立即暂停任务并停止本次执行，不等提示消失、不自动重启；'
-                              f'{check}后手动恢复任务，{hold}')
+        self.event(job,'step',f'{what}，系统已立即暂停任务并停止本次执行，不等'+('登录或验证完成' if access else '提示消失')+'、不自动重启；'
+                              f'{check}后'+('在任务页点“继续”' if access else '手动恢复任务')+f'，{hold}')
         self.persist(job)
         return record
 
@@ -1187,8 +1246,10 @@ class Workbench:
                         member=next((m for m in self.account_execution.members() if m['id']==task_id),None)
                         last=((member or {}).get('history') or [{}])[-1];asked=vars(self).get('auto_release_admin',{}).get(task_id)
                         # 管理员点继续触发的：点之后任务状态没再变过、也不是风险提示暂停，就恢复；系统触发的只恢复因 release_changed 暂停的。
+                        # 12-24 issue #86：BOSS 的登录失效、验证、风险提示都用 platform_risk_notice 暂停；管理员在看到它之后点的“继续”算数，验收通过就恢复。
                         # 11-28 二批终审：风险提示晚于管理员最后一次恢复（或点继续）的，一律不由这里恢复。
-                        wanted=(release_waiting(member) or bool(asked and member and member['status']!='running' and last.get('at',0)<=asked and last.get('reason')!='platform_risk_notice')) and not risk_unacknowledged(member,asked)
+                        wanted=(release_waiting(member) or bool(asked and member and member['status']!='running' and last.get('at',0)<=asked
+                                                                   and (last.get('reason')!='platform_risk_notice' or member_platform(self,task_id)=='boss' and asked>(account_incident.current(self.account_execution.db).get('last_seen_at') or 0)))) and not risk_unacknowledged(member,asked)
                         resumed=[]
                         if wanted:
                             await self.start_account_task(task_id,actor='system',reason=AUTO_RELEASE_REASON);resumed.append(task_id)
@@ -1359,19 +1420,22 @@ class Workbench:
         暂停期间的只读检查由这里做（有执行器在运行时由它在安全点做，autopilot.heal_paused_tasks_safely）。
         只在没有任何进行中的任务、执行浏览器还开着时检查；规则、上限与执行器里完全相同（autopilot.recheck_page_problem_pauses）。"""
         from . import autopilot
-        from .selection_recovery import recheckable_problem  # 只能管理员恢复的（看不懂的弹窗）不查（11-29 审阅修复 A1a）
+        from .selection_recovery import blank_paused, recheckable_problem  # 只能管理员恢复的（看不懂的弹窗）不查（11-29 审阅修复 A1a）
         if not auto_restart_enabled():return None
         # 11-29 猎聘第 2 批 Task 9 修正轮 1：每个已登记平台各查各的：该平台没有进行中的运行、该平台的执行浏览器还开着时，
         # 用该平台的会话和该平台执行器的运行记录做只读检查（另一个平台的执行器在跑不挡本平台的检查）。
         result=None
         for A in registered():
             if busy_on(self,A.platform):continue
-            if not any(recheckable_problem(m) for m in platform_members(self.account_execution,A.environment_id)):continue
+            members=platform_members(self.account_execution,A.environment_id);blank=A.platform=='boss' and any(blank_paused(m) for m in members)
+            if not blank and not any(recheckable_problem(m) for m in members):continue
             session=self.session_for(A.platform)
             job=max((j for j in self.jobs.values() if j.get('account_runner') and job_platform(j)==A.platform),key=lambda j:j.get('created',0),default=None)  # 本平台会话配本平台执行器的运行记录
             if job is None or not self.browser_alive(session):continue
             # 看到平台风险提示时任务已改为风险提示暂停（待办由 attention 生成），这里只是结束这次检查。
-            try:outcome=await autopilot.recheck_page_problem_pauses(self,job,session)
+            try:
+                if blank:await autopilot.recheck_blank_pause(self,job,session)  # 12-24：页面空白暂停，约 2 小时后再看一次
+                outcome=await autopilot.recheck_page_problem_pauses(self,job,session)
             except PlatformRiskNotice:outcome=None
             if A.platform=='boss':result=outcome
         return result
@@ -1619,6 +1683,7 @@ class Workbench:
                '休息中 · 保留会话' if current and current.get('autopilot_stage')=='resting' else
                '本小时页面操作已达上限 · 整点后继续' if current and current.get('autopilot_stage')=='action_budget_hour' else
                '本小时整页跳转已达上限 · 整点后继续' if current and current.get('autopilot_stage')=='action_budget_navigate' else
+               '低速期 · 稍等再继续' if current and current.get('autopilot_stage')=='action_budget_burst' else
                '今天页面操作已达上限 · 下一个执行时段继续' if current and current.get('autopilot_stage')=='action_budget_day' else
                '发布版本已变化 · 需暂停并恢复任务' if current and current.get('autopilot_stage')=='release_changed' else
                '等待规划或策略更新' if current and current.get('autopilot_stage')=='waiting_policy' else
@@ -1954,6 +2019,7 @@ class Workbench:
         cooling=task_cooldown(self,task_id)
         if cooling:return platform_cooldown_text(cooling,member_platform(self,task_id))
         if risk_unacknowledged(next((m for m in self.account_execution.members() if m['id']==task_id),None)):return RISK_UNACKNOWLEDGED
+        if member_platform(self,task_id)=='boss' and account_incident.waiting_for_admin(self.account_execution.db):return RISK_UNACKNOWLEDGED
         try:Workbench._check_startable(self,task_id)
         except Exception as exc:
             # 只换了执行代码（release_changed）：发起自动验收发布；页面自愈下次检查时前置条件通过，再由它恢复任务。
@@ -2006,6 +2072,10 @@ class Workbench:
         # 11-28 二批终审：平台风险提示之后管理员还没恢复过的任务，系统的任何恢复入口都不启动（自动发布、页面恢复、启动交接、看护、重启恢复）。
         if actor!='admin' and risk_unacknowledged(next((m for m in self.account_execution.members() if m['id']==task_id),None),vars(self).get('auto_release_admin',{}).get(task_id)):
             raise StartBlocked(RISK_UNACKNOWLEDGED,'platform_risk_notice')
+        # 12-24 issue #86：账号异常以账号记录为准：管理员还没点过“继续”，BOSS 上的任何任务都不由系统启动（任务记录上没有这次提示的也一样）。
+        boss=member_platform(self,task_id)=='boss';incident=account_incident.current(self.account_execution.db) if boss else {}
+        admin=actor=='admin' or (vars(self).get('auto_release_admin',{}).get(task_id) or 0)>(incident.get('last_seen_at') or 0)
+        if not admin and boss and account_incident.waiting_for_admin(self.account_execution.db):raise StartBlocked(RISK_UNACKNOWLEDGED,'platform_risk_notice')
         # 11-29 审阅修复 A1a：只能管理员恢复的页面问题暂停（猎聘看不懂的弹窗），系统的任何恢复入口都不启动。
         from .selection_recovery import admin_only_pause
         if actor!='admin' and admin_only_pause(next((m for m in self.account_execution.members() if m['id']==task_id),None) or {}):
@@ -2020,6 +2090,13 @@ class Workbench:
         # 12-02 猎聘第 3b 批 Task 7（设计 6.3）：管理员恢复“风险提示之后还没恢复过”的任务时，这个平台的首聊级别退回第 1 级（只管本平台；BOSS 没有级别，不做）。
         # 放在启动检查通过之后、真正启动之前：之后启动没成功也只是更严，再次恢复时已在第 1 级，不重复记。
         lowered=Workbench.reset_outreach_level_after_risk(self,task_id) if actor=='admin' else None
+        if boss and admin:
+            # 更新前留下的、还没确认过的风险提示：同样从这次恢复开始低速，不算次数。
+            member=next((m for m in self.account_execution.members() if m['id']==task_id),None)
+            if risk_unacknowledged(member) and not incident.get('open') and member['platform_risk']['at']>(incident.get('closed_at') or 0):account_incident.note(self.account_execution.db,'platform_risk',counted=False)
+        # 异常还没结束或在低速期里：这次启动后的第一轮只读。
+        if boss and account_incident.limited(self.account_execution.db) and reason not in READONLY_RESUME_REASONS:readonly='incident_resumed'
+        else:readonly=reason if reason in READONLY_RESUME_REASONS else None
         from .agent_workspace import task_release_exempt
         if task_release_exempt(self.db,task_id):
             # 修正轮 1（R1）：只读接入平台的任务不过发布门槛；每次启动记一条。12-01 第 3a 批猎聘打开写入后不再豁免（release_exempt 自动失效）。
@@ -2033,21 +2110,23 @@ class Workbench:
         if current:
             self.inherit_selection_recovery(current,all_ids)
             current['params']['new_contacts']=True
-            if reason in READONLY_RESUME_REASONS:
+            if readonly:
                 current['restart_readonly']=list(dict.fromkeys([*(current.get('restart_readonly') or []),*ids]))
-                current['restart_readonly_reasons']={**(current.get('restart_readonly_reasons') or {}),**{cid:reason for cid in ids}}
+                current['restart_readonly_reasons']={**(current.get('restart_readonly_reasons') or {}),**{cid:readonly for cid in ids}}
                 current['restart_readonly_tried']=[cid for cid in current.get('restart_readonly_tried') or [] if cid not in ids]  # 12-10：新一次只读核对，重新算“试过没有”
             self.persist(current)
+            if boss and admin:account_incident.resumed(self.account_execution.db)  # 真正启动了才算管理员恢复过
             self.account_execution.set_task(task_id,ids,'running',actor=actor,reason=reason,**ekw)
             if lowered:Workbench.level_reset_event(self,current,platform)
             return {'id':current['id'],'environment_id':env}
         # A single owner per platform runs all of that platform's memberships, never one loop per task.
         result=await self.create({'mode':ACCOUNT_RUNNER_MODES[platform],'params':{'case_ids':all_ids,'continuous':True,'new_contacts':True}},internal=True)
+        if boss and admin:account_incident.resumed(self.account_execution.db)
         self.account_execution.set_task(task_id,ids,'running',actor=actor,reason=reason,**ekw)
         owner=self.jobs[result['id']];owner['account_runner']=True;owner['task']=runner_task(platform,'招聘账号执行器 · 统一收件与岗位调度')
         # 执行器出错后由看护自动重启、代码更新后自动发布再恢复、页面问题处理好后系统恢复（page_recovered）：
         # 这些岗位在本次运行的第一轮只读核对（autopilot.recovery_pass），不回复、不首聊，核对完才恢复正常。
-        if reason in READONLY_RESUME_REASONS:owner.update(restart_readonly=list(ids),restart_readonly_reasons={cid:reason for cid in ids})
+        if readonly:owner.update(restart_readonly=list(ids),restart_readonly_reasons={cid:readonly for cid in ids})
         # Retain recovery budgets across service/run restarts. Starting a task
         # does not prove the previously blocked page is safe or working again.
         self.inherit_selection_recovery(owner,all_ids)
@@ -2070,12 +2149,12 @@ class Workbench:
         12-02 终审：级别真的变了时，在给出的运行上写一条事件（日报归“首聊额度调整”，不需要处理），返回退回之前的级别；否则返回 None。"""
         from . import outreach_level
         if platform not in outreach_level.LEVELS:return None
-        before=outreach_level.current(self.db,platform)
-        try:outreach_level.reset(self.db,platform,'platform_risk')
+        before=outreach_level.current(self.account_execution.db,platform)
+        try:outreach_level.reset(self.account_execution.db,platform,'platform_risk')
         except ValueError:  # 与管理员的调整同时写、重算后仍写不进去：只记日志，不挡住风险提示的停止流程；之后管理员恢复时再退一次
             from .logbook import log
             log('error',type='outreach_level_bookkeeping',platform=platform,reason='reset_conflict');return None
-        if before==1 or outreach_level.current(self.db,platform)!=1:return None
+        if before==1 or outreach_level.current(self.account_execution.db,platform)!=1:return None
         if job is not None:Workbench.level_reset_event(self,job,platform)
         return before
 
@@ -2171,6 +2250,7 @@ class Workbench:
         cooling=Workbench.risk_cooldown(self) if boss else Workbench.risk_cooldown(self,platform=platform)
         if cooling:return 'platform_risk_cooldown',f'没有在 {label} 上执行：'+platform_cooldown_text(cooling,platform)
         if internal:return None
+        if boss and mode=='boss_contact' and account_incident.limited(self.account_execution.db):return 'low_speed',f'没有在 {label} 上执行：账号异常恢复后的低速期内不首聊，低速期结束后再试'
         from .task_policy import window_status_for
         window=window_status_for(platform,{'enabled':False})  # 11-30 按平台取执行时段上限
         # 12-06 管理员：岗位维护的代办运行（读职位列表、绑定、读 JD）任何时候都可以，不看执行时段；休息照旧。
@@ -2422,83 +2502,6 @@ class Workbench:
             if job['status']=='waiting':job['status']='running'
             self.persist(job)
 
-    async def access_observation(self,session):
-        # Login/QR flows can leave a login popup behind after the original tab
-        # is authenticated. Inspect only pages in this task's own context.
-        original=session.page
-        previous_obs,previous_frames=session.last_obs,session._observed_frames
-        pages=[original]+[p for p in session.context.pages if p is not original]
-        fallback=None
-        selected=False
-        try:
-            access=adapter_of(session).access  # 登录、验证、风险判断走会话自己平台的适配
-            for page in pages:
-                if page.is_closed() or not access.is_url(page.url): continue
-                session.page=page
-                try:
-                    obs=await BrowserSession.observe(session,False,text_limit=5000)
-                except Exception:
-                    continue  # Another tab can still contain the valid session.
-                if access.access_ready(obs):
-                    selected=True
-                    return obs
-                if fallback is None: fallback=obs
-            if fallback is not None: return fallback
-            raise ValueError(f'未找到可核验的 {platform_label(platform_of(session))} 浏览器标签页')
-        finally:
-            if not selected:
-                session.page=original
-                session.last_obs,session._observed_frames=previous_obs,previous_frames
-
-    async def check_access(self,job,session):
-        lock=self.access_locks.setdefault(job['id'],asyncio.Lock())
-        async with lock:
-            future=self.answers.get(job['id'])
-            if not future or future.done(): return False
-            obs=await asyncio.wait_for(self.access_observation(session),timeout=15)
-            access=adapter_of(session).access
-            notice=access.risk_notice(obs)
-            if notice:self.platform_risk_stop(job,notice,source=access.risk_source(obs));return False
-            return access.access_ready(obs)
-
-    async def wait_for_access(self,job,session,reason):
-        # 12-09 管理员：提示按会话所属平台写（猎聘曾显示成 BOSS）；BOSS 原文不变。
-        label=adapter_of(session).label
-        prompt=(f'请在操作浏览器完成 {label} 招聘者账号登录。平台会自动检测，核验后继续当前任务。'
-                if reason=='login' else f'{label} 需要人工完成页面校验，请在操作浏览器处理。平台核验后继续当前任务。')
-        job.update(status='waiting',error=None,access_wait={'reason':reason,'since':time.time()})
-        interaction={'id':uuid.uuid4().hex,'kind':'browser_access','reason':reason,'prompt':prompt,'label':label}
-        job['interaction']=interaction
-        future=self.loop.create_future()
-        self.answers[job['id']]=future
-        self.access_sessions[job['id']]=session
-        self.event(job,'access_required',f'等待 {label} 登录' if reason=='login' else '等待平台人工校验')
-        try:
-            while not future.done():
-                await asyncio.wait({future},timeout=3)
-                if future.done(): break
-                try:
-                    ready=await self.check_access(job,session)
-                except Exception:
-                    if not self.browser_alive(session):
-                        job['failure_kind']='browser_login'
-                        raise ValueError('操作浏览器已关闭，请恢复任务后重新登录')
-                    continue  # Navigation during login is transient; keep waiting.
-                if job.get('platform_risk_notice'):raise PlatformRiskNotice(job['platform_risk_notice']['text'])
-                if ready and not future.done(): future.set_result(True)
-            await future
-            self.event(job,'access_restored','已在本机核验招聘者页面，继续当前任务')
-            self.note_platform_login_ok(adapter_of(session).platform)  # 12-12 账号交接：新账号登录检查通过 → done
-        finally:
-            self.answers.pop(job['id'],None)
-            self.access_sessions.pop(job['id'],None)
-            self.access_locks.pop(job['id'],None)
-            job.pop('access_wait',None)
-            job['interaction']=None
-            if not future.done(): future.cancel()
-            if job['status']=='waiting': job['status']='running'
-            self.persist(job)
-
     async def execute(self, job, recipe):
         try:
             async with self.execution_slots.hold(job_platform(job)):
@@ -2660,15 +2663,18 @@ class Workbench:
         except PlatformRiskNotice as exc:
             # 平台风险提示：任务已暂停（多数在 observe 里已经停下），本次运行到此结束；不排自动重启，待办由 attention 按暂停原因生成。
             self.platform_risk_stop(job,exc.notice)
-            job.update(status='failed',error='平台出现风险提示（'+exc.notice+'），任务已暂停，等待管理员处理后手动恢复')
+            job.update(status='failed',error=_risk_stop_error(exc.notice))
         except Exception as exc:
+            # 12-24 issue #86：页面适配、代办先报出“登录失效／要求验证”的，与 observe 看到时同样按账号异常停下（管理员自己的登录、打开浏览器会话除外）。
+            code=classify(exc)[1] if platform=='boss' and job.get('mode') not in ('login','browser_open') else None
+            stopped_access=code in ACCESS_NOTICES.values() and self.access_problem_stop(job,code)
             job["status"] = "failed"
             job['error_trace'] = _exception_frames(exc)
             from .logbook import exception as log_exception
             log_exception('error',exc,run_id=job['id'],mode=job.get('mode'),stage=job.get('autopilot_stage'),
                           case_id=job.get('active_case_id'),account_runner=bool(job.get('account_runner')))
             stopped=[]
-            if job.get('account_runner'):
+            if job.get('account_runner') and not stopped_access:
                 # 登录、验证、草稿、授权或凭据类问题重启解决不了：标在运行记录上，待办据此生成；其余由看护有上限地自动重启。
                 job['restart_blocked']=error_needs_admin(exc)
                 level,code=classify(exc)  # 11-28 第三批 E：带类型的错误把类型记在运行记录上，attention 按类型决定是否生成“任务异常”待办
@@ -2686,7 +2692,7 @@ class Workbench:
                         if problem:
                             item['page_pause']={'reason':problem,'at':item['history'][-1]['at'],'run_id':job['id']};self.account_execution.db.put('account_task',item['id'],item)
             message = ("CloakBrowser 授权未通过，请检查容器许可证配置与网络连接。"
-                       if type(exc).__name__ == "CloakBrowserLicenseError" else f"{type(exc).__name__}: {str(exc)[:1200]}")
+                       if type(exc).__name__ == "CloakBrowserLicenseError" else _risk_stop_error(access_notice(code)) if stopped_access else f"{type(exc).__name__}: {str(exc)[:1200]}")
             self.event(job, "error", message)
             job["error"] = job["events"][-1]["message"]
             # 12-04：浏览器在空闲时断开（browser_closed_idle）没有进行中的操作，重启后不跑只读核对轮。
@@ -2808,17 +2814,6 @@ class Workbench:
             self.gates[jid]=asyncio.Event();self.gates[jid].set()
             self.event(job,'recovery','保留原运行记录，恢复登录前的只读探索')
             self.tasks[jid]=asyncio.create_task(self.execute(job,None))
-        elif action == 'check_access':
-            interaction=job.get('interaction')
-            future=self.answers.get(jid)
-            session=self.access_sessions.get(jid)
-            if (not interaction or interaction['kind']!='browser_access'
-                    or interaction['id']!=body.get('interaction_id') or not session
-                    or not future or future.done()): raise ValueError('登录等待已更新，请刷新页面')
-            ready=await self.check_access(job,session)
-            if future.done() or job.get('interaction') is not interaction: return {'ok':True}
-            if not ready: raise ValueError('尚未核验到已登录的招聘者页面，请在操作浏览器完成登录或校验')
-            future.set_result(True)
         elif action in ('takeover','release'):
             if not job.get('account_runner'):raise ValueError('该任务不是账号执行器')
             if action=='takeover':
@@ -2854,10 +2849,6 @@ class Workbench:
             interaction, future = job.get("interaction"), self.answers.get(jid)
             if not interaction or interaction["id"] != body.get("interaction_id") or not future or future.done():
                 raise ValueError("该请求已处理，请刷新页面")
-            if interaction["kind"]=="browser_access":
-                # Old open tabs submit the former reply form. Treat it as a
-                # request for the SAME real browser check; ignore reply text.
-                return await self.action(jid,{'action':'check_access','interaction_id':interaction['id']})
             value = body.get("value")
             if interaction["kind"] == "confirm" and type(value) is not bool:
                 raise ValueError("请确认或拒绝该操作")
