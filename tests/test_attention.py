@@ -1745,6 +1745,9 @@ def test_blocked_outreach_todo_says_why_issue75_12_22(tmp_path):
     run={'id':'r1','status':'running','account_runner':True,'created':2,'outreach_deferrals':{today:{'a':3}},'outreach_deferral_reasons':{today:{'a':'城市没有选上，没有搜索'}}}
     [todo]=[t for t in s.reconcile([run],[_job_case('a','数据顾问')]) if t['kind']=='job_outreach_blocked']
     assert '城市没有选上，没有搜索' in todo['detail'] and '推荐牛人' not in todo['detail']
+    run['outreach_deferral_reasons'][today]['a']='模型定搜索条件暂不可用'  # 12-24 issue #84：不是页面问题，让人去看模型网关
+    [todo]=[t for t in s.reconcile([run],[_job_case('a','数据顾问')]) if t['kind']=='job_outreach_blocked']
+    assert '最近一次：模型定搜索条件暂不可用' in todo['detail'] and '请查看模型网关是否可用' in todo['detail']
 
 
 def test_question_todo_says_the_note_is_not_an_answer_12_23():
