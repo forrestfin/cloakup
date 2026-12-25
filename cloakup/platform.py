@@ -249,6 +249,9 @@ async def boss_pages(manager):
     if lock.locked():raise ValueError('已有执行器诊断正在进行，请等待完成')
     async with lock:
         results=await page_health.check_pages(live)
+    # 12-24 issue #86：环境检查看到登录页或验证，与执行器看到一样按账号异常停下。
+    for r in results:
+        if manager.access_problem_stop(None,r.get('reason')):break
     detail=page_health.describe(results)
     # 不正常时抛出，由 preflight 记为提醒（warning）：报告写明哪一页、卡在哪一步、做了什么，但不拦任务启动。
     if not all(r.get('healthy') and not r.get('has_draft') for r in results) or len(results)<2:raise ValueError(detail)

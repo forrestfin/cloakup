@@ -50,7 +50,9 @@ PAGE_STUCK_REASONS = ('loading_stuck', 'content_missing')
 PAGE_PROBLEMS = {'draft_present': '发现输入框里有没发出去的文字', 'login_required': '登录已失效', 'verification_required': '平台要求验证',
                  'unknown_dialog': '页面上有未识别的弹窗',
                  # 12-13 Fix round 3：猎聘的找人页、简历详情标签页读不出来（只读检查不放过：读不出来不等于没问题，与沟通页读不出来时一样继续等）。
-                 'tab_unreadable': '猎聘的找人页或简历详情标签页读不出来'}
+                 'tab_unreadable': '猎聘的找人页或简历详情标签页读不出来',
+                 # 12-24 issue #86：BOSS 页面刷新 1 次后仍空白。不进约 10 分钟一次的只读检查，由 autopilot.recheck_blank_pause 约 2 小时后看一次。
+                 'page_blank': 'BOSS 页面一直空白'}
 # 停止自动重试的原因（给管理员的说明）。
 PAGE_CAPS = {'incident': '本次暂停已自动尝试 ' + str(PAGE_MAX_ATTEMPTS) + ' 次仍未恢复',
              'daily_attempts': '今天已自动尝试 ' + str(PAGE_DAILY_ATTEMPTS) + ' 次',
@@ -60,7 +62,7 @@ PAGE_CAPS = {'incident': '本次暂停已自动尝试 ' + str(PAGE_MAX_ATTEMPTS)
 def page_blocked(member):
     """任务当前是否正处于“系统因页面打不开而暂停”。"""
     last = (member.get('history') or [{}])[-1]
-    return member.get('status') == 'paused' and last.get('actor') == 'system' and last.get('reason') == PAGE_BLOCK_REASON
+    return member.get('status') == 'paused' and last.get('actor') == 'system' and last.get('reason') == PAGE_BLOCK_REASON and not blank_paused(member)
 
 
 # 11-28 第二批 B（11-27 草稿暂停 311 分钟）：因登录失效、平台验证、输入框有未发送文字而暂停的任务，管理员在执行浏览器处理好后，
@@ -88,7 +90,7 @@ def page_problem(member):
     reason = str(last.get('reason') or '')
     if reason in PROBLEM_PAUSES:return PROBLEM_PAUSES[reason]
     mark = member.get('page_pause') or {}
-    if reason.startswith('executor_error:') and mark.get('at') == last.get('at') and mark.get('reason') in PAGE_PROBLEMS:return mark['reason']
+    if (reason.startswith('executor_error:') or mark.get('reason') == 'page_blank') and mark.get('at') == last.get('at') and mark.get('reason') in PAGE_PROBLEMS:return mark['reason']
     return None
 
 
@@ -96,6 +98,11 @@ def page_problem(member):
 # 这种暂停不进暂停期间的只读检查，任何自动路径都不恢复；别的页面问题暂停在只读检查时看到过看不懂的弹窗，同一次暂停同样只能管理员恢复
 # （成员记录 page_admin_only 标的是那一次暂停的时间，管理员恢复后下一次暂停不受影响）。
 ADMIN_ONLY_PROBLEMS = ('unknown_dialog',)
+
+
+def blank_paused(member):
+    """12-24 issue #86：任务当前是否因 BOSS 页面空白（一直加载中、内容出不来）暂停。"""
+    return page_problem(member) == 'page_blank'
 
 
 def admin_only_pause(member):
@@ -107,7 +114,7 @@ def admin_only_pause(member):
 
 def recheckable_problem(member):
     """系统可在暂停期间只读检查、页面正常后自动继续的页面问题原因码；只能管理员恢复的返回 None。"""
-    return None if admin_only_pause(member) else page_problem(member)
+    return None if admin_only_pause(member) or blank_paused(member) else page_problem(member)
 
 
 def page_stuck(health, paused_at=None):
@@ -243,7 +250,11 @@ def failure(manager, job, case, exc=None, *, block_reason=None):
         else:
             record.update(status='deferred', failures=[], chat_attempts={}, next_check_at=None,
                           reason='单条会话暂时打不开，已先放下这一条并继续其他会话；稍后只读复核')
-    if blocked and not isolatable and member:
+    # 12-24 issue #86：BOSS 登录失效、要求验证按账号异常停下（只能管理员恢复、本次运行结束），不等满 3 次，也不走“会话核验未通过”的暂停。
+    code = block_reason or (getattr(exc, 'diagnostics', None) or {}).get('reason')
+    stop = getattr(manager, 'access_problem_stop', None)
+    stopped = bool(stop and code in ('login_required', 'verification_required') and stop(job, code))
+    if blocked and not isolatable and member and not stopped:
         manager.account_execution.set_task(member['id'], member['case_ids'], 'paused',
                                            reason=f"selection_blocked:{block_reason or (record.get('diagnostics') or {}).get('reason') or 'unknown'}")
     from .logbook import log

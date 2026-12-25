@@ -1084,7 +1084,7 @@ def test_platform_risk_notice_pause_is_only_ever_lifted_by_an_admin(manager,monk
         assert _member(manager)['history'][-1]['reason']=='platform_risk_notice'
         # 待办只随真实状态解除：不能手动关闭，不另出“任务异常待处理”；管理员恢复任务后自动关闭。
         [todo]=todos('platform_risk_notice')
-        assert todo['status']=='pending' and '环境存在异常' in todo['detail'] and '今天不再首聊' in todo['detail'] and todo['task_id']=='task'
+        assert todo['status']=='pending' and '环境存在异常' in todo['detail'] and '低速运行到次日 24 点：不首聊' in todo['detail'] and todo['task_id']=='task'  # 12-24 issue #86：BOSS 恢复后低速两天
         assert not [t for t in todos('execution') if t['status']=='pending']
         with pytest.raises(ValueError):manager.attention.update(todo['id'],{'status':'resolved','note':'x'})
         manager.account_execution.set_task('task',[c['id']],'running',actor='admin',reason='start_or_resume')
@@ -1155,7 +1155,7 @@ def test_risk_notice_seen_while_no_task_runs_is_recorded_with_a_todo_and_a_day_h
     assert '没有在运行的任务' in message and dr._classify({'kind':'step','message':message})==('platform_risk','manual')
     def todos():return [t for t in manager.attention.reconcile(list(manager.jobs.values()),manager.cases.list()) if t['kind']=='platform_risk_notice']
     [todo]=todos()
-    assert todo['status']=='pending' and todo['task_id']=='a' and '操作过于频繁' in todo['detail'] and '今天不再首聊' in todo['detail'] and todo['manual_close'] is False
+    assert todo['status']=='pending' and todo['task_id']=='a' and '操作过于频繁' in todo['detail'] and '低速运行到次日 24 点：不首聊' in todo['detail'] and todo['manual_close'] is False
     manager.account_execution.set_task('a',['case-a'],'running',actor='admin',reason='start_or_resume')
     assert risk_notice_holds_outreach(_member_by(manager,'a'))
     assert todos()[0]['status']=='resolved'
@@ -1260,7 +1260,7 @@ def test_general_risk_notice_keeps_its_level_and_todo_text(manager,monkeypatch):
     manager.platform_risk_stop(job,'操作过于频繁')
     assert _member(manager)['platform_risk']['level']=='general' and '反自动化' not in job['events'][-1]['message']
     [todo]=[t for t in manager.attention.reconcile(list(manager.jobs.values()),manager.cases.list()) if t['kind']=='platform_risk_notice']
-    assert '反自动化' not in todo['detail'] and '今天不再首聊' in todo['detail']
+    assert '反自动化' not in todo['detail'] and '低速运行到次日 24 点：不首聊' in todo['detail']
     job['status']='failed'
 
 
@@ -1858,18 +1858,11 @@ def test_boss_login_session_flash_does_not_stop_a_newer_liepin_runner(manager, l
     boss['status']=lp['status']='failed'
 
 
-def test_new_tab_note_and_chat_url_memory_are_per_platform(manager, monkeypatch, liepin_adapter):
-    from cloakup.browser import BrowserSession
-    async def nav(self,url):return url
-    monkeypatch.setattr(BrowserSession,'navigate',nav)
+def test_new_tab_note_is_per_platform(manager, monkeypatch, liepin_adapter):
     lp=web.WebSession(manager,{'mode':'login','params':{'platform':'liepin'}});lp._notes=[]
     boss=web.WebSession(manager,{'mode':'login','params':{}});boss._notes=[]
     lp._on_new_page(object());boss._on_new_page(object())
     assert lp._notes[-1].startswith('猎聘 打开了新标签页') and boss._notes[-1].startswith('BOSS 打开了新标签页，保留当前沟通页')
-    asyncio.run(lp.navigate('https://h.liepin.com/web/chat/x'))
-    assert not hasattr(lp,'_requested_boss_url')
-    asyncio.run(boss.navigate('https://www.zhipin.com/web/chat/index'))
-    assert boss._requested_boss_url=='https://www.zhipin.com/web/chat/index'
 
 
 # ---- 11-29 猎聘第 2 批 Task 4：只读平台的写入硬闸。 ----

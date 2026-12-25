@@ -76,12 +76,17 @@
 
 | 做法 | 说明 | 位置 | 状态 |
 |---|---|---|---|
-| 一般风险提示即停 | “操作过于频繁”“环境存在异常”“账号存在异常”：立即暂停、生成待办，只能管理员恢复，恢复当天不首聊 | `access.RISK_NOTICES` | 已上线 |
+| 一般风险提示即停 | “操作过于频繁”“环境存在异常”“账号存在异常”、BOSS 的“异常访问行为”（12-24）：立即暂停、生成待办，只能管理员恢复，恢复当天不首聊；BOSS 见下一行 | `access.RISK_NOTICES` | 已上线 |
+| BOSS 登录失效、要求验证、一般风险提示算一次“账号异常” | 12-24（issue #86）：看到就停、结束本次运行，任何自动路径都不恢复；管理员点“继续”且第一轮只读核对做完才算结束。首聊级别当场退回第 1 级；7×24 小时内再出现一次，停到第 3 天 24 点 | `account_incident.py`、`Workbench.platform_risk_stop` | 待合入 |
+| BOSS 恢复后低速运行 | 到次日 24 点：不首聊；页面操作每小时 20、每天 100；整页跳转每小时 4；沟通列表往下滚每小时 5 屏；10 分钟内满 10 次就不开下一个会话、下一轮；与原有上限取更严的。现场：恢复 11 分钟约 61 次操作后又被拦 | `account_incident.LOW_*`、`account_execution.action_limits` | 待合入 |
+| BOSS 页面空白只刷新 1 次 | 一直加载中、内容出不来：刷新 1 次（每天合计最多 3 次），仍空白就暂停任务、约 2 小时后再看一次，每天最多这样自动恢复 1 次；不再重开标签页、从菜单进入、请顾问 | `page_health._heal_blank`、`autopilot.recheck_blank_pause` | 待合入 |
+| 人工停机后不自动恢复 | Windows 用 `data\launcher\stop` 停下的，再启动后任务保持暂停，等管理员点“继续” | `Workbench.hold_after_manual_stop` | 待合入 |
+| 执行浏览器不自己换版本 | `CLOAKBROWSER_AUTO_UPDATE` 默认 `false`，由管理员安排更新；每次启动记版本 | `scripts/windows_run.py`、`compose.yaml`、日志 `browser_started` | 待合入 |
 | 硬风控即停并冷静 | “外挂”“第三方工具”“违规”“封禁”等：冷静 3 个自然日，期间任何启动都拒绝；恢复后当天和次日不首聊 | `access.HARD_RISK_NOTICES`、`HARD_RISK_COOLDOWN_DAYS` | 已上线 |
 | 一闪而过的提示也记下 | 隔离环境里的只读记录器，不改页面 | `access.RISK_RECORDER` | 已上线（只挂在 BOSS 页面） |
 | 风险后额度退回第 1 级 | 最早由之后第一个完整的干净工作日再升级 | `outreach_level.reset` | 已上线 |
 | 回执不明多就降级 | 连续两天超过 1 条退一级 | `autopilot.evaluate_outreach_level` | 已上线 |
-| 登录失效、验证码、未发送草稿就暂停 | 系统不替人登录、不填验证码、不清草稿 | `autopilot` | 已上线 |
+| 登录失效、验证码、未发送草稿就暂停 | 系统不替人登录、不填验证码、不清草稿；草稿和猎聘的登录、验证处理好后自动继续，BOSS 的登录、验证只能管理员恢复 | `autopilot` | 已上线 |
 | 看不懂的弹窗不点 | 停下等人 | `autopilot.UNKNOWN_DIALOG_STOPPED` | 已上线 |
 
 ## 六、浏览器与操作方式

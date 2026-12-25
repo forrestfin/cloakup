@@ -57,24 +57,26 @@ def test_inject_rejects_unknown_names():
 
 
 # 11-28 诊断：选择器搬进登记表后，页面脚本逐字不变（搬之前的哈希）。以后有意改登记写法时，同时更新这里。
+# 12-24 issue #90：requests.dialog 加上求简历确认小框（.exchange-tooltip），boss_requests.INSPECT_JS 的哈希随之更新。
 # 11-28：RISK_NOTICE_JS、RECOVERY_GUARD_JS、HEALTH_JS 内嵌风险词名单，名单加入硬风控提示后这三项的哈希随之更新（选择器写法未变）。
 # 11-28 外挂警告加固 A：RISK_NOTICE_JS 内嵌只读的一闪提示记录器并优先报硬风控词，这三项的哈希再次更新（选择器写法未变）。
 # 11-28 外挂警告加固 Fix round 1：记录器移到单独的 risk_flash（RISK_FLASH_JS），RISK_NOTICE_JS 改为多个命中时报硬风控，三项哈希再次更新（选择器写法未变）。
 # 11-28 外挂警告加固 Fix round 2：记录器先用 textContent 快速过滤，内嵌它的 RECOVERY_GUARD_JS、HEALTH_JS 哈希更新（选择器写法未变）。
 # 12-20：greeting_policy.READ_ROWS 每行另带 control_shapes（行附近控件的标签、类名、尺寸，只读诊断），哈希更新（选择器写法未变）。
 # 12-23：READ_ROWS 认新版编辑图标 .iboss-edit，并在行外、仍只属于本岗位的范围里找（beside），哈希更新。
+# 12-24 issue #86：风险词加“异常访问行为”、验证文字加两句，RISK_NOTICE_JS、RECOVERY_GUARD_JS、HEALTH_JS 哈希更新（去掉新词后与原来逐字相同）。
 ORIGINAL = {
  ('boss_chat','ROWS_JS'):'ff8f63bd277171e0',('boss_chat','IDENTITY_READER_JS'):'be4758d0b65a1fa1',('boss_chat','IDENTITY_JS'):'bb99d7217b7c20e7',
- ('boss_chat','MESSAGE_STATUS_JS'):'a43f3eb870170806',('boss_chat','SNAPSHOT_JS'):'ab839ae10977b241',('boss_chat','RECOVERY_GUARD_JS'):'9ccdb8d73a3d8fa9',
+ ('boss_chat','MESSAGE_STATUS_JS'):'a43f3eb870170806',('boss_chat','SNAPSHOT_JS'):'ab839ae10977b241',('boss_chat','RECOVERY_GUARD_JS'):'b3144143619b08f8',
  ('boss_chat','LIST_SCROLL_JS'):'b9d0611dc22fda6e',('boss_chat','FILTER_PROBE_JS'):'d601116b5d5d45f1',
- ('page_health','HEALTH_JS'):'8388895756c23676',('page_health','MENU_JS'):'58ece9b84844df81',('page_health','MENU_SKIP'):'b423b1e3183fe517',('page_health','MENU_DIALOGS'):'0090a96f614bd091',
- ('access','CANDIDATE_AREAS'):'d9af40ac2a3699ad',('access','RISK_AREAS'):'45d3cb085df211d6',('access','RISK_SKIP'):'f446565cf37d8df0',('access','RISK_NOTICE_JS'):'daf3f9404a3ee2e4',
+ ('page_health','HEALTH_JS'):'a1ba1a53c2a9a01e',('page_health','MENU_JS'):'58ece9b84844df81',('page_health','MENU_SKIP'):'b423b1e3183fe517',('page_health','MENU_DIALOGS'):'0090a96f614bd091',
+ ('access','CANDIDATE_AREAS'):'d9af40ac2a3699ad',('access','RISK_AREAS'):'45d3cb085df211d6',('access','RISK_SKIP'):'f446565cf37d8df0',('access','RISK_NOTICE_JS'):'dd910f4ff15e2e68',
  ('boss_recommend','SWITCH_LABEL'):'d1b319ea3e017571',('boss_recommend','CARD_IDS'):'1d766d5e1edf3a75',('boss_recommend','CARDS_JS'):'2000a19e436fedf4',
  ('boss_recommend','FILTER_ACTIVE_JS'):'bb78e9b661adb8fc',('boss_recommend','GREETING_ENABLED_JS'):'25aed89d82622da3',('boss_recommend','GREETING_ROWS_JS'):'a35410ad9213f870',
  ('boss_contact','GREETING_ENABLED_JS'):'25aed89d82622da3',('boss_contact','GREETING_RADIO_JS'):'b56c6d9dbfea2889',
  ('greeting_policy','READ_ROWS'):'d8d4fc788ea19af4',('greeting_policy','GREETING_ENABLED_JS'):'25aed89d82622da3',('greeting_policy','SELECTED_JOB_JS'):'a3efeda85fa58e77',('greeting_policy','GREETING_READY_JS'):'20824e24540f0035',
  ('boss_contact_consent','INSPECT_JS'):'17e796a4b06cfa8d',('resume_archive','PREVIEW_DOWNLOAD_JS'):'77f390f8ce1ea49d',('resume_capture','RESUME_TEXT_JS'):'0b5d7c7349747891',('workbench','MENU_PROBE_JS'):'2782fb8f1fba8070',
- ('boss_jobs','OPTIONS_JS'):'70bea803968713e7',('boss_jobs','ROWS_JS'):'d6e5d6cc2fb6a900',('boss_resume','CONTROLS_JS'):'a6a5a14d515b9430',('boss_requests','INSPECT_JS'):'464c7ede8fb30f89',
+ ('boss_jobs','OPTIONS_JS'):'70bea803968713e7',('boss_jobs','ROWS_JS'):'d6e5d6cc2fb6a900',('boss_resume','CONTROLS_JS'):'a6a5a14d515b9430',('boss_requests','INSPECT_JS'):'ff706f9a57bc416c',
 }
 
 

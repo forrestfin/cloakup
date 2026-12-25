@@ -270,6 +270,48 @@ async def test_recovery_does_not_reload_draft_login_or_risk(override,reason,monk
  assert calls==['guard']*reads
 
 
+VERIFY_URL='https://www.zhipin.com/web/user/safe/verify'
+
+
+@pytest.mark.parametrize('url',[VERIFY_URL,'https://www.zhipin.com/web/passport/zp/verify.html','https://www.zhipin.com/web/common/security-check.html'])
+async def test_recovery_on_the_access_verification_page_stops_for_risk_12_24(url):
+ # 12-24 BOSS 现场（issue #86）：沟通页被换成“账号可能存在异常访问行为，请完成以下验证”，只看地址判成登录失效／页面变化，之后又自动恢复。
+ from cloakup.access import PlatformRiskNotice
+ from cloakup import autopilot as ap
+ state={**EMPTY_EDITOR,'editor_count':0,'chat_rows':0,'challenge':True,'risk_notice':'异常访问行为'}
+ for check in (bc.recover_chat_selection,ap._chat_guard):
+  session,calls=recovery_session([state],url=url)
+  stops=[]
+  def stop(job,notice,_stops=stops,**kw):_stops.append(notice)
+  session.job={'id':'run'};session.manager=NS(platform_risk_stop=stop)
+  with pytest.raises(PlatformRiskNotice):await check(session)
+  assert stops==['异常访问行为'] and calls==['guard']
+
+
+@pytest.mark.parametrize('override,reason',[({'challenge':True},'verification_required'),({'login':True,'challenge':True},'login_required'),({},'login_required')])
+async def test_recovery_tells_a_plain_verification_from_a_login_page_12_24(override,reason):
+ from cloakup import autopilot as ap
+ state={**EMPTY_EDITOR,'editor_count':0,'chat_rows':0,**override}
+ session,calls=recovery_session([state],url=VERIFY_URL)
+ assert (await bc.recover_chat_selection(session))['reason']==reason and calls==['guard']
+ session,calls=recovery_session([state],url=VERIFY_URL)
+ assert await ap._chat_guard(session)==reason
+
+
+async def test_unreadable_page_outside_chat_keeps_the_old_reason_12_24():
+ from cloakup import autopilot as ap
+ async def broken(expr):raise RuntimeError('context destroyed')
+ for url,recover,guard in ((VERIFY_URL,'login_required','login_required'),('https://www.zhipin.com/web/chat/recommend','page_missing','page_changed')):
+  session=NS(page=NS(url=url,_stealth_world=NS(evaluate=broken)))
+  assert (await bc.recover_chat_selection(session))['reason']==recover and await ap._chat_guard(session)==guard
+
+
+def test_boss_checks_know_the_12_24_verification_wording():
+ from cloakup import boss_selectors,page_health
+ for js in (bc.RECOVERY_GUARD_JS,page_health.HEALTH_JS,boss_selectors.DRIFT_JS):
+  assert '请完成以下验证' in js and '点击按钮进行验证' in js and '__CHALLENGE__' not in js
+
+
 async def test_recovery_waits_for_a_freshly_started_page_to_render(monkeypatch):
  # 15:09、15:27、15:44：重建后第一次恢复时编辑器和列表都还是 0，被直接判成无法核验而暂停。
  pauses=[]
@@ -336,7 +378,7 @@ async def test_blank_detail_is_clicked_again_until_it_opens(monkeypatch):
 async def test_recovery_does_not_navigate_away_from_login():
  session,calls=recovery_session([],url='https://www.zhipin.com/web/user/')
  assert (await bc.recover_chat_selection(session))['reason']=='login_required'
- assert not calls
+ assert calls==['guard']  # 12-24：只读看一次是登录页还是验证页，不跳转
 
 
 async def test_already_verified_conversation_does_not_click(monkeypatch):
@@ -734,7 +776,7 @@ async def test_each_programmatic_list_scroll_step_spends_the_page_budget(monkeyp
  async def scroll(mode):scrolled.append(mode);return {'end':False}
  async def found():return next(seen)
  assert await bc._reveal(scroll,found,session)==(True,False)
- assert spent==['scroll']*3 and len(scrolled)==3
+ assert spent==['scroll','scroll_down','scroll_down'] and len(scrolled)==3  # 12-24：往下滚单独记类型，低速期按它限制
  class Exhausted(SourcingError):pass
  def refuse(kind,**kw):raise Exhausted('本小时页面操作已达上限')
  scrolled.clear()
@@ -934,7 +976,7 @@ async def test_each_reveal_step_goes_through_pacing_and_stops_at_20(monkeypatch)
  async def scroll(mode):return {'end':False}
  async def never():return False
  assert await bc._reveal(scroll,never,session)==(False,False)
- assert spent==['scroll']*20 and paced==['scroll','mark']*20
+ assert spent==['scroll']+['scroll_down']*19 and paced==['scroll','mark']*20
  assert .3 not in sleeps and all(s<=1.0 for s in sleeps)
 
 

@@ -286,3 +286,47 @@ def test_export_writes_only_non_empty_keys_and_prints_names(tmp_path, monkeypatc
     if os.name == 'posix':assert target.stat().st_mode & 0o777 == 0o600
     out = capsys.readouterr();printed = out.out + out.err
     assert 'ANTHROPIC_API_KEY' in printed and 'secret-value' not in printed and 'deepseek' not in printed
+
+
+# ---- 12-24 issue #86：人工停机后不自动恢复任务；更新脚本的停止照旧自动恢复 ----
+
+@pytest.mark.parametrize('content,manual', [('', True), ('stop', True), ('update', False)])
+def test_12_24_stop_file_tells_a_manual_stop_from_an_update(tmp_path, monkeypatch, content, manual):
+    folder = tmp_path / 'data' / 'launcher'; folder.mkdir(parents=True); (folder / 'stop').write_text(content)
+    run = launcher()['run']; monkeypatch.setitem(run.__globals__, 'stop_child', lambda proc, **kw:None)
+    assert run(tmp_path, env={}, spawn=lambda args, **kw:Child(), sleep=lambda s:None, now=Clock()) == 0
+    assert (folder / 'manual_stop.json').exists() is manual and not (folder / 'stop').exists()
+
+
+@pytest.mark.parametrize('content,manual', [('', True), ('update', False)])
+def test_stop_request_left_behind_counts_the_same_at_the_next_start(tmp_path, monkeypatch, content, manual):
+    # 停工作台途中启动器被强行结束、或启动器没在运行时写的 stop：下次启动照样算人工停机，但不会一启动就退出。
+    folder = tmp_path / 'data' / 'launcher'; folder.mkdir(parents=True); (folder / 'stop').write_text(content)
+    main = launcher()['main']
+    for name, value in {'REPO': tmp_path, 'run': lambda root:0}.items():monkeypatch.setitem(main.__globals__, name, value)
+    monkeypatch.setattr(main.__globals__['logbook'], 'configure', lambda root:None)
+    assert main() == 0 and (folder / 'manual_stop.json').exists() is manual and not (folder / 'stop').exists()
+
+
+def test_update_marks_its_own_stop_but_never_hides_a_manual_one(tmp_path):
+    ns = update_script()
+    for before, expected in ((None, 'update'), ('', '')):
+        folder = launcher_alive(tmp_path); stop = folder / 'stop'; seen = []
+        if before is not None:stop.write_text(before)
+        def sleep(s, stop=stop, folder=folder, seen=seen):
+            if stop.exists():seen.append(stop.read_text())
+            stop.unlink(missing_ok=True); (folder / 'running').unlink(missing_ok=True)
+        assert ns['update'](tmp_path, call=lambda args, **kw:0, sleep=sleep, now=Clock(step=1), python='py') == 0
+        assert seen == [expected]
+
+
+@pytest.mark.parametrize('runtime,outer,expected', [('', None, 'false'), ('CLOAKBROWSER_AUTO_UPDATE=true\n', None, 'true'), ('', 'true', None)])
+def test_browser_does_not_update_itself_unless_the_admin_says_so(tmp_path, monkeypatch, runtime, outer, expected):
+    write_runtime(tmp_path, runtime=runtime, lark='')
+    monkeypatch.delenv('CLOAKBROWSER_AUTO_UPDATE', raising=False)
+    if outer:monkeypatch.setenv('CLOAKBROWSER_AUTO_UPDATE', outer)
+    assert launcher()['load_env'](tmp_path).get('CLOAKBROWSER_AUTO_UPDATE') == expected
+
+
+def test_docker_does_not_update_the_browser_by_default():
+    assert "CLOAKBROWSER_AUTO_UPDATE: '${CLOAKBROWSER_AUTO_UPDATE:-false}'" in (SCRIPTS.parent / 'compose.yaml').read_text(encoding='utf-8')

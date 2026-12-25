@@ -572,6 +572,19 @@ async def test_admin_resume_hitting_release_changed_starts_the_flow_and_resumes_
     assert calls['starts']==[(t['id'],'system','auto_release_after_code_change')]
 
 
+@pytest.mark.parametrize('later',[False,True])
+async def test_12_24_continue_after_a_boss_incident_and_a_code_update_really_resumes(setup,monkeypatch,later):
+    # issue #86：登录失效用 platform_risk_notice 暂停；更新代码后点“继续”，提示说几分钟后自动恢复，原来发布完却不恢复。点了之后又看到异常的不恢复。
+    from cloakup import account_incident
+    from cloakup.agent_workspace import StartBlocked
+    lab,m,t,c,calls=_auto_release(setup,monkeypatch,actor='system',reason='platform_risk_notice')
+    account_incident.note(m.account_execution.db,'login_required')
+    with pytest.raises(StartBlocked,match='不需要再点'):await m.account_task_action(t['id'],{'action':'resume'})
+    if later:account_incident.note(m.account_execution.db,'login_required')
+    await m.auto_release_flows[t['id']]
+    assert calls['starts']==([] if later else [(t['id'],'system','auto_release_after_code_change')])
+
+
 async def test_page_heal_precondition_triggers_the_flow(setup,monkeypatch):
     # 11-28：页面自愈恢复前查到 release_changed：发起自动验收发布（页面自愈下次检查再恢复任务）
     lab,m,t,c,calls=_auto_release(setup,monkeypatch,reason='selection_blocked:page')
@@ -752,7 +765,7 @@ def fake_change(filename,monkeypatch):
 
 def test_boss_runtime_files_are_old_set_plus_new(platform_signatures):
     aw=platform_signatures[0]
-    assert len(OLD_32)==32 and set(aw.runtime_files('boss'))==set(OLD_32)|{'sourcing_platform.py','boss_adapter.py','boss_access.py','contact_filter.py','outreach_level.py','inbox_catchup.py'}  # 12-22 issue #39：inbox_catchup（中断后补读）进共用签名；12-01 3a 任务 7：contact_filter 进共用签名；12-02 3b 任务 8：outreach_level（首聊额度级别，job_quota 用它算上限）进共用签名
+    assert len(OLD_32)==32 and set(aw.runtime_files('boss'))==set(OLD_32)|{'sourcing_platform.py','boss_adapter.py','boss_access.py','contact_filter.py','outreach_level.py','inbox_catchup.py','account_incident.py'}  # 12-24 issue #86：account_incident（账号异常与低速期）；12-22 issue #39：inbox_catchup（中断后补读）进共用签名；12-01 3a 任务 7：contact_filter 进共用签名；12-02 3b 任务 8：outreach_level（首聊额度级别，job_quota 用它算上限）进共用签名
     # 11-29 猎聘第 2 批 Task 9（A7，修正轮 1 R2）：猎聘签名里的 BOSS 文件是 liepin_* 导入闭包里的 boss_chat 及它导入的 boss_contact、boss_selectors。
     assert set(aw.runtime_files())==set(aw.runtime_files('boss')) and {n for n in aw.runtime_files('liepin') if n.startswith('boss_')}>={'boss_chat.py','boss_contact.py','boss_selectors.py'}
 
@@ -963,6 +976,47 @@ def test_draft_allows_job_without_anonymous_job_issue2_12_11(setup):
     assert default_fixtures(draft['bundle'])
     bad=copy.deepcopy(draft['bundle']);bad['sources'][0]['anonymous_job']={'role':'招聘顾问'}
     with pytest.raises(Exception):lab.draft(t['id'],{'draft_id':draft['id'],'expected_revision':1,'bundle':bad})
+
+
+def _without_jd(m,c):
+    """12-24 猎聘现场：从平台职位列表新建的岗位还没绑定职位、没读 JD，job.snapshot 是 None。"""
+    case=m.cases.load(c['id']);case['job']['snapshot']=None;case['anonymous_job']=None;m.cases.save(case)
+
+
+def test_draft_and_publish_allow_job_without_jd_12_24(setup):
+    # 12-24 21:38 猎聘现场：三个岗位都没读 JD，应用方案建草案时 AttributeError（None.pop），隔离验收没开始。
+    lab,m,t,c=setup;_without_jd(m,c)
+    draft=lab.draft(t['id'],{})
+    assert draft['bundle']['sources'][0]['job']['snapshot'] is None and default_fixtures(draft['bundle'])
+    lab.publish(t['id'],{'draft_id':draft['id'],'expected_revision':draft['revision'],'test_id':passing_test(lab,draft)['id']})
+    assert m.cases.load(c['id'])['job']['snapshot'] is None
+
+
+def test_draft_takes_the_jd_read_after_the_release_12_24(setup):
+    # 12-24：生效版本存的是空快照，岗位之后绑定职位读到了 JD（岗位名也可能换成职位名）：草案用岗位当前的，发布后 JD 不丢。
+    lab,m,t,c=setup;_without_jd(m,c);lab.bootstrap(t['id'])
+    m.cases.bind_job(m.cases.load(c['id']),{'title':'资深招聘顾问','requirements':'负责人才寻访。'})
+    draft=lab.draft(t['id'],{});job=draft['bundle']['sources'][0]['job']
+    assert job==m.cases.load(c['id'])['job'] and job['snapshot']['requirements']=='负责人才寻访。'
+    lab.publish(t['id'],{'draft_id':draft['id'],'expected_revision':draft['revision'],'test_id':passing_test(lab,draft)['id']})
+    assert m.cases.load(c['id'])['job']==job
+
+
+def test_draft_cannot_write_a_jd_the_job_never_read_12_24(setup):
+    # 岗位没读过 JD 时，草案里手写 JD 给出明确原因，不是程序错误。
+    lab,m,t,c=setup;_without_jd(m,c);draft=lab.draft(t['id'],{})
+    bundle=copy.deepcopy(draft['bundle']);bundle['sources'][0]['job']['snapshot']={'requirements':'手写的要求'}
+    with pytest.raises(ValueError,match='还没有读到 JD'):lab.draft(t['id'],{'draft_id':draft['id'],'expected_revision':1,'bundle':bundle})
+
+
+def test_runtime_only_change_with_job_without_jd_12_24(setup):
+    # 更新重启后的自动验收发布也要比较 JD：两边都是空快照算没变；之后读到了 JD 算变了，不自动发布。
+    from cloakup.agent_workspace import runtime_only_change
+    lab,m,t,c=setup;_without_jd(m,c);draft=lab.draft(t['id'],{})
+    lab.publish(t['id'],{'draft_id':draft['id'],'expected_revision':draft['revision'],'test_id':passing_test(lab,draft)['id']})
+    assert runtime_only_change(m,t['id']) is None
+    m.cases.bind_job(m.cases.load(c['id']),{'title':c['job']['label'],'requirements':'负责人才寻访。'})
+    assert 'JD 与生效版本不一致' in runtime_only_change(m,t['id'])
 
 
 def test_saving_a_draft_whose_base_was_published_over_rebases_it_12_12(setup):

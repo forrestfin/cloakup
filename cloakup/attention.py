@@ -78,6 +78,42 @@ RISK_NEED={'general':'请在执行浏览器查看账号状态','hard':'建议先
 RISK_HOLD={'general':'恢复后今天不再首聊，只收件和回复，明天恢复正常首聊。','hard':'恢复后今天和明天都不首聊，只收件和回复，后天恢复正常首聊。'}
 
 
+# 12-24 issue #86：BOSS 的登录失效、要求验证、一般风险提示（一次“账号异常”）恢复后低速到次日 24 点。
+INCIDENT_HOLD=('恢复后先只读核对一轮，再低速运行到次日 24 点：不首聊、收件和回复都放慢，滚动补找漏掉的来信也暂停；这期间请每天人工登录 BOSS 看一遍来信，以免回复太晚。'
+               '多个 BOSS 任务要各自点“继续”。')
+
+
+def _incident_todo(db,member,risk,idle):
+    """BOSS 登录失效、要求人工验证的待办：发生了什么、第几次、要人做什么。返回 (标题, 正文)。"""
+    from .account_incident import current
+    from .daily_report import report_timezone
+    from datetime import datetime
+    doc=current(db);at=risk.get('at') or doc.get('last_seen_at') or time.time();count=doc.get('count') or 0
+    when=datetime.fromtimestamp(at,report_timezone()).strftime('%m-%d %H:%M')
+    what='BOSS '+str(risk.get('text') or '登录失效')+'（'+when+('，第 '+str(count)+' 次账号异常' if count else '')+'）'
+    return ('BOSS 账号异常，任务已停止' if not idle else 'BOSS 账号异常（当时任务没有在运行）',
+            what+('。系统已立即暂停 BOSS 任务并结束本次执行' if not idle else '，当时这个任务没有在运行。系统已停止当时的浏览器操作，任务保持原状态')+'，不会自动恢复；可能是平台踢下线，也可能只是登录过期，系统分不出来。'
+            '需要：'+_cooldown_note(db,risk)+browser_control()+'登录 BOSS，查看账号状态和平台通知，再到任务页点“继续”；'+INCIDENT_HOLD+'任务恢复运行后此待办自动关闭。')
+
+
+def _blank_todo(db,members):
+    """12-24 issue #86：BOSS 页面空白暂停的待办正文、暂停时刻、系统下次再看的时刻（不再看时为 None）。"""
+    from .autopilot import BLANK_CAPS
+    from .page_health import NAMES,REASON_TEXT,blank_doc
+    from .daily_report import report_timezone
+    from datetime import datetime
+    doc=blank_doc(db);at=max(m['history'][-1]['at'] for m in members)
+    if doc.get('paused_at')!=at:doc={**doc,'result':'waiting','next_at':at+7200}
+    clock=lambda ts:datetime.fromtimestamp(ts,report_timezone()).strftime('%m-%d %H:%M')
+    waiting=doc.get('result') in ('waiting','checking')
+    text=('BOSS '+NAMES.get(doc.get('kind'),'页面')+(REASON_TEXT.get(doc.get('cause')) or '一直空白')+'，系统刷新后仍不正常，已于 '+clock(at)+' 暂停 BOSS 任务（收件和回复也停），没有发送任何消息。')
+    manual=browser_control()+'看一下页面和账号状态，正常后在任务页点“继续”；任务恢复运行后此待办自动关闭。'
+    if not waiting:return text+'系统不再自动检查：'+(BLANK_CAPS.get(doc.get('why')) or str(doc.get('why') or '仍不正常'))+'。需要：'+manual,at,None
+    return (text+'系统约 '+clock(doc['next_at'])+' 后、在执行时段内再看一次（最多刷新 1 次），正常就自动恢复；仍不正常会在这里写明，等您处理。'
+            +('现在恢复任务会被拒绝（'+doc['blocked']+'），处理后系统才会再看。' if doc.get('blocked') else '')
+            +'如果这期间重启过服务、执行浏览器没开着，系统不会自动检查。不想等可以'+manual),at,doc['next_at']
+
+
 def _cooldown_note(db,risk,platform='boss'):
     """11-28 警告后降强度：硬风控待办写明冷静期到哪天结束（期间任何启动／恢复都被拒绝）；一般风控没有冷静期。
     11-29 Fix round 2：冷静期按账号算（access.cooldown_end：账号级记录和各任务成员记录里最晚的一个），后来的硬风控顺延后待办跟着写新日期；
@@ -123,7 +159,7 @@ def label_platform_todos(desired,members,cases,runs,errands):
         if isinstance(item.get('detail'),str):item['detail']=item['detail'].replace('BOSS',label)
 
 
-AUTO_CLOSE_ONLY=('plan_missing','schedule_never_runs','notifications_unconfigured','notifications_rejected','launcher_halted','audit_migration_failed','platform_report_failed','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift','browser_isolation',
+AUTO_CLOSE_ONLY=('manual_stop','plan_missing','schedule_never_runs','notifications_unconfigured','notifications_rejected','launcher_halted','audit_migration_failed','platform_report_failed','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift','browser_isolation',
                  # 12-02 猎聘第 3b 批 Task 5：招呼语含联系方式的待办只随岗位话术改好关闭。fix round 1：代点待办、开聊弹窗对不上的待办可以写说明手动关闭
                  # （分别是决定不联系这一位、让下一批在页面上重新核对；执行器在安全点照此处理记录）。
                  'liepin_greeting_contact',
@@ -324,25 +360,34 @@ class AttentionStore:
                 what+'，任务保持暂停，没有发送任何消息。需要：在 Agent 工作空间查看这次验收结果，建立草案、完成隔离验收并发布；'
                 '发布后此待办自动关闭，但任务不会自动恢复，确认新账号正常后请在任务页点继续。',
                 task_id=tid,failure_code=record['result'],job_label='、'.join(filter(None,(case_labels.get(cid,'') for cid in member.get('case_ids',[])))))
-        # 平台风险提示（操作过于频繁／环境存在异常／账号存在异常）：系统已立即暂停任务，看护、自愈、重启后恢复都不会拉起，只能管理员处理。
+        # 平台风险提示（操作过于频繁／环境存在异常／账号存在异常／异常访问行为）：系统已立即暂停任务，看护、自愈、重启后恢复都不会拉起，只能管理员处理。
         # 任务恢复运行（或管理员改成其他状态）后自动解除。
         for member in members:
             last=(member.get('history') or [{}])[-1]
             if member.get('status')!='paused' or last.get('reason')!='platform_risk_notice':continue
             risk=member.get('platform_risk') or {};notice=risk.get('text') or '风险提示';level=risk_record_level(risk)
+            boss_low=level!='hard' and _env_platform(member)=='boss'
+            if level=='access':
+                title,detail=_incident_todo(self.db,member,risk,False)
+                add('platform_risk:'+member['id']+':'+str(last.get('at')),'platform_risk_notice',title,detail,
+                    task_id=member['id'],notice=notice,level=level,job_label='、'.join(filter(None,(case_labels.get(cid,'') for cid in member.get('case_ids',[])))));continue
             add('platform_risk:'+member['id']+':'+str(last.get('at')),'platform_risk_notice','平台出现风险提示，任务已停止',
                 'BOSS 页面出现“'+notice+'”提示'+RISK_KIND[level]+'。系统已立即暂停任务并停止本次执行，没有等提示消失后继续，也不会自动重启。'
-                '需要：'+_cooldown_note(self.db,risk,_env_platform(member))+RISK_NEED[level]+'，确认可以继续后手动恢复任务；'+RISK_HOLD[level]+'任务恢复运行后此待办自动关闭。',
+                '需要：'+_cooldown_note(self.db,risk,_env_platform(member))+RISK_NEED[level]+'，确认可以继续后手动恢复任务；'+(INCIDENT_HOLD if boss_low else RISK_HOLD[level])+'任务恢复运行后此待办自动关闭。',
                 task_id=member['id'],notice=notice,level=level,job_label='、'.join(filter(None,(case_labels.get(cid,'') for cid in member.get('case_ids',[])))))
         # 11-28 终审：风险提示出现时这个任务没有在运行（管理员暂停、待机）：状态没改，只记下提示（platform_risk.idle）。管理员恢复任务后自动解除。
         for member in members:
             risk=member.get('platform_risk') or {}
             if not risk.get('idle') or member.get('status') in ('stopped','completed') or (member.get('history') or [{}])[-1].get('reason')=='platform_risk_notice':continue
             if any(h.get('status')=='running' and h.get('at',0)>risk.get('at',0) for h in member.get('history') or []):continue
-            notice=risk.get('text') or '风险提示';level=risk_record_level(risk)
+            notice=risk.get('text') or '风险提示';level=risk_record_level(risk);boss_low=level!='hard' and _env_platform(member)=='boss'
+            if level=='access':
+                title,detail=_incident_todo(self.db,member,risk,True)
+                add('platform_risk_idle:'+member['id']+':'+str(risk.get('at')),'platform_risk_notice',title,detail,
+                    task_id=member['id'],notice=notice,level=level,job_label='、'.join(filter(None,(case_labels.get(cid,'') for cid in member.get('case_ids',[])))));continue
             add('platform_risk_idle:'+member['id']+':'+str(risk.get('at')),'platform_risk_notice','平台出现风险提示，已记录',
                 'BOSS 页面出现“'+notice+'”提示'+RISK_KIND[level]+'，当时这个任务没有在运行。系统已记下这次提示并停止了当时的浏览器操作，任务保持原状态，不会自动恢复。'
-                '需要：'+_cooldown_note(self.db,risk,_env_platform(member))+RISK_NEED[level]+'，确认可以继续后再恢复任务；'+RISK_HOLD[level]+'任务恢复运行后此待办自动关闭。',
+                '需要：'+_cooldown_note(self.db,risk,_env_platform(member))+RISK_NEED[level]+'，确认可以继续后再恢复任务；'+(INCIDENT_HOLD if boss_low else RISK_HOLD[level])+'任务恢复运行后此待办自动关闭。',
                 task_id=member['id'],notice=notice,level=level,job_label='、'.join(filter(None,(case_labels.get(cid,'') for cid in member.get('case_ids',[])))))
         # 11-29 Fix round 2：硬风控出现时没有可恢复的任务（都已停止／完成，或还没有任务）：成员记录上没处可记，上面两类待办都不会有，
         # 但账号级冷静期照记、启动照拒。账号在冷静期内而没有任务级风险待办时出一条账号级待办；冷静期结束（或有了任务级待办）后自动关闭。
@@ -392,9 +437,8 @@ class AttentionStore:
         for r in runs:
             key=r.get('task_id') or (r.get('mode','')+str(r.get('params',{}).get('case_id','')))
             q=r.get('interaction') or {}
-            if q.get('kind') in ('browser_access','browser_capacity'):
-                reason=q.get('reason','capacity')
-                add('access:'+r['id']+':'+reason,reason,'需要重新登录' if reason=='login' else '浏览器需要处理',q.get('prompt',''),run_id=r['id'])
+            if q.get('kind')=='browser_capacity':
+                add('access:'+r['id']+':capacity','capacity','浏览器需要处理',q.get('prompt',''),run_id=r['id'])
             elif q.get('kind') in ('reply','confirm'):
                 add('operator:'+r['id']+':'+str(q.get('id','current')),'operator','任务需要管理员处理',q.get('prompt','请打开关联任务补充信息或确认操作'),run_id=r['id'])
             elif r.get('status')=='failed' and r.get('params',{}).get('case_id') in active_cases and r.get('mode') in ('boss_contact','boss_recommend') and any(t in (r.get('error') or '') for t in ('未进行联系','请选择该候选人当前有效的首聊草稿')):
@@ -407,6 +451,7 @@ class AttentionStore:
                 if r.get('platform_risk_notice'):continue  # 已有“平台出现风险提示”待办，不重复出“任务异常”
                 if (r.get('error_class') or {}).get('code')=='browser_isolation' or 'BrowserIsolationError' in r['error']:continue  # 12-09：已有浏览器资料共用的待办，不重复出“任务异常”
                 from .selection_recovery import page_problem
+                if (r.get('error_class') or {}).get('code')=='page_blank':continue  # 12-24：另有“BOSS 页面空白”待办
                 marked=next((m for m in members if (m.get('page_pause') or {}).get('run_id')==r['id'] and page_problem(m)),None)
                 if (r.get('error_class') or {}).get('code')=='platform_write_disabled':
                     # 11-29 猎聘第 2 批 Task 9（A3）：平台没有开放的写入动作被调用：说清发生了什么、做了什么、要不要人处理。
@@ -530,7 +575,7 @@ class AttentionStore:
         for r in sorted(runs,key=lambda r:r.get('created') or 0):why.update((r.get('outreach_deferral_reasons') or {}).get(today) or {})
         for cid,n in deferrals.items():
             if n<OUTREACH_BLOCKED_DEFERRALS:continue
-            add('job_outreach_blocked:'+today+':'+cid,'job_outreach_blocked','岗位首聊入口反复失败','岗位「'+case_labels.get(cid,'')+'」今天进入推荐或找人页失败 '+str(n)+' 次'+('，最近一次：'+why[cid] if why.get(cid) else '')+'。已做：只停这个岗位的首聊（稍后自动重试），收件、回复与其他岗位照常。需要：打开执行浏览器查看推荐或找人页能否正常使用、能否选到该岗位；提示城市没有选上的，请核对岗位搜索条件里的城市在找人页的选项里有没有；当天累计次数次日清零，此待办次日自动解除。',
+            add('job_outreach_blocked:'+today+':'+cid,'job_outreach_blocked','岗位首聊入口反复失败','岗位「'+case_labels.get(cid,'')+'」今天进入推荐或找人页失败 '+str(n)+' 次'+('，最近一次：'+why[cid] if why.get(cid) else '')+'。已做：只停这个岗位的首聊（稍后自动重试），收件、回复与其他岗位照常。需要：打开执行浏览器查看推荐或找人页能否正常使用、能否选到该岗位；提示城市没有选上的，请核对岗位搜索条件里的城市在找人页的选项里有没有；提示模型定搜索条件或搜索条件不合格的，请查看模型网关是否可用；当天累计次数次日清零，此待办次日自动解除。',
                 case_id=cid,job_label=case_labels.get(cid,''))
         # 同一岗位当天首聊前初筛连续失败：执行器在成功时清零；各执行器记录合计（只加最近一次失败晚于全部成功的记录），之后有过成功或次日即自动解除。
         screening={};num=lambda v:v if type(v) in (int,float) else 0
@@ -571,7 +616,14 @@ class AttentionStore:
         from .page_health import done_steps
         from .page_advisor import note as advisor_note
         page_members=[m for m in members if page_blocked(m)]
-        if page_members:
+        from .selection_recovery import blank_paused
+        blank_members=[m for m in members if blank_paused(m)]
+        if blank_members:
+            detail,at,next_at=_blank_todo(self.db,blank_members)
+            labels='、'.join(filter(None,(case_labels.get(cid,'') for m in blank_members for cid in m.get('case_ids',[]))))
+            add('browser_health:blank:'+str(at),'browser_health','BOSS 页面空白，任务已暂停',detail,task_id=blank_members[0]['id'],job_label=labels,
+                screenshot=(health or {}).get('screenshot'),next_check_at=next_at)
+        elif page_members:
             try:recovery=self.db.get('page_recovery',P.state_key)
             except FileNotFoundError:recovery={}
             paused_at=max(m['history'][-1]['at'] for m in page_members)
@@ -652,11 +704,12 @@ class AttentionStore:
         from .account_execution import AccountExecution
         # 12-02 第 3b 批 Task 7（Task 3 评审）：每个登记的平台各看各的预算（猎聘的上限随首聊级别）；BOSS 的 key 和文字不变，其他平台的 key 带平台名，由 label_platform_todos 标上【猎聘】。
         from .sourcing_platform import registered as budget_platforms
+        from .account_incident import limited as low_speed
         for A in budget_platforms():
             boss=A.platform=='boss';budget=AccountExecution(self.db).action_budget() if boss else AccountExecution(self.db).action_budget(env=A.environment_id)
             if budget['exhausted']!='day':continue
             add('action_budget:day:'+('' if boss else A.platform+':')+budget['day'],'action_budget','今天的页面操作已达上限',
-                    '这个 BOSS 账号今天的页面操作（点击、输入、打开或刷新页面、打开会话、滚动列表一段各算 1 次）已用满每天 '+str(budget['day_limit'])+' 次的上限。'
+                    '这个 BOSS 账号今天的页面操作（点击、输入、打开或刷新页面、打开会话、滚动列表一段各算 1 次）已用满每天 '+str(budget['day_limit'])+' 次的上限'+('（BOSS 账号异常恢复后的低速期，次日 24 点后恢复原来的上限）' if boss and low_speed(self.db) else '')+'。'
                     '已做：今天不再操作页面，收件、回复和首聊都停下，任务保持运行，下一个执行时段（工作日）开始后自动继续；今天没处理完的来信顺延到那时。登录、验证和风险提示的检查不受影响。'
                     '需要：一般不需要处理；如果今天的操作量明显异常（例如来信不多却很早用满），请看一下日报。此待办过了今天自动关闭。',**({} if boss else {'platform':A.platform}))
         # 12-02 猎聘第 3b 批 Task 7 修正轮 1（设计 6.3）：连续两天回执不明、首聊级别退了一级（级别文档的 demoted，outreach_level.evaluate 记）。
@@ -996,6 +1049,14 @@ class AttentionStore:
                 '已做：通知都留着，系统约每小时再试一次，没有丢；寻访不受影响。'
                 '需要：'+'；'.join(filter(None,('确认飞书应用机器人还在简历群里、群没有换过' if resumes else '','确认任务设置里的待办接收人属于这个飞书应用' if len(refused)>resumes else '','确认飞书开放平台里应用已启用、有发消息和上传文件的权限，凭据没有更换过')))
                 +'。处理好后系统自动补推，全部推出去后此待办自动关闭；不再需要飞书通知的，在任务设置里关掉。')
+        # 12-24 issue #86：人工停机后再启动，任务保持暂停（workbench.hold_after_manual_stop）；任务恢复或停止后自动关闭。
+        for member in self.db.list('account_task'):
+            last=(member.get('history') or [{}])[-1]
+            if member.get('status')!='paused' or last.get('reason')!='manual_stop':continue
+            labels='、'.join(filter(None,(case_labels.get(cid,'') for cid in member.get('case_ids',[]))))
+            add('manual_stop:'+member['id']+':'+str(last.get('at')),'manual_stop','人工停机后任务保持暂停',
+                '上次是人工停机，服务已重新启动。'+('任务「'+labels+'」' if labels else '这个任务')+'没有自动恢复，期间不收件、不回复。需要：确认可以继续后在任务页点“继续”；任务恢复后此待办自动关闭。',
+                task_id=member['id'],job_label=labels)
         # 12-03 Windows 本机迁移 Task 3：启动器 1 小时内满 5 次意外退出后停止自动重启（scripts/windows_run.py 写 halted.json），
         # 标记在就出待办，不在就自动关闭（管理员手动重启后，启动器等工作台连续运行满 10 分钟才删掉标记）。
         from datetime import datetime

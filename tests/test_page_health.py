@@ -34,6 +34,21 @@ def test_verdict(kind, url, frames, reason, admin):
     assert v['reason'] == reason and v['healthy'] == (reason is None) and v['needs_admin'] == admin
 
 
+# 12-24 BOSS 现场（issue #86）：“账号可能存在异常访问行为／请完成以下验证／点击按钮进行验证”弹了 3 次，验证页地址带 /web/user、/passport，
+# 一律先判成登录失效，等页面恢复后系统自动接着跑。
+VERIFY = 'https://www.zhipin.com/web/user/safe/verify'
+
+
+@pytest.mark.parametrize('states,reason', [
+    ([frame(risk_notice='异常访问行为', challenge=True)], 'platform_risk_notice'),
+    ([frame(challenge=True)], 'verification_required'),
+    ([frame(login=True, challenge=True)], 'login_required'),  # 登录表单自带的“点击按钮进行验证”仍是登录失效
+    ([frame()], 'login_required'),
+])
+def test_verification_page_under_a_login_address_is_not_a_login_failure_12_24(states, reason):
+    assert ph.verdict('chat', VERIFY, states)['reason'] == reason
+
+
 def test_draft_is_reported_but_does_not_make_a_loaded_page_unhealthy():
     v = ph.verdict('chat', CHAT, [frame(chat_rows=5, editor_count=1, has_draft=True)])
     assert v['healthy'] and v['has_draft']
@@ -79,21 +94,55 @@ def world(monkeypatch):
     return NS(logged=logged, install=install)
 
 
+@pytest.fixture
+def ladder(monkeypatch):
+    """12-24 起页面空白只刷新 1 次；逐级自愈（刷新 2 次、重开标签页、菜单、顾问）只用于其他原因。这里关掉空白判断，沿用“加载中”的假页面测这套步骤。"""
+    monkeypatch.setattr(ph, 'BLANK_REASONS', ())
+
+
 async def test_healthy_page_is_left_alone(world):
     b = Browser([[frame(chat_rows=9)]]);world.install(b)
     result = await ph.heal(b, 'chat')
     assert result['healthy'] and b.navs == 0
 
 
-async def test_stuck_page_is_reloaded_until_healthy(world):
-    b = Browser([[frame(text_len=10, loading=True)], [frame(text_len=10, loading=True)], [frame(chat_rows=9)]]);world.install(b)
+# 12-24 issue #86：页面空白只刷新 1 次，不再重开标签页、从菜单进入、请顾问（12-23 推荐页先空白，33 分钟后登录失效）。
+BLANK=[frame(text_len=10, loading=True)]
+
+
+async def test_blank_page_is_refreshed_once(world):
+    b = Browser([BLANK, [frame(chat_rows=9)]]);world.install(b)
     result = await ph.heal(b, 'chat')
-    assert result['healthy'] and result['healed_by'] == 'reload' and b.navs == 2
+    assert result['healthy'] and result['healed_by'] == 'reload' and b.navs == 1
     assert [f['step'] for f in world.logged if f.get('type') == 'page_health'][-1] == 'healed'
 
 
+async def test_blank_page_after_one_refresh_stops_without_heavier_steps(world):
+    from cloakup.sourcing import SourcingError, classify
+    b = Browser([BLANK], reset_states=[frame(chat_rows=9)]);world.install(b)
+    result = await ph.heal(b, 'chat')
+    assert result['blank'] and result['exhausted'] and result['steps'] == ['reload'] and b.navs == 1 and b.reset == 0
+    with pytest.raises(SourcingError) as caught: ph.raise_if_blank(result, 'chat')
+    assert classify(caught.value) == ('page', 'page_blank') and not any(t in str(caught.value) for t in ('登录', '校验', '验证'))
+
+
+async def test_blank_refreshes_are_capped_at_three_a_day(world, tmp_path):
+    from cloakup.storage import Database
+    b = Browser([BLANK]);world.install(b);b.manager = NS(db=Database(tmp_path))
+    for _ in range(5): result = await ph.heal(b, 'chat', force=True)
+    assert b.navs == 3 and result['blank'] and result['steps'] == [] and ph.blank_doc(b.manager.db)['refreshes'] == 3
+
+
+async def test_login_page_after_the_refresh_is_reported_as_login(world):
+    b = Browser([BLANK, [frame(login=True)]]);world.install(b)
+    result = await ph.heal(b, 'chat')
+    assert result['reason'] == 'login_required' and result['needs_admin'] and not result.get('blank')
+
+
 async def test_reloads_failing_escalate_to_a_tab_reset(world):
-    b = Browser([[frame(text_len=10, loading=True)]], reset_states=[frame(chat_rows=9)]);world.install(b)
+    b = Browser([[frame(chat_rows=9)]], reset_states=[frame(chat_rows=9)]);world.install(b);b.page.url='https://www.zhipin.com/web/chat/else'
+    async def stay(url):b.navs+=1;b.page.url=url if b.reset else 'https://www.zhipin.com/web/chat/else'
+    b.navigate=stay
     result = await ph.heal(b, 'chat')
     assert result['healthy'] and result['healed_by'] == 'tab_reset' and b.reset == 1 and b.closed == ['blank']
 
@@ -113,7 +162,7 @@ async def test_never_refresh_over_a_draft_login_or_verification(world, state, re
     assert not result['healthy'] and result['reason'] == reason and result['needs_admin'] and b.navs == 0 and b.reset == 0
 
 
-async def test_heavy_healing_has_a_cooldown(world):
+async def test_heavy_healing_has_a_cooldown(world, ladder):
     b = Browser([[frame(text_len=10, loading=True)]], reset_states=[frame(text_len=10, loading=True)]);world.install(b)
     await ph.heal(b, 'chat')
     navs = b.navs
@@ -140,15 +189,16 @@ async def test_recovery_after_an_admin_problem_is_recorded(world, monkeypatch):
     assert (await ph.heal(b, 'chat'))['healthy'] and saved['boss']['healthy']
 
 
-async def test_unloadable_recommend_page_defers_outreach_not_the_task(monkeypatch):
+async def test_blank_recommend_page_stops_the_whole_task_12_23(monkeypatch):
     from cloakup import boss_recommend as br
     from cloakup.sourcing import SourcingError
-    async def heal(session, kind):return {'healthy': False, 'reason': 'loading_stuck', 'exhausted': True}
+    async def heal(session, kind):return {'healthy': False, 'reason': 'loading_stuck', 'cause': 'loading_stuck', 'exhausted': True, 'blank': True, 'steps': ['reload']}
     async def navigate(url):pass
     monkeypatch.setattr(ph, 'heal', heal)
     session = NS(max_elements=0, navigate=navigate)
-    with pytest.raises(SourcingError, match='推荐牛人页多次刷新和重置后仍未正常加载') as caught:
+    with pytest.raises(SourcingError, match='推荐牛人页一直停在“加载中”，自动刷新 1 次，仍不正常') as caught:
         await br.open_list(session, {'job': {'label': '岗位'}, 'recommend_filters': []})
+    assert (caught.value.error_level, caught.value.error_code) == ('page', 'page_blank')
     assert not any(t in str(caught.value) for t in ('登录', '校验', '验证', '过于频繁', '账号存在异常'))
 
 
@@ -188,7 +238,7 @@ def menu_world(world, monkeypatch):
     return NS(logged=world.logged, install=install)
 
 
-async def test_menu_entry_heals_a_chat_page_stuck_on_the_splash_screen(menu_world):
+async def test_menu_entry_heals_a_chat_page_stuck_on_the_splash_screen(menu_world, ladder):
     # 11-24 20:40 沟通页卡在启动页
     b = MenuBrowser(items=[{'label': '消息', 'x': 40, 'y': 300, 'hit': True}]);menu_world.install(b)
     result = await ph.heal(b, 'chat')
@@ -201,7 +251,7 @@ async def test_menu_entry_heals_a_chat_page_stuck_on_the_splash_screen(menu_worl
 @pytest.mark.parametrize('items,reason', [([], 'menu_missing'),
                                           ([{'label': '消息', 'x': 40, 'y': 300, 'hit': True}, {'label': '消息', 'x': 40, 'y': 600, 'hit': True}], 'menu_not_unique'),
                                           ([{'label': '消息', 'x': 40, 'y': 300, 'hit': False}], 'menu_obscured')])
-async def test_menu_entry_never_clicks_an_ambiguous_or_covered_menu(menu_world, items, reason):
+async def test_menu_entry_never_clicks_an_ambiguous_or_covered_menu(menu_world, items, reason, ladder):
     # 11-24 20:40 沟通页卡在启动页：菜单不唯一或被遮挡时不点，判用尽
     b = MenuBrowser(items=items);menu_world.install(b)
     result = await ph.heal(b, 'chat')
@@ -209,20 +259,20 @@ async def test_menu_entry_never_clicks_an_ambiguous_or_covered_menu(menu_world, 
 
 
 @pytest.mark.parametrize('other,reason', [([frame(login=True)], 'login_required'), ([frame(challenge=True)], 'verification_required')])
-async def test_menu_entry_stops_when_the_other_page_needs_the_admin(menu_world, other, reason):
+async def test_menu_entry_stops_when_the_other_page_needs_the_admin(menu_world, other, reason, ladder):
     # 11-24 20:40 沟通页卡在启动页：经过的另一页掉登录或出验证，交给管理员，不点菜单
     b = MenuBrowser(items=[{'label': '消息', 'x': 40, 'y': 300, 'hit': True}], other=other);menu_world.install(b)
     result = await ph.heal(b, 'chat')
     assert not result['healthy'] and result['needs_admin'] and result['reason'] == reason and b.clicks == []
 
 
-async def test_menu_entry_failing_still_ends_exhausted(menu_world):
+async def test_menu_entry_failing_still_ends_exhausted(menu_world, ladder):
     b = MenuBrowser(items=[{'label': '消息', 'x': 40, 'y': 300, 'hit': True}], heal_by_menu=False);menu_world.install(b)
     result = await ph.heal(b, 'chat')
     assert not result['healthy'] and result['exhausted'] and b.clicks == [(40, 300)]
 
 
-async def test_forced_heal_skips_the_cooldown(world, monkeypatch):
+async def test_forced_heal_skips_the_cooldown(world, monkeypatch, ladder):
     # 暂停期间的定时自愈自己控制间隔，不受执行中冷却限制
     b = Browser([[frame(text_len=10, loading=True)]], reset_states=[frame(text_len=10, loading=True)]);world.install(b)
     async def none(session, kind):return []
@@ -286,7 +336,7 @@ def test_environment_page_check_describes_where_it_got_stuck_and_what_was_done()
     assert '刷新 2 次' in text and '菜单' not in text
 
 
-async def test_exhausted_record_lists_the_steps_actually_taken(world):
+async def test_exhausted_record_lists_the_steps_actually_taken(world, ladder):
     saved = {}
     b = Browser([[frame(text_len=10, loading=True)]], reset_states=[frame(text_len=10, loading=True)])
     b.manager = NS(db=NS(put=lambda kind, ident, doc: saved.update({ident: doc})));world.install(b)
@@ -313,7 +363,7 @@ async def test_heal_stops_the_task_on_a_risk_notice_instead_of_reporting_verific
     assert stops == [('run', '环境存在异常')] and b.navs == 0 and b.reset == 0
 
 
-async def test_risk_notice_after_a_tab_reset_or_during_menu_entry_is_not_swallowed(world, monkeypatch):
+async def test_risk_notice_after_a_tab_reset_or_during_menu_entry_is_not_swallowed(world, monkeypatch, ladder):
     # 11-28 终审：heal 里“重置标签页”“从菜单进入”两步的宽泛 except 把 PlatformRiskNotice 吞成 tab_reset_failed／menu_entry_failed，接着照常自愈。
     from cloakup.access import PlatformRiskNotice
     stops = []

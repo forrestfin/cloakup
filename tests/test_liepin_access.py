@@ -324,10 +324,16 @@ def test_boss_scripts_and_levels_unchanged_by_the_liepin_words():
     assert access.risk_notice_script() == access.RISK_NOTICE_JS and access.risk_scripts(access.BOSS_HOST_PATTERN) == (access.RISK_FLASH_JS, access.RISK_RECORDER_JS)
     for js in (access.RISK_NOTICE_JS, access.RISK_FLASH_JS, access.RISK_RECORDER_JS):
         assert '冻结' not in js and '安全验证' not in js and 't.length<=200' in js
-    assert access.RISK_NOTICES == ('操作过于频繁', '环境存在异常', '账号存在异常', '外挂', '插件工具', '第三方工具', '违规', '封禁', '限制使用')
+    assert access.RISK_NOTICES == ('操作过于频繁', '环境存在异常', '账号存在异常', '异常访问行为', '外挂', '插件工具', '第三方工具', '违规', '封禁', '限制使用')
     assert [access.risk_level(w) for w in ('操作过于频繁', '环境存在异常', '账号存在异常')] == ['general'] * 3
     html = with_modal('chat_list.html', '提示', '账号已被冻结')
     assert evaluate(html, access.RISK_NOTICE_JS, CHAT) is None
+
+
+def test_boss_access_warning_does_not_soften_the_liepin_level_12_24():
+    # issue #86：BOSS 新加的“异常访问行为”是一般风控；猎聘同样的字样原来命中“异常”按硬风控，不能因此放宽。
+    o = page_obs(with_modal('chat_list.html', '提示', '账号可能存在异常访问行为，请完成以下验证'), CHAT)
+    assert access.risk_level(la.risk_notice(o)) == 'hard'
 
 
 def test_home_notice_registered_text_is_the_real_one():

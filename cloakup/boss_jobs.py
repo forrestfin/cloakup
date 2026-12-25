@@ -74,6 +74,7 @@ async def read_recommend_options(session):
     state = await page_health.heal(session, 'recommend')
     if state.get('reason') == 'login_required':raise SourcingError(LOGIN,error_level='page',error_code='login_required')
     if state.get('reason') == 'verification_required':raise SourcingError(CHALLENGE,error_level='page',error_code='verification_required')
+    page_health.raise_if_blank(state, 'recommend')
     if not state.get('healthy'):raise SourcingError('推荐牛人页多次刷新和重置后仍未正常加载（' + str(state.get('cause') or state.get('reason')) + '），未读取岗位')
     frame = next((f for f in session.page.frames if RECOMMEND_FRAME in f.url), None)
     if frame is None:raise SourcingError('推荐牛人页的岗位区域尚未加载，未读取岗位')

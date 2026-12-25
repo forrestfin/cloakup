@@ -26,7 +26,8 @@ def boss_login_required(obs):
 # 平台风险提示：出现就立即暂停任务交给管理员，不等提示消失、不自动重启（2026-11-28 第一批 D）。验证码类校验不在此列。
 # 11-28：另一套环境 15:46 出现一闪而过的“不要使用外挂插件工具”（反自动化工具的硬风控）却没被认出。同类硬风控提示一律即停交给管理员。
 # 只在平台提示的位置（toast、对话框等）认；候选人消息、简历里同样字样不算（只进整页兜底提醒）。
-RISK_NOTICES=('操作过于频繁','环境存在异常','账号存在异常','外挂','插件工具','第三方工具','违规','封禁','限制使用')
+# 12-24 BOSS 现场（issue #86，管理员确认）：“账号可能存在异常访问行为，请完成以下验证”按一般风控，不当成登录失效或普通验证码。
+RISK_NOTICES=('操作过于频繁','环境存在异常','账号存在异常','异常访问行为','外挂','插件工具','第三方工具','违规','封禁','限制使用')
 # 11-28 外挂警告加固 B：硬风控（反自动化类警告）停得更久——管理员恢复后当天和次日都不首聊；其余为一般风控，只停恢复当天。
 HARD_RISK_NOTICES=('外挂','插件工具','第三方工具','违规','封禁','限制使用')
 
@@ -36,6 +37,8 @@ HARD_RISK_NOTICES=('外挂','插件工具','第三方工具','违规','封禁','
 # BOSS 没有登记，BOSS 的页面脚本、词表和级别逐字不变。
 PLATFORM_RISK={}
 PLATFORM_HARD_NOTICES=set()
+# 12-24：登记了自己词表的平台（猎聘）不用这几个词：猎聘的“异常”本来就按硬风控，先命中这里反而会降成一般风控。
+SHARED_ONLY_WHEN_UNREGISTERED=('异常访问行为',)
 
 
 def register_platform_risk(host_pattern,words,unlimited=''):
@@ -47,10 +50,19 @@ def register_platform_risk(host_pattern,words,unlimited=''):
 def _platform_words(host_pattern):
     """该平台页面脚本用的 (全部风险词, 硬风控词, 不限字数的提示位置 CSS)；没登记的（BOSS）就是通用词表。"""
     extra=PLATFORM_RISK.get(host_pattern) or {}
-    return (*RISK_NOTICES,*extra.get('words',())),(*HARD_RISK_NOTICES,*extra.get('words',())),extra.get('unlimited','')
+    shared=tuple(w for w in RISK_NOTICES if w not in SHARED_ONLY_WHEN_UNREGISTERED) if extra else RISK_NOTICES
+    return (*shared,*extra.get('words',())),(*HARD_RISK_NOTICES,*extra.get('words',())),extra.get('unlimited','')
+
+
+# 12-24 issue #86：BOSS 登录失效、要求人工验证与风险提示走同一条“立即停下、只能管理员恢复”的路（workbench.platform_risk_stop），级别 access。
+ACCESS_NOTICES={'登录失效':'login_required','要求人工验证':'verification_required'}
+
+
+def access_notice(code):return next(k for k,v in ACCESS_NOTICES.items() if v==code)
 
 
 def risk_level(notice):
+    if notice in ACCESS_NOTICES:return 'access'
     return 'hard' if notice in HARD_RISK_NOTICES or notice in PLATFORM_HARD_NOTICES else 'general'
 
 
@@ -85,6 +97,10 @@ def note_hard_risk(db,notice,now=None,*,platform='boss'):
     return risk_cooldown_until(record)
 
 
+class IncidentCooldown(float):
+    """7 天内第二次账号异常的冷静期结束时刻（account_incident）：就是个时间戳，cooldown_text 据此换一句说明。"""
+
+
 def cooldown_end(db,now=None,*,platform='boss'):
     """账号还在硬风控冷静期内：返回结束时刻；否则 None。看账号级记录和各任务成员记录里最晚的一个，冷静期按账号算，不分任务。
     11-29 猎聘第 2 批：按平台各自算，只看该平台的账号级记录和该平台环境的任务（没有 environment_id 的旧记录按 BOSS）。"""
@@ -97,6 +113,10 @@ def cooldown_end(db,now=None,*,platform='boss'):
     except (FileNotFoundError,KeyError):account=None
     records=[account if isinstance(account,dict) else None,*(m.get('platform_risk') for m in db.list('account_task') if m.get('environment_id',BOSS_ENV)==env)]
     end=max((risk_cooldown_until(r) or 0 for r in records),default=0)
+    if platform=='boss':
+        from .account_incident import cooldown_until
+        again=cooldown_until(db) or 0
+        if again>end:end=IncidentCooldown(again)
     return end if end>now else None
 
 
@@ -105,6 +125,9 @@ def cooldown_text(end,label='BOSS'):
     from datetime import datetime,timedelta
     from zoneinfo import ZoneInfo
     first=datetime.fromtimestamp(end,ZoneInfo('Asia/Shanghai'));last=first-timedelta(days=1)
+    if isinstance(end,IncidentCooldown):
+        return (f'{label} 账号 7 天内第二次出现账号异常，停到 {last.month}月{last.day}日 24 点，{first.month}月{first.day}日 0 点起才能由管理员恢复任务；'
+                f'账号异常指登录失效、要求验证或风险提示，期间系统不做任何自动操作，请人工登录 {label} 处理消息')
     return (f'平台反自动化类警告后的冷静期（{HARD_RISK_COOLDOWN_DAYS} 个自然日）到 {last.month}月{last.day}日 24 点结束，{first.month}月{first.day}日 0 点起才能由管理员恢复任务；'
             f'冷静期内系统不做任何自动操作，请人工登录 {label} 处理消息')
 
@@ -112,7 +135,7 @@ def cooldown_text(end,label='BOSS'):
 class PlatformRiskNotice(Exception):
     """页面出现平台风险提示。不是 SourcingError：单条会话的容错不能把它当成一条会话的问题吞掉。"""
     reason='platform_risk_notice'
-    def __init__(self,notice):super().__init__('平台出现风险提示：'+notice);self.notice=notice
+    def __init__(self,notice):super().__init__(('BOSS 账号异常：' if notice in ACCESS_NOTICES else '平台出现风险提示：')+notice);self.notice=notice
 
 
 # 11-28 终审：风险提示只在平台提示的位置找，不看整页文字。候选人消息、列表摘要、简历里也可能出现这几个词（例如测试岗位的简历写“环境存在异常”），

@@ -96,7 +96,7 @@ def source_digest(case):
 
 
 # 11-28 猎聘第 1 批：发布签名按平台拆分。共用文件改了所有平台都要重新验收；平台文件只影响本平台，改一个网站的适配不使另一个网站的已发布版本失效。
-SHARED_RUNTIME_FILES=('agent_workspace.py','conversation_semantics.py','decision_runtime.py','autonomy.py','communication_policy.py','action_gateway.py','workbench.py','task_policy.py','account_execution.py','facts.py','faq.py','task_planning.py','prompts.py','browser.py','autopilot.py','selection_recovery.py','browser_diagnostics.py','dom_reader.py','executor_check.py','platform.py','scenario_workspace.py','harness_runtime.py','greeting_policy.py','frame_actions.py','job_sourcing.py','screening.py','job_quota.py','page_advisor.py','sourcing_platform.py','contact_filter.py','outreach_level.py','inbox_catchup.py')
+SHARED_RUNTIME_FILES=('agent_workspace.py','conversation_semantics.py','decision_runtime.py','autonomy.py','communication_policy.py','action_gateway.py','workbench.py','task_policy.py','account_execution.py','facts.py','faq.py','task_planning.py','prompts.py','browser.py','autopilot.py','selection_recovery.py','browser_diagnostics.py','dom_reader.py','executor_check.py','platform.py','scenario_workspace.py','harness_runtime.py','greeting_policy.py','frame_actions.py','job_sourcing.py','screening.py','job_quota.py','page_advisor.py','sourcing_platform.py','contact_filter.py','outreach_level.py','inbox_catchup.py','account_incident.py')
 # 11-29 猎聘第 2 批 Task 9：猎聘的页面模块，加上 liepin_* 导入闭包里的平台文件：liepin_chat 复用 boss_chat 的列表轮次、滚动与重载闸门，
 # boss_chat 又导入 boss_contact、boss_selectors，boss_contact 导入 boss_recommend（修正轮 1 R2，守卫测试按传递闭包核对）；这些改了猎聘的已发布版本同样失效。
 PLATFORM_RUNTIME_FILES={'boss':('boss_chat.py','boss_contact.py','boss_recommend.py','boss_selectors.py','boss_adapter.py','boss_access.py'),
@@ -209,7 +209,7 @@ def runtime_only_change(manager,task_id):
     if plan is not None and plan.get('plan')!=bundle.get('plan'):return '任务当前的参考计划与生效版本不一致'
     for item in bundle.get('sources',[]):
         job=manager.cases.load(item['case_id']).get('job') or {}
-        if job.get('snapshot',{}).get('requirements')!=(item.get('job') or {}).get('snapshot',{}).get('requirements'):
+        if jd_text(job)!=jd_text(item.get('job')):
             return '岗位「'+str((item.get('job') or {}).get('label') or item['case_id'])+'」的 JD 与生效版本不一致'
     return None
 
@@ -271,16 +271,24 @@ def validation_state(db,task_id):
 def validated_cases(db,task_id):return validation_state(db,task_id)[1]
 
 
+def jd_text(job):
+    """岗位快照里的 JD；还没读 JD 的岗位（从平台职位列表新建、未绑定职位）snapshot 是 None，按没有 JD 算（12-24）。"""
+    return ((job or {}).get('snapshot') or {}).get('requirements')
+
+
 def rebound_jobs(cases,bundle):
     """12-12 账号交接 §5.8：交接后岗位在新账号里重新绑定（BOSS 只换 job.url，岗位记着 handed_over_job_url；猎聘记着 handed_over_platform_job，
     job 本身不变）。生效版本里的岗位快照是交接前的，按它建的草案（管理员“重新验收”、交接后的自动验收发布）在 normalize 里会被当成改了岗位地址而拒绝。
-    只在这样的岗位上、草案里的 job 与岗位当前的 job 只差地址（或地址正是交接前的旧地址）时，把地址换成岗位当前的；其他改动原样交给 normalize 照旧拒绝。"""
+    只在这样的岗位上、草案里的 job 与岗位当前的 job 只差地址（或地址正是交接前的旧地址）时，把地址换成岗位当前的；其他改动原样交给 normalize 照旧拒绝。
+    12-24：生效版本里还没有 JD（snapshot 为空）、岗位之后绑定职位读到了的，整份 job 用岗位当前的（读 JD 会同时换岗位名和修订号）；空快照里没有管理员改过的内容可丢。"""
     if not isinstance(bundle,dict) or not isinstance(bundle.get('sources'),list):return bundle
     value=None
     for i,item in enumerate(bundle['sources']):
         try:job=item['job'];current=cases.db.get('case',item['case_id'])
         except (KeyError,TypeError,FileNotFoundError):continue
         now=current.get('job')
+        if isinstance(job,dict) and isinstance(now,dict) and not job.get('snapshot') and now.get('snapshot'):
+            value=value or copy.deepcopy(bundle);value['sources'][i]['job']=copy.deepcopy(now);continue
         if not (current.get('handed_over_job_url') or current.get('handed_over_platform_job')):continue
         if not isinstance(job,dict) or not isinstance(now,dict) or job.get('url')==now.get('url'):continue
         only_url={k:v for k,v in job.items() if k!='url'}=={k:v for k,v in now.items() if k!='url'}
@@ -525,8 +533,9 @@ class AgentWorkspace:
             current=self.m.cases.load(item['case_id'])
             if item['job'].get('label')!=current['job']['label']:raise ValueError('岗位身份不能通过版本编辑改变')
             before_job=copy.deepcopy(current['job']);after_job=copy.deepcopy(item['job'])
-            old_jd=before_job.get('snapshot',{}).pop('requirements',None)
-            new_jd=after_job.get('snapshot',{}).pop('requirements',None)
+            if not before_job.get('snapshot') and after_job.get('snapshot'):raise ValueError('岗位「'+str(before_job.get('label'))+'」还没有读到 JD，不能在草案里填写；请先在岗位页绑定职位并读取 JD')
+            old_jd=(before_job.get('snapshot') or {}).pop('requirements',None)
+            new_jd=(after_job.get('snapshot') or {}).pop('requirements',None)
             if before_job!=after_job:raise ValueError('仅能编辑岗位 JD 内容，不能修改岗位标识、地址或身份')
             if old_jd!=new_jd and item.get('anonymous_job')==current.get('anonymous_job'):raise ValueError('修改 JD 后须同时复核并更新脱敏岗位事实')
             # 12-11 issue #2：还没有脱敏岗位要求（None）是合法的空状态，与页面一致；有值才校验。
@@ -692,7 +701,7 @@ class AgentWorkspace:
             if any(m['status']=='sending' for p in case['candidates'].values() for m in p.get('outbox',[])):raise ValueError('该岗位仍有消息发送中，未发布')
             case.update(anonymous_job=copy.deepcopy(item['anonymous_job']),confirmed_facts=copy.deepcopy(item['facts']),faq=copy.deepcopy(item['faq']),conversation_prompt=bundle['conversation_prompt'],
                         config_revision=case.get('config_revision',0)+1,agent_release_id=version_id,job_sourcing={**copy.deepcopy(item['sourcing']),**__import__('cloakup.job_sourcing',fromlist=['local']).local(case.get('job_sourcing'),('search_preset','greeting_alternates'))})  # 12-04：本机岗位上的搜索条件不随发布丢失
-            if case['job'].get('snapshot',{}).get('requirements')!=item['job'].get('snapshot',{}).get('requirements'):
+            if jd_text(case['job'])!=jd_text(item['job']):
                 case.setdefault('source_job_snapshot',copy.deepcopy(case['job']['snapshot']))
                 case['job']['snapshot']['requirements']=item['job']['snapshot']['requirements'];case['job']['revision']+=1
             overlay(case,prepared);case.setdefault('autonomy',{})['revision']=case.get('autonomy',{}).get('revision',0)+1

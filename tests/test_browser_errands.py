@@ -1239,3 +1239,57 @@ async def test_boss_follow_up_run_is_not_started_while_the_budget_is_short_12_18
     _short_navigate(env)
     assert await be.after_run(env.m,{'id':'d'*32,'mode':'boss_errand','errand_snapshot':[]}) is None
     assert env.state['created']==[{'mode':'boss_errand','params':{}}] and env.db.get(be.KIND,bind['id'])['waiting']['auto'] is True
+
+
+# ---- 12-25 现场：23:11 排了 3 个猎聘绑定，00:03 自动继续做完第二个（一次只做 1 个），第三个的等待信息在起运行时被清掉、之后没人再排，
+# 一直“排队中”到第二天。做完一批后剩下的要接着排下次时间；没有进展的不自动反复。 ----
+def _liepin_binds(env,n):
+    records=[]
+    for i in range(n):
+        case=env.m.cases.create('https://h.liepin.com/job/showlistpage','猎聘岗位'+str(i));case['platform']='liepin';env.m.cases.save(case)
+        records.append(_record(env,kind='job_bind',platform='liepin',case_id=case['id'],encrypt_id='9000000'+str(i),title='职位'+str(i),at=time.time()+i/1000))
+    return records
+
+
+async def _run_liepin(env):
+    env.state['busy']=None
+    return await be.run_direct(env.m,{'id':'l'*32,'mode':'liepin_errand'},LiepinSession())
+
+
+async def test_liepin_leftover_binds_resume_until_the_queue_is_empty_12_25(env,liepin):
+    records=_liepin_binds(env,be.AUTO_RESUME_MAX+3)  # 比每条的自动续做上限还多：有进展就不算用掉次数
+    env.m.account_execution.navigation_room=lambda need,**kw:True
+    result=await _run_liepin(env)
+    assert '自动接着做' in result['summary'] and '点“继续处理”' not in result['summary']
+    for turn in range(len(records)-1):
+        left=[r for r in env.db.list(be.KIND) if r['kind']=='job_bind' and r['status']=='pending']
+        assert left and all(r['waiting']['auto'] is True and r['waiting']['next_at']>time.time() for r in left),turn
+        due=max(r['waiting']['next_at'] for r in left)+1
+        assert await be.resume_due(env.m,now=due)==['liepin'],turn
+        await _run_liepin(env)
+    assert not be._queue(env.db,'liepin')
+
+
+async def test_liepin_leftover_bind_waits_for_the_next_hour_when_the_run_used_the_budget_12_25(env,liepin):
+    from cloakup.account_execution import _budget_clock
+    records=_liepin_binds(env,2)
+    env.m.account_execution.navigation_room=lambda need,**kw:not liepin.calls['details'] and not liepin.calls['reads']  # 做完一个就不够了
+    await _run_liepin(env)
+    left=env.db.get(be.KIND,records[1]['id'])
+    assert left['status']=='pending' and left['waiting']['auto'] is True and '整页跳转' in left['waiting']['reason']
+    assert left['waiting']['next_at']>=_budget_clock(time.time())[2]
+
+
+async def test_boss_leftover_binds_resume_by_themselves_12_25(env):
+    records=[_record(env,kind='job_bind',encrypt_id='bossJOB00000'+str(i),title='岗位'+str(i),job_url=bj.job_url('bossJOB00000'+str(i))) for i in range(be.DIRECT_BINDS+1)]
+    await be.run_direct(env.m,{'id':'d'*32},Session())
+    [left]=[r for r in env.db.list(be.KIND) if r['status']=='pending']
+    assert len(records)==be.DIRECT_BINDS+1 and left['waiting']['auto'] is True and left['waiting']['next_at']>time.time()
+
+
+async def test_a_run_without_progress_hands_the_queue_back_12_25(env,liepin):
+    [record]=_liepin_binds(env,1);liepin.calls['blocker']='unreadable'
+    result=await _run_liepin(env)
+    left=env.db.get(be.KIND,record['id'])
+    assert result['errand_ids']==[] and left['status']=='pending' and left['waiting']['auto'] is False and '继续处理' in left['waiting']['reason']
+    assert await be.resume_due(env.m,now=time.time()+86400)==[] and env.state['created']==[]

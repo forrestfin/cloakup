@@ -451,24 +451,21 @@ def app_interaction_js():
 
 
 def test_login_panels_and_todos_point_to_the_right_platform_without_vnc():
-    # 12-09 终审 #1–#3：Windows 专用机没有画面（browser_url 为 null）时，等待登录面板、“登录并恢复此任务”旁、登录／校验待办都不出 6080／vnc.html，
+    # 12-09 终审 #1–#3：Windows 专用机没有画面（browser_url 为 null）时，“登录并恢复此任务”旁、登录／校验待办都不出 6080／vnc.html，
     # 改为该平台在专用机桌面上的窗口；猎聘的待办指向猎聘窗口，不指向 BOSS。
     run_js(app_interaction_js() + r'''
 const bh='专用机桌面上左侧的BOSS浏览器窗口',lh='专用机桌面上右侧的猎聘浏览器窗口';
 Object.assign(boss,{browser_url:null,browser_hint:bh});Object.assign(liepin,{browser_url:null,browser_hint:lh});
 const base={id:'r1',task_id:'tb',status:'waiting',created:1,phase:'readiness',params:{},phases:[],task_snapshot:{revision:1,config:{name:'n',scenario:'s'}}};
-const access={...base,interaction:{id:'q1',kind:'browser_access',reason:'login',prompt:'p'}};
-const panel=interaction(access),run=platformRun({...base,status:'failed',can_recover_login:true});
-for(const h of [panel,run])assert(!h.includes('6080')&&!h.includes('vnc.html')&&!h.includes('Docker'),'still noVNC/Docker: '+h);
-assert(panel.includes(bh)&&run.includes(bh),'missing BOSS desk hint');
-assert(interaction({...access,params:{platform:'liepin'}}).includes(lh),'liepin login panel not pointing to liepin window');
-assert(interaction({...access,interaction:{...access.interaction,label:'猎聘'}}).includes('<h2>等待登录 猎聘</h2>')&&panel.includes('<h2>等待登录 BOSS</h2>'),'login heading not per platform');
+const run=platformRun({...base,status:'failed',can_recover_login:true});
+for(const h of [run])assert(!h.includes('6080')&&!h.includes('vnc.html')&&!h.includes('Docker'),'still noVNC/Docker: '+h);
+assert(run.includes(bh),'missing BOSS desk hint');
 state.attention=[{id:'a2',kind:'login',platform:'liepin',title:'【猎聘】需要重新登录',detail:'d',status:'pending',created_at:1,history:[]}];
 let todo=attentionView();assert(todo.includes(lh)&&!todo.includes(bh),'liepin todo points to BOSS window');
 // Docker：有画面时给该平台自己的链接。
 Object.assign(boss,{browser_url:'http://127.0.0.1:8766/browser/boss/vnc.html'});Object.assign(liepin,{browser_url:'http://127.0.0.1:8766/browser/liepin/vnc.html'});
 todo=attentionView();assert(todo.includes('/browser/liepin/vnc.html')&&!todo.includes('/browser/boss/'),'liepin todo links BOSS view');
-const dock=interaction(access)+platformRun({...base,status:'failed',can_recover_login:true});
+const dock=platformRun({...base,status:'failed',can_recover_login:true});
 assert(dock.includes('href="http://127.0.0.1:8766/browser/boss/vnc.html"')&&!dock.includes('6080'),'docker link not the generated one');
 state.runtime='docker';state.runtime_status={browser_alive:true,task_id:'r9'};
 const envs=environmentsView()+taskControls({id:'r9',status:'running'},null);assert(!envs.includes('6080')&&envs.includes('/browser/boss/vnc.html'),'environment page still links 6080');
@@ -723,3 +720,76 @@ ui.searchPresetEdit=null;ui.forms={'sp-tl:cl':{'sp-cl-note':{value:'取消掉的
 const b={dataset:{spEdit:'tl:cl'},closest(q){return q.includes('data-sp-edit')?b:null;}};for(const [type,fn] of handlers)if(type==='click')fn({target:b,preventDefault(){}});
 assert(ui.searchPresetEdit==='tl:cl'&&!ui.forms['sp-tl:cl']&&ui.forms.other,'old edits restored');
 ''',with_agents=True)
+
+
+BIND_SETUP = r'''
+const lc=state.cases[1];lc.platform_source={encrypt_id:'11112222'};lc.editable_config={revision:1,jd:'',execution:{outreach_terms:[],resume_receipt_message:''},filters:[],greeting:'',plan:{},faq:[],facts:[]};
+const job={encrypt_id:'11112222',title:'数据工程师',detail:'上海',status_text:'正在发布'};
+const jobsData=(d={})=>{ui.platformJobs={'liepin:':{data:{read_at:5,jobs:[job],pending:[],recent:[],...d},at:Date.now()}};};
+globalThis.platformMustHaves=()=>'';globalThis.rehearsalPanel=()=>'';
+ui.view='sourcing';ui.jobTab='jd';
+'''
+
+
+def test_job_list_and_detail_offer_bind_for_unbound_liepin_job_12_24():
+    # 12-24 管理员：岗位列表只写“尚未绑定猎聘职位”，绑定按钮藏在“新增岗位 → 来源：猎聘”里，找不到。列表和详情直接给按钮。
+    run_js(BIND_SETUP + r'''
+jobsData();
+for(const [name,h] of [['list',sourcing()],['detail',jobDetail(lc)]]){
+ assert((h.match(/data-platform-bind=/g)||[]).length===1,name+' should offer exactly one bind button');
+ calls.length=0;ui.case=null;await click(el(h,'data-platform-bind="liepin"'));
+ const posts=calls.filter(c=>c[1]);
+ assert(JSON.stringify(posts)===JSON.stringify([['/api/boss/jobs/bind',{platform:'liepin',case_id:'cl',encrypt_ids:['11112222']}]]),name+' posts '+JSON.stringify(calls));
+ assert(calls.some(c=>c[0].startsWith('/api/boss/jobs?platform=liepin')),name+' does not reload the queue after binding');
+ assert(ui.view==='sourcing'&&!ui.case,name+' bind click navigated');
+ jobsData();}
+''', with_sourcing=True)
+
+
+def test_job_page_bind_entry_follows_queue_and_list_12_24():
+    run_js(BIND_SETUP + r'''
+const views=()=>[sourcing(),jobDetail(lc)];
+jobsData({pending:[{id:'p',kind:'job_bind',encrypt_id:'11112222',status:'pending',waiting:'本小时整页跳转不够'}]});
+for(const h of views())assert(h.includes('绑定排队中')&&!h.includes('data-platform-bind'),'queued bind still offers the button');
+assert(jobDetail(lc).includes('本小时整页跳转不够'),'detail misses the waiting reason');
+jobsData({pending:[{id:'p',kind:'job_bind',encrypt_id:'11112222',status:'running'}]});
+for(const h of views())assert(h.includes('正在绑定')&&!h.includes('绑定排队中'),'running bind shown as queued');
+jobsData({jobs:[]});
+for(const h of views())assert(h.includes('请先刷新职位列表')&&!h.includes('data-platform-bind'),'unlisted job must not offer bind');
+calls.length=0;await click(el(jobDetail(lc),'data-platform-refresh="liepin"'));
+assert(JSON.stringify(calls[0])===JSON.stringify(['/api/boss/jobs/refresh',{platform:'liepin'}]),'refresh '+JSON.stringify(calls));
+// 职位列表还没取回来时不下结论
+ui.platformJobs={};for(const h of views())assert(!h.includes('请先刷新职位列表')&&!h.includes('data-platform-bind'),'judged before the list was loaded');
+// 已绑定的猎聘岗位和 BOSS 岗位不出现，也不为它们读取
+lc.platform_job={platform:'liepin',encrypt_id:'11112222',title:'数据工程师'};ui.platformJobs={};calls.length=0;
+for(const h of views())assert(!h.includes('data-platform-bind')&&!h.includes('data-job-bind'),'bound job still offers bind');
+assert(!calls.some(c=>c[0].startsWith('/api/boss/jobs?platform=')),'read the liepin list with nothing to bind');
+''', with_sourcing=True)
+
+
+def test_errand_failure_disappears_once_the_same_work_succeeded_12_24():
+    # 12-24 现场：猎聘重新登录、职位列表已读到，面板仍写“最近一次未完成：猎聘登录已失效”。recent 按时间倒序。
+    run_js(BIND_SETUP + r'''
+const fail=(kind,extra={})=>({id:'f',kind,status:'failed',error:'登录已失效',...extra}),ok=(kind,extra={})=>({id:'d',kind,status:'done',...extra}),A={encrypt_id:'a',title:'甲'},B={encrypt_id:'b',title:'乙'};
+const cases=[['later list read',[ok('job_list'),fail('job_list')],false],['failure is the latest',[fail('job_list'),ok('job_list')],true],
+ ['other kind succeeded',[ok('job_bind',A),fail('job_list')],true],['same job bound later',[ok('job_bind',A),fail('job_bind',A)],false],
+ ['another job bound later',[ok('job_bind',B),fail('job_bind',A)],true],['bound without JD, JD read later',[ok('jd_read',A),fail('job_bind',A)],false],
+ ['older unresolved failure behind a resolved one',[ok('job_list'),fail('job_list'),fail('job_bind',A)],true]];
+for(const [name,recent,shown] of cases){
+ jobsData({recent});assert(platformJobsPanel('liepin',null).includes('登录已失效')===shown,'liepin: '+name);
+ ui.bossJobs={jobs:[],pending:[],recent};ui.bossJobsAt=Date.now();assert(bossJobPicker().includes('登录已失效')===shown,'boss: '+name);}
+''', with_sourcing=True)
+
+
+def test_stalled_bind_offers_continue_and_auto_one_does_not_12_25():
+    # 12-25 现场：猎聘一次只绑 1 个，00:03 自动继续做完第二个后，第三个没有下次时间、系统不再自动做；页面不能写“不用重复点”，要给继续的按钮。
+    run_js(BIND_SETUP + r'''
+const p={id:'p',kind:'job_bind',encrypt_id:'11112222',title:'数据工程师',status:'pending'};
+for(const [name,view] of [['list',()=>sourcing()],['detail',()=>jobDetail(lc)]]){
+ jobsData({pending:[p]});const h=view();
+ assert(h.includes('绑定排队中')&&h.includes('继续处理')&&!h.includes('不用重复点'),name+' does not offer to continue');
+ calls.length=0;await click(el(h,'data-platform-refresh="liepin"'));
+ assert(JSON.stringify(calls[0])===JSON.stringify(['/api/boss/jobs/refresh',{platform:'liepin'}]),name+' continue posts '+JSON.stringify(calls));
+ jobsData({pending:[{...p,waiting:'约 00:03 自动继续',auto:true,next_at:Date.now()/1000+600}]});
+ assert(!view().includes('data-platform-refresh'),name+' offers to continue one that resumes by itself');}
+''', with_sourcing=True)

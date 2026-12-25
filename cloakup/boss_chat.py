@@ -13,8 +13,9 @@ import time
 from urllib.parse import urlparse
 
 from .boss_contact import _observation
-from .access import RISK_FLASH_JS,RISK_NOTICE_JS,boss_risk_notice,boss_risk_source,state_risk,stop_for_risk_notice
-from .boss_selectors import inject,selector as registered,chat_row_for,observe as observe_locators,mark_healthy
+from .access import RISK_FLASH_JS,RISK_NOTICE_JS,is_boss_url,boss_risk_notice,boss_risk_source,state_risk,stop_for_risk_notice
+from .boss_selectors import CHALLENGE_RE,inject,selector as registered,chat_row_for,observe as observe_locators,mark_healthy
+from .account_execution import ScrollLimited
 from .sourcing import SourcingError
 
 CHAT_URL = 'https://www.zhipin.com/web/chat/index'
@@ -259,12 +260,13 @@ async def open_menu(session):
             rows=await evaluate(session,ROWS_JS)
             if rows:break
     if not rows:
-        # 列表为空时先做页面健康检查：卡在“加载中”等情况逐级自愈（刷新 → 重置标签页），
+        # 列表为空时先做页面健康检查：卡在“加载中”、内容出不来只刷新 1 次，仍不行按页面级问题暂停任务（12-24 issue #86），
         # 有草稿、掉登录、平台验证时不刷新，交给原有流程处理。
         from . import page_health
         state=await page_health.heal(session,'chat')
         if state.get('reason')=='login_required':raise SourcingError('BOSS 已显示登录表单，请在专用窗口重新登录后继续；未执行联系',error_level='page',error_code='login_required')
         if state.get('reason')=='verification_required':raise SourcingError('平台出现校验，自动沟通已停止',error_level='page',error_code='verification_required')
+        page_health.raise_if_blank(state,'chat')
         if state.get('healed_by'):
             await _checked_menu(session)
             for _ in range(10):
@@ -354,9 +356,9 @@ RECOVERY_GUARD_JS=inject(r'''(()=>{
      !!Array.from(document.querySelectorAll('button')).find(e=>visible(e)&&/^(登录\/注册|扫码登录|密码登录|短信登录)$/.test((e.innerText||'').trim())),
    risk_notice:__RISK_NOTICE__,
    risk_flash:__RISK_FLASH__,
-   challenge:/请完成安全验证|请完成验证|拖动滑块/.test(text)||
+   challenge:__CHALLENGE__.test(text)||
      !!Array.from(document.querySelectorAll('iframe[src*="captcha"],iframe[src*="verify"],[class*="captcha"]')).find(visible)};
-})()''').replace('__RISK_NOTICE__',RISK_NOTICE_JS).replace('__RISK_FLASH__',RISK_FLASH_JS)
+})()''').replace('__RISK_NOTICE__',RISK_NOTICE_JS).replace('__RISK_FLASH__',RISK_FLASH_JS).replace('__CHALLENGE__',CHALLENGE_RE)
 
 
 # 浏览器刚启动或刚打开沟通页时，编辑器和会话列表都还没画出来（两者都是 0）。
@@ -383,13 +385,35 @@ async def _settled_guard_state(page,session=None):
     return state
 
 
+LOGIN_PATHS=('/web/user','/login','/passport','/signin')
+
+
+async def off_chat_problem(session):
+    """当前标签页不是沟通页时只读看一次它是什么页：平台风险提示立即暂停并抛出 PlatformRiskNotice；登录表单、平台验证、登录地址返回原因，都不是返回 None。
+    12-24 现场（issue #86）：沟通页被换成“账号可能存在异常访问行为，请完成以下验证”，原来只看地址，判成登录失效或页面变化。"""
+    from .dom_reader import read_dom
+    page=session.page;url=getattr(page,'url','') or '';state=None
+    if is_boss_url(url):
+        try:state=await read_dom(page,RECOVERY_GUARD_JS)
+        except asyncio.CancelledError:raise
+        except Exception:pass  # 读不出来时按地址判断，与原来相同
+    state=state if isinstance(state,dict) else {}
+    notice,source=state_risk(state)
+    if notice:stop_for_risk_notice(session,notice,source)
+    if state.get('login'):return 'login_required'
+    if state.get('challenge'):return 'verification_required'
+    return 'login_required' if any(p in urlparse(url).path.lower() for p in LOGIN_PATHS) else None
+
+
 async def recover_chat_selection(session):
     """One guarded menu reload. Never discard drafts, bypass login or send."""
     def blocked(reason):return {'status':'blocked','reason':reason,'requires_admin':True,'page_reloaded':False}
     path=urlparse(getattr(session.page,'url','')).path.lower()
-    if any(p in path for p in ('/web/user','/login','/passport','/signin')):return blocked('login_required')
+    if any(p in path for p in LOGIN_PATHS):return blocked(await off_chat_problem(session) or 'login_required')
     try:page=_selection_page(session)
     except ChatSelectionUnavailable as exc:
+        problem=await off_chat_problem(session)
+        if problem:return blocked(problem)
         # 浏览器刚启动时往往还没有沟通页。先打开沟通页再核验，不把整个任务停掉。
         if exc.diagnostics.get('reason')!='page_missing' or not hasattr(session,'navigate'):
             return blocked(exc.diagnostics['reason'])
@@ -399,9 +423,9 @@ async def recover_chat_selection(session):
         except ChatSelectionUnavailable as again:return blocked(again.diagnostics['reason'])
     stage='recover_guard'
     async def guard():
-        if session.page is not page or not is_chat_page(page):return blocked('page_changed')
+        if session.page is not page or not is_chat_page(page):return blocked(await off_chat_problem(session) or 'page_changed')
         state=await _settled_guard_state(page,session)
-        if session.page is not page or not is_chat_page(page):return blocked('page_changed')
+        if session.page is not page or not is_chat_page(page):return blocked(await off_chat_problem(session) or 'page_changed')
         if not isinstance(state,dict):return blocked('editor_unavailable')
         if state.get('login'):return blocked('login_required')
         if state.get('challenge'):return blocked('verification_required')
@@ -453,17 +477,18 @@ LIST_REVEAL_STEPS = 20
 LIST_END_WAITS = 3
 
 
-def _spend_scroll(session, **kw):
+def _spend_scroll(session, kind='scroll', **kw):
     """11-28 第二批 D：程序滚动列表一段计 1 次页面操作（不经过 _act，原来连每分钟上限都绕过）；预算用完时抛异常、不再滚。"""
     spend=getattr(session,'spend_page_action',None)
-    if spend is not None:spend('scroll',**kw)
+    if spend is not None:spend(kind,**kw)
 
 
 async def _paced_scroll(session, scroll, mode):
     """11-28 第三批 B：程序滚动列表一段：先计入页面操作预算（用完就抛、不滚），再走会话现有节奏器（思考间隔、每分钟上限），
     滚完等列表画好（有上限的随机等待，不再固定 0.3 秒一跳）。"""
+    from .account_execution import SCROLL_KIND
     from .pacing import lognormal
-    _spend_scroll(session)
+    _spend_scroll(session,'scroll' if mode=='top' else SCROLL_KIND)  # 低速期另外限制往下滚的次数（ScrollLimited）
     snap=_chat_round(session)
     if snap:snap['at_top']=False
     pacer=getattr(session,'pacer',None)
@@ -481,7 +506,18 @@ async def _paced_scroll(session, scroll, mode):
 
 def begin_list_round(session, round_id, targets=()):
     """开始新一轮：targets 是本轮各岗位需要滚出来的会话（简历申请、待核验原会话、到期的放下会话），合并后滚一遍。"""
+    _note_capped(session,None)
     try:session._chat_list_round={'round':round_id,'targets':list(dict.fromkeys(t for t in targets if t)),'rows':None}
+    except AttributeError:pass
+
+
+def scroll_capped(session):
+    """12-24 issue #86：本轮往下滚动列表到了低速期上限，后面的会话没看到（不等于不在列表里）。"""
+    return bool(getattr(session,'_chat_scroll_capped',None))
+
+
+def _note_capped(session,exc):
+    try:session._chat_scroll_capped=exc
     except AttributeError:pass
 
 
@@ -597,7 +633,8 @@ async def include_chat_rows(session, rows, chat_ids):
                 if snap:snap['revealed'][row['chat_id']]=dict(row);_note_position(session,row['chat_id'],at['pos'])
         return all(chat_id in seen for chat_id in targets)
     # 刚读完列表、列表还停在顶部：顶部这一屏已经读过，直接往下滚。
-    _,end=await _reveal(scroll,collect,session,start='next' if snap and snap.get('at_top') else 'top')
+    try:_,end=await _reveal(scroll,collect,session,start='next' if snap and snap.get('at_top') else 'top')
+    except ScrollLimited as exc:end=False;_note_capped(session,exc)  # 低速期滚到上限：已读到的照常用，没看到的不算找不到
     if snap and _fresh_round(session) is snap:snap['scanned'].update(targets);snap['list_end']=snap['list_end'] or end
     return found
 
@@ -662,7 +699,9 @@ async def select_chat_row(session, chat_id):
                 return bool(count)
             # 11-28 第三批 B：本轮已经滚到过这一行就直接回到那个位置（1 步），找不到才从顶部逐屏找。
             known=_known_position(session,chat_id)
-            if known is None or not await _paced_scroll(session,scroll_list,known) or not await row_visible():
+            try:at_row=known is not None and await _paced_scroll(session,scroll_list,known) and await row_visible()
+            except ScrollLimited:at_row=False  # 滚回顶部不占低速期次数：先看是不是就在第一屏
+            if not at_row:
                 await _reveal(scroll_list,row_visible,session)
             stage='locate'
         if count!=1:
@@ -839,6 +878,7 @@ async def _open_conversation(session, chat_id, receiver, job_title, reload_gate=
     known=None if matches else _known_row(session,chat_id)
     snap=_fresh_round(session)
     if known:matches=[known]
+    elif rows and not matches and snap and chat_id in snap['scanned'] and scroll_capped(session):raise ScrollLimited(session._chat_scroll_capped.next_at)
     elif rows and not matches and snap and chat_id in snap['scanned']:list_end=False  # 11-28 三批终审：缓存不能断定会话已不在列表里
     elif rows and not matches:
         # 虚拟滚动列表只渲染可视范围附近的行：只滚动列表查找，重新读取后再判断唯一性。

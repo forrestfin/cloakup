@@ -100,6 +100,18 @@ async def test_failed_validation_keeps_live_config(scene,monkeypatch):
  assert s.db.get('scenario_apply',job['id'])['status']=='failed'
  assert m.definitions.get(t['id'])==t and not s.catalog()['bindings']
 
+async def test_unexpected_apply_error_is_logged_and_says_validation_never_started_12_24(scene,monkeypatch):
+ # 12-24 现场：建草案时程序出错，页面只说“请查看各任务验证记录”，而验证根本没开始，日志里也没有。
+ import cloakup.logbook as logbook
+ s,lab,m,t,c=scene;template=s.catalog()['templates'][0];seen=[]
+ monkeypatch.setattr(logbook,'exception',lambda category,exc,**fields:seen.append((category,type(exc).__name__,fields)))
+ def broken(tid,body):raise AttributeError('boom')
+ monkeypatch.setattr(lab,'draft',broken)
+ job=s.apply(template['id'],{'expected_revision':1,'task_ids':[t['id']]});await s.workers[job['id']]
+ done=s.db.get('scenario_apply',job['id'])
+ assert done['status']=='failed' and '隔离验收还没有开始' in done['error'] and 'AttributeError' in done['error']
+ assert seen==[('error','AttributeError',{'type':'scenario_apply_failed','apply_id':job['id'],'template_id':template['id'],'task_ids':[t['id']]})]
+
 def test_running_and_incompatible_tasks_cannot_apply(scene):
  s,lab,m,t,c=scene;template=s.catalog()['templates'][0]
  m.account_execution.set_task(t['id'],[c['id']],'running')
