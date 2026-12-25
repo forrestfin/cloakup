@@ -565,7 +565,7 @@ class AttentionStore:
         for r in sorted(runs,key=lambda r:r.get('created') or 0):why.update((r.get('outreach_deferral_reasons') or {}).get(today) or {})
         for cid,n in deferrals.items():
             if n<OUTREACH_BLOCKED_DEFERRALS:continue
-            add('job_outreach_blocked:'+today+':'+cid,'job_outreach_blocked','岗位首聊入口反复失败','岗位「'+case_labels.get(cid,'')+'」今天进入推荐或找人页失败 '+str(n)+' 次'+('，最近一次：'+why[cid] if why.get(cid) else '')+'。已做：只停这个岗位的首聊（稍后自动重试），收件、回复与其他岗位照常。需要：打开执行浏览器查看推荐或找人页能否正常使用、能否选到该岗位；提示城市没有选上的，请核对岗位搜索条件里的城市在找人页的选项里有没有；当天累计次数次日清零，此待办次日自动解除。',
+            add('job_outreach_blocked:'+today+':'+cid,'job_outreach_blocked','岗位首聊入口反复失败','岗位「'+case_labels.get(cid,'')+'」今天进入推荐或找人页失败 '+str(n)+' 次'+('，最近一次：'+why[cid] if why.get(cid) else '')+'。已做：只停这个岗位的首聊（稍后自动重试），收件、回复与其他岗位照常。需要：打开执行浏览器查看推荐或找人页能否正常使用、能否选到该岗位；提示城市没有选上的，请核对岗位搜索条件里的城市在找人页的选项里有没有；提示模型定搜索条件或搜索条件不合格的，请查看模型网关是否可用；当天累计次数次日清零，此待办次日自动解除。',
                 case_id=cid,job_label=case_labels.get(cid,''))
         # 同一岗位当天首聊前初筛连续失败：执行器在成功时清零；各执行器记录合计（只加最近一次失败晚于全部成功的记录），之后有过成功或次日即自动解除。
         screening={};num=lambda v:v if type(v) in (int,float) else 0

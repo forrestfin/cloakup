@@ -1637,3 +1637,31 @@ async def test_owed_question_pointer_is_realigned_once_when_a_round_starts_12_11
  manager=NS(account_execution=a,db=a.db,cases=NS(load=lambda cid:case,list=lambda:[case]),definitions=NS(get=lambda tid:{'config':{'sourcing_mode':'continuous'}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:None)
  with pytest.raises(EndPass):await ap.run_account_executor(manager,{'params':{'new_contacts':False}},object())
  assert order==['realign:boss:case','sync']   # 只看在寻访的岗位
+
+
+@pytest.mark.parametrize('text',['模型定搜索条件暂不可用','模型给出的搜索条件不合格，未使用'])
+async def test_search_plan_model_failure_only_defers_first_contact_issue84_12_24(tmp_path,monkeypatch,text):
+ # 12-24 猎聘现场 09:57（issue #84）：模型网关断了一下（APIConnectionError），定不出搜索条件，整个执行器跟着退出，任务暂停 2 分钟、重启后再只读一轮。
+ # 只该放下这个岗位的首聊约 15 分钟，收件照常；计入当天开聊入口失败（满 3 次由 attention 生成待办），原因写明是模型。
+ from cloakup import autopilot as ap
+ from cloakup.daily_report import _classify
+ from cloakup.job_quota import day_key
+ from cloakup.screening import ScreeningUnavailable
+ a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
+ case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ synced=[];tries=[];events=[];loops=[0]
+ class EndPass(Exception):pass
+ async def checkpoint(job):
+  loops[0]+=1
+  if loops[0]>8:raise EndPass
+ async def sync(*args):synced.append(1);return 1
+ async def contact(*args):tries.append(1);raise ScreeningUnavailable(text)
+ async def sleep(seconds):pass
+ monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap,'first_contact',contact);monkeypatch.setattr(ap.asyncio,'sleep',sleep)
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:case,list=lambda:[case]),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),checkpoint=checkpoint,persist=lambda job:None,event=lambda job,kind,message,**kw:events.append(message))
+ job={'params':{'new_contacts':True}}
+ with pytest.raises(EndPass):await ap.run_account_executor(manager,job,object())
+ today=day_key()
+ assert synced and tries==[1] and a.members()[0]['status']=='running'
+ assert job['outreach_deferrals']=={today:{'case':1}} and job['outreach_deferral_reasons']=={today:{'case':text}}
+ [hit]=[e for e in events if text in e];assert '约 15 分钟后重试' in hit and _classify({'kind':'step','message':hit})==('outreach_entry','retry')

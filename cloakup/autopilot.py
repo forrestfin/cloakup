@@ -3712,6 +3712,7 @@ async def run_account_executor(manager,job,session):
                 if cid is None:continue
                 case=manager.cases.load(cid)
                 job['active_case_id']=cid;job['autopilot_stage']='first_contact'
+                from . import screening
                 from .greeting_policy import GreetingUnavailable,block as block_greeting
                 confirmed=0;outcome=None
                 # 每批提交次数在 1～3 次间随机，避免每轮固定连续打招呼 3 次。
@@ -3746,11 +3747,12 @@ async def run_account_executor(manager,job,session):
                     from .logbook import log
                     log('state',type='action_budget_wait',case_id=cid,scope=exc.scope,actor='executor',reason='action_budget',stage='first_contact',until=until)
                     manager.event(job,'step','首聊暂缓：'+str(exc)+'。不算开聊入口失败，预算恢复后系统自行继续，不需要处理')
-                except SourcingError as exc:
+                except (SourcingError,screening.ScreeningUnavailable) as exc:
+                    # 12-24 猎聘现场（issue #84）：模型网关断了一下，定不出搜索条件（ScreeningUnavailable）原来没人接，整个执行器跟着退出重启；同样只放下这个岗位的首聊。
                     if manager.account_execution.can_send(cid,**ekw):
                         # 登录、平台验证、频繁、账号异常是页面级问题，仍停止任务等人处理；
                         # 其他开聊入口问题（推荐页没加载出来、控件找不到）只暂缓开聊，收件和回复照常。
-                        if page_level(exc,('登录','校验','验证','过于频繁','账号存在异常'),'autopilot.outreach'):raise
+                        if isinstance(exc,SourcingError) and page_level(exc,('登录','校验','验证','过于频繁','账号存在异常'),'autopilot.outreach'):raise
                         due[cid]=time.time()+jitter(900)
                         from .logbook import log
                         log('state',type='outreach_deferred',case_id=cid,reason=str(exc)[:200])
