@@ -159,7 +159,7 @@ def label_platform_todos(desired,members,cases,runs,errands):
         if isinstance(item.get('detail'),str):item['detail']=item['detail'].replace('BOSS',label)
 
 
-AUTO_CLOSE_ONLY=('manual_stop','plan_missing','schedule_never_runs','notifications_unconfigured','notifications_rejected','launcher_halted','audit_migration_failed','platform_report_failed','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift','browser_isolation',
+AUTO_CLOSE_ONLY=('manual_stop','plan_missing','schedule_never_runs','notifications_unconfigured','notifications_rejected','launcher_halted','audit_migration_failed','platform_report_failed','ops_report_failed','ops_report_blocked','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift','browser_isolation',
                  # 12-02 猎聘第 3b 批 Task 5：招呼语含联系方式的待办只随岗位话术改好关闭。fix round 1：代点待办、开聊弹窗对不上的待办可以写说明手动关闭
                  # （分别是决定不联系这一位、让下一批在页面上重新核对；执行器在安全点照此处理记录）。
                  'liepin_greeting_contact',
@@ -1110,6 +1110,22 @@ class AttentionStore:
                     add('platform_report_failed:'+report['id'],'platform_report_failed',report['label']+' 平台日报 '+report['day']+' 没能发出',
                         '系统按设置用飞书把这份日报发给 '+str(delivery.get('recipient') or '收件人')+'，重试 '+str(delivery.get('attempts'))+' 次仍失败：'+str(delivery.get('error') or '原因未记录')+'。报告已保存在 data/reports/'+report['day']+'-'+report['platform']+'.html。'
                         '需要：检查飞书应用的可用范围是否包含收件人、是否有给用户发消息和按邮箱查用户的权限；处理好后在工作台“日报”里重新发送，发出后此待办自动关闭。')
+        # 12-26 日报上传：没传上去、或查出可能含候选人信息没有上传，各一条；补传成功或关掉上传后自动关闭。
+        from .ops_report import UPLOADS as OPS_UPLOADS, settings as ops_settings
+        if ops_settings(self.db)['enabled']:
+            uploads=sorted(self.db.list(OPS_UPLOADS),key=lambda r:r['id'])
+            days=lambda rows:'、'.join(r['id'].replace(':boss',' BOSS').replace(':liepin',' 猎聘') for r in rows[-6:])
+            failed=[r for r in uploads if r.get('status')=='failed'];blocked=[r for r in uploads if r.get('status')=='blocked']
+            if failed:
+                add('ops_report_failed','ops_report_failed',f'{len(failed)} 份日报没能上传到仓库',
+                    '发生了什么：'+days(failed)+' 的日报没能上传，原因：'+str(failed[-1].get('error') or '未记录')+'。已做：系统已停止重试这几份，寻访不受影响，日报仍在本机 data/reports/。'
+                    '需要：按原因处理（令牌写在 data/docker/ops.env，改完要重启），然后在“执行环境”的“日报上传”点“测试上传”；通过后系统自动补传，此待办自动关闭。',count=len(failed))
+            if blocked:
+                kinds={'phone':'手机号','email':'邮箱','conversation':'会话编号','feishu':'飞书编号','candidate':'候选人姓名或称呼'}
+                hits='、'.join(sorted({('岗位名' if str(path).startswith('jobs') else '其他字段')+'里像'+kinds.get(kind,'身份信息') for r in blocked for kind,path in r.get('violations') or []}))
+                add('ops_report_blocked','ops_report_blocked',f'{len(blocked)} 份日报可能含候选人信息，没有上传',
+                    '发生了什么：上传前检查 '+days(blocked)+' 的日报，发现'+hits+'。已做：这几份没有上传，寻访不受影响。'
+                    '需要：是岗位名的，请改掉岗位名里的这类文字；其他字段请把这条待办告诉开发者。改好后在“执行环境”的“日报上传”点“测试上传”，系统重新检查并补传，此待办自动关闭。',count=len(blocked))
         # 12-04 管理员“以仓库为准”：方案更新（或任务还没用上方案）后提醒管理员核对原文并一键应用；全部用上后自动关闭。
         # 方案里有发给候选人的话术和提示词，按约束 6 和“新话术先给管理员确认”，不由系统自动应用。
         from .scenario_workspace import pending_apply

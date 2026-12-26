@@ -57,6 +57,7 @@ def load_env(root: Path) -> dict[str, str]:
     """工作台进程的环境变量（只返回要加上的部分）；值为空的不放进去。"""
     folder = root / 'data' / 'docker'
     values = {**_read_env_file(folder / 'runtime.env'), **_read_env_file(folder / 'lark.env')}
+    values.update({k: v for k, v in _read_env_file(folder / 'ops.env').items() if k == 'CLOAKUP_OPS_TOKEN'})  # 12-26 日报上传的令牌：这个文件只认这一项
     password = folder / 'postgres-password'
     if not password.exists():raise SystemExit('找不到 ' + str(password) + '：没有数据库密码，工作台无法连接本机 Postgres。请先按迁移文档建好数据库并放入密码文件，再运行启动器。')
     values.setdefault('CLOAKUP_SCHEME_SOURCE', '0')  # 12-04：Windows 机器默认跟随仓库里的方案；调方案的那台在 runtime.env 写 CLOAKUP_SCHEME_SOURCE=1

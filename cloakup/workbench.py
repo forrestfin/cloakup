@@ -1483,10 +1483,13 @@ class Workbench:
         from .platform_report import CHECK_INTERVAL, ensure
         if time.time()-getattr(self,'_platform_report_checked_at',0)<CHECK_INTERVAL:return []
         self._platform_report_checked_at=time.time()
-        try:done=await asyncio.to_thread(ensure,self)
-        except Exception:
-            logging.getLogger('cloakup').exception('平台日报生成或发送失败')
-            return []
+        done=[]
+        try:done+=await asyncio.to_thread(ensure,self)
+        except Exception:logging.getLogger('cloakup').exception('平台日报生成或发送失败')
+        # 12-26：打开“日报上传”时把脱敏数据上传到私有仓库；出错只记日志，不影响日报和寻访。
+        from .ops_report import ensure as upload
+        try:done+=await asyncio.to_thread(upload,self)
+        except Exception:logging.getLogger('cloakup').exception('日报上传失败')
         if done:logging.getLogger('cloakup').info('平台日报：%s',', '.join(done))
         return done
 
@@ -3121,6 +3124,9 @@ def make_server(manager: Workbench, port: int = 8765):
                     # 12-07 管理员：平台日报（按平台）列表与发送设置。
                     from .platform_report import listing as pr_listing, settings as pr_settings
                     self.send({'reports':pr_listing(manager.db),'settings':pr_settings(manager.db)})
+                elif path == '/api/ops-report':
+                    from .ops_report import overview
+                    self.send(overview(manager.db))
                 elif re.fullmatch(r'/api/platform-reports/\d{4}-\d{2}-\d{2}-(boss|liepin)\.(md|html)',path):
                     from .platform_report import KIND as PR_KIND
                     name=path.rsplit('/',1)[1];stem,ext=name.rsplit('.',1);report=manager.db.get(PR_KIND,stem[:10]+':'+stem[11:])
@@ -3250,6 +3256,10 @@ def make_server(manager: Workbench, port: int = 8765):
                 elif re.fullmatch(r'/api/tasks/[a-f0-9]{32}/platform-cases',self.path):
                     async def platform_case_action():return manager.create_platform_case(self.path.split('/')[3],body)
                     result=manager.call(platform_case_action())
+                elif self.path in ('/api/ops-report/settings','/api/ops-report/test'):
+                    from . import ops_report
+                    if self.path.endswith('/test'):result=ops_report.test_upload(manager)
+                    else:ops_report.save_settings(manager.db,body if isinstance(body,dict) else {});result=ops_report.overview(manager.db)
                 elif self.path=='/api/platform-reports/settings':
                     from .platform_report import save_settings
                     result=save_settings(manager.db,body if isinstance(body,dict) else {})

@@ -1,0 +1,26 @@
+# 复制到私有仓库的 .github/workflows/ledger.yml。上海时间每晚 23:00 归并当天的日报。
+name: ledger
+on:
+  schedule:
+    - cron: '0 15 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: cloakup-ledger
+  cancel-in-progress: false
+
+jobs:
+  ledger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 ledger.py
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

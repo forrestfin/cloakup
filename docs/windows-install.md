@@ -219,13 +219,14 @@
 
 ## 5. 凭据与数据库
 
-凭据只放在 `D:\cloakup\data\docker\`（`data\` 不进 git），不打印、不提交。需要三个文件：
+凭据只放在 `D:\cloakup\data\docker\`（`data\` 不进 git），不打印、不提交。文件如下：
 
 | 文件 | 内容 | 必需 |
 |---|---|---|
 | `postgres-password` | 数据库用户 `cloakup` 的密码（一行） | 是 |
 | `runtime.env` | 模型网关、模型名、CloakBrowser 许可等（`键=值`，每行一个） | 是 |
 | `lark.env` | 飞书 `LARK_APP_ID`、`LARK_APP_SECRET` | 否 |
+| `ops.env` | 日报上传的令牌 `CLOAKUP_OPS_TOKEN`（做法见 `ops/README.md`） | 否 |
 
 先建目录：
 ```bat
@@ -469,6 +470,7 @@ curl.exe http://127.0.0.1:8766/api/health
   findstr /i "risk_flash risk_notice untyped_error_fallback UnicodeDecodeError gbk" data\logs\*-<日期>.jsonl
   ```
 - **节奏每天不一样，属正常**：每个平台每天开工比 9:30／13:30 晚 3–20 分钟、收工比 12:00／20:00 早 0–15 分钟；每天的首聊上限是当前级别值的 85%–100%；读沟通列表的间隔和连续工作时长也每天浮动。刚到 9:30 没动静不用处理。
+- **日报上传**（可选，默认关闭）：把不含候选人信息的日报数据每晚传到一个私有仓库，由仓库归并问题、发现漏报。做法见 `ops/README.md`；令牌写在 `data\docker\ops.env`。
 - **平台日报**：每个平台每天 20:30 后生成一份（程序错误与中断、业务漏斗、机器人特征分析），存 `data\reports\<日期>-<平台>.md` 和 `.html`；停机错过的，下次启动后补生成（最多补 3 天）。看过一两份、确认内容合适后，可打开用飞书自动发送（默认不发；需要 §5.1 的 `lark.env`）。设置存在本机库里，工作台页面上还没有入口，在 `cloakup` 的 cmd 里（先运行 §0 的三行）把收件人换成实际的飞书邮箱后运行：
   ```bat
   .venv\Scripts\python.exe -c "import json,urllib.request as u;b='http://127.0.0.1:8766';t=json.loads(u.urlopen(b+'/api/state').read(),strict=False)['token'];print(u.urlopen(u.Request(b+'/api/platform-reports/settings',json.dumps({'recipient':'<收件人飞书邮箱>','enabled':True}).encode(),{'Content-Type':'application/json','X-Cloakup-Token':t})).read().decode())"

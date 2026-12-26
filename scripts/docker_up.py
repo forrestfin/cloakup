@@ -28,6 +28,14 @@ if lark_file.exists():
         key,value=line.split('=',1)
         if key in ('LARK_APP_ID','LARK_APP_SECRET') and key not in os.environ and value:
             env[key]=value
+# 12-26 日报上传：令牌只在 ops.env；容器里没有 git，把最近的提交号一并传进去。
+ops_file=root/'data/docker/ops.env'
+if ops_file.exists() and 'CLOAKUP_OPS_TOKEN' not in os.environ:
+    for line in ops_file.read_text().splitlines():
+        key,_,value=line.strip().partition('=')
+        if key.strip()=='CLOAKUP_OPS_TOKEN' and value.strip():env['CLOAKUP_OPS_TOKEN']=value.strip()
+try:env['CLOAKUP_CODE_COMMITS']=','.join(subprocess.run(['git','log','-200','--format=%h'],cwd=root,capture_output=True,text=True).stdout.split())
+except OSError:env['CLOAKUP_CODE_COMMITS']=''
 if '--reuse-runtime' in sys.argv:
     # Reuse only this local app's already-authorized credentials during updates.
     # 已停止（docker compose stop）的容器也保留着原来的环境变量，同样可以复用；

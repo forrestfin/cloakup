@@ -55,9 +55,9 @@ def test_report_is_per_platform_with_errors_pauses_and_model_calls(env):
     manager, boss, lp = env
     r = pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'liepin', now=at(21, 0))
     assert r['id'] == '2026-12-07:liepin' and r['complete']
-    assert r['errors'] == [{'exception': 'SourcingError', 'where': 'liepin_chat.py:read_conversation:757', 'count': 2, 'first': at(10, 30), 'last': at(10, 40), 'stage': 'sync_history'}]
+    assert r['errors'] == [{'exception': 'SourcingError', 'where': 'liepin_chat.py:read_conversation:757', 'file': 'liepin_chat.py', 'function': 'read_conversation', 'count': 2, 'first': at(10, 30), 'last': at(10, 40), 'stage': 'sync_history'}]
     assert [p['minutes'] for p in r['pauses']] == [3] and r['restarts']['auto_restart'] == {'started': 1}
-    assert {'name': '浏览器在空闲时断开', 'count': 1} in r['signals'] and r['model']['timeouts'] == 1 and r['model']['max_seconds'] == 130
+    assert {'code': 'browser_idle_closed', 'name': '浏览器在空闲时断开', 'count': 1} in r['signals'] and r['model']['timeouts'] == 1 and r['model']['max_seconds'] == 130
     assert r['funnel']['totals']['first_contacts'] == 1 and r['funnel']['jobs'] == ['测试职位B']
     assert r['behaviour']['metrics']['path_repeat_share'] == 1.0  # 60 次同样的点击：所有 6 步窗口都一样，占比 100%，不会超过
     b = pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'boss', now=at(21, 0))
@@ -197,3 +197,12 @@ def test_first_contact_submit_rate_is_reported_12_20(env):
     assert r['submit'] == {'submitted': 1, 'refused': 4, 'causes': {'没能完成选择（contact.job_option）': 2, '职位对不上': 1, '备用招呼语对不上': 1}}
     assert '开聊提交：成功 1，没有提交 4（没能完成选择（contact.job_option） 2' in r['markdown'] and '⚠️ 多数开聊没有提交' in r['markdown']
     assert pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'boss', now=at(21, 0))['submit']['refused'] == 0
+
+
+def test_flags_signals_and_errors_carry_stable_codes_12_26(env):
+    # 日报入库：跨天、跨机器认同一个问题靠固定代号，不靠文字。
+    manager, _, _ = env;r = pr.build(manager.db, manager.cases.list(), manager.root, DAY, 'liepin', now=at(21, 0))
+    assert 'uniform_gap' in {f['code'] for f in r['behaviour']['flags']}
+    assert {'browser_idle_closed'} <= {s['code'] for s in r['signals']}
+    assert (r['errors'][0]['file'], r['errors'][0]['function']) == ('liepin_chat.py', 'read_conversation')
+    assert [c for c, _, _ in pr.SIGNALS] == ['browser_idle_closed', 'browser_license', 'unknown_popup', 'login', 'risk_notice', 'account_incident', 'verify_failed', 'action_budget', 'navigate_budget', 'executor_error', 'auto_restart']
