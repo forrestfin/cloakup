@@ -18,7 +18,7 @@ from pathlib import Path
 
 KIND = 'platform_report'
 SETTINGS = 'platform_report_settings'
-VERSION = 1
+VERSION = 2  # 12-26：日报入库要用的固定代号、风险次数、暂停分类和待办类型
 PLATFORMS = ('boss', 'liepin')
 LABELS = {'boss': 'BOSS', 'liepin': '猎聘'}
 READY_AT = (20, 30)
@@ -306,15 +306,26 @@ def pauses_section(db, platform, attr, start, end, now, events, tz):
     for p in _pauses(db, start, end, events, now):
         if attr.tasks.get(p['task_id']) != platform:continue
         rows.append({'paused': _clock(p['paused_at'], tz), 'resumed': _clock(p['resumed_at'], tz) if p['resumed_at'] else '未恢复',
-                     'minutes': p['minutes'], 'reason': p.get('reason') or '—', 'resumed_by': p.get('resumed_by') or '—'})
+                     'minutes': p['minutes'], 'reason': p.get('reason') or '—', 'resumed_by': p.get('resumed_by') or '—', 'cause': p.get('cause')})
     return rows
 
 
-def todos_section(db, platform, attr):
+def risks_section(states, platform, attr):
+    """12-26 当天真正出现的平台风险提示、BOSS 账号异常（登录失效、要求验证）各几次：取状态日志，不按事件文字数（说明文字里也常带“风险提示”）。"""
+    counts = Counter()
+    for s in states:
+        if s.get('type') == 'platform_risk_notice' and s.get('step') in ('paused', 'recorded') and s.get('level') != 'access':
+            owner = attr.of(s) or next((attr.tasks[t] for t in s.get('task_ids') or [] if t in attr.tasks), None)
+            if owner == platform:counts['risk_notice'] += 1
+        elif s.get('type') == 'account_incident' and s.get('step') == 'opened' and s.get('platform') == platform and s.get('reason') != 'platform_risk':counts['account_incident'] += 1
+    return dict(counts)
+
+
+def todos_section(db, platform, attr, field='title'):
     counts = Counter()
     for a in db.list('attention'):
         if a.get('status') == 'resolved':continue
-        if attr.of(a) == platform:counts[a.get('title') or a.get('kind')] += 1
+        if attr.of(a) == platform:counts[a.get(field) or a.get('kind')] += 1
     return dict(counts.most_common())
 
 
@@ -331,7 +342,8 @@ def build(db, cases, root, day: date, platform: str, *, now=None):
               'submit': submit_section(states, platform, attr, behaviour['metrics']['first_contacts']),
               'restarts': restarts_section(states, platform, attr), 'handovers': handovers_section(states, platform, db), 'pauses': pauses_section(db, platform, attr, start, end, now, events, tz),
               'validations': validations_section(db, platform, attr, start, end), 'model': model_section(models),
-              'funnel': funnel_section(cases, platform, start, end, db), 'behaviour': behaviour, 'todos': todos_section(db, platform, attr)}
+              'funnel': funnel_section(cases, platform, start, end, db), 'behaviour': behaviour, 'todos': todos_section(db, platform, attr),
+              'todo_kinds': todos_section(db, platform, attr, 'kind'), 'risks': risks_section(states, platform, attr)}
     report['markdown'] = render_markdown(report)
     report['html'] = render_html(report['markdown'], f"{LABELS[platform]} 平台日报 {day.isoformat()}")
     return report
