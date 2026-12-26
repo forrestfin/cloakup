@@ -656,8 +656,12 @@ async def _fill_form(session, page, conditions):
         # 打开时带着上次留下的条件：先清空一次，清不掉就不搜（免得和上次的条件叠在一起）。
         await _click(session, page, SEARCH_PATH, [('search.clear', None)])
         await _pause()
-        form = await _settle_form(page)  # 清空后结果区会重新加载
-        if not isinstance(form, dict) or form.get('chips'):raise _item('猎聘找人页上次留下的条件清不掉，未搜索')
+        # 清空后结果区会重新加载。12-25 猎聘现场（issue #96）：原来只等加载完，页面还没反应过来就读到旧标签、误判清不掉；要等到旧标签也没了（同一上限，只读，不重点）。
+        form = await _until(page, SEARCH_PATH, FORM_JS, lambda v: _settled(v) and not v.get('chips'))
+        if not isinstance(form, dict) or form.get('chips'):
+            seen = form if isinstance(form, dict) else {}
+            log('state', type='liepin_search', step='conditions_not_cleared', chips=seen.get('chips'), loading=seen.get('loading'))  # 只记个数，不记标签文字
+            raise _item('猎聘找人页上次留下的条件清不掉，未搜索')
     for field in CITY_NAMES:  # 选不了就先停，不白填其他条件
         if conditions.get(field) and _settled(form) and (form.get(field) or []).count(conditions[field]) != 1:raise _city_error(field, conditions[field], '（页面选项里没有）')
     keywords = conditions['keywords']
