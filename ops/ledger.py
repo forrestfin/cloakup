@@ -1,0 +1,178 @@
+"""私有仓库里每晚运行的归并脚本：把各台机器上传的日报归并成“一个问题一张 issue”，发现漏报，按之后几天的数据关单。
+只用标准库。每次都从最近 90 天的日报重新算，不做累加，所以重跑、补交、覆盖上传的结果都一样。
+安装见 ops/README.md；设计见 docs/superpowers/specs/2026-12-26-ops-report-loop-design.md。"""
+import json
+import re
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+SCHEMA = 1
+LOOKBACK_DAYS = 90
+RUN_DAY_ACTIONS = 30  # 页面操作满这么多次才算运行日
+FIXED_DAYS = 3  # 修好的代码上线后，连续这么多个运行日没再出现就关单
+QUIET_DAYS = 7  # 没有修复提交时要这么多个运行日
+ACTIVE_MACHINE_DAYS = 7  # 这么多天没交日报的机器不再等它验证
+WINDOW = 14
+SHANGHAI = timezone(timedelta(hours=8))
+TRUSTED = ('OWNER', 'MEMBER', 'COLLABORATOR')
+PLATFORMS = {'boss': 'BOSS', 'liepin': '猎聘'}
+RISKS = {'risk_notice': '平台风险提示', 'account_incident': '账号异常（登录失效或要求验证）'}
+BEHAVIOURS = {'outside_window': '执行时段外有页面操作', 'uniform_gap': '操作间隔过于均匀', 'burst': '短时操作过密', 'read_no_reply': '打开会话却没回复偏多', 'view_no_contact': '看了资料大多没开聊', 'reopen': '同一会话反复打开',
+              'chase_burst': '主动追聊集中发送', 'chase_repeat': '同一句追聊重复', 'greeting_repeat': '同一句招呼语重复', 'path_repeat': '操作路径高度重复', 'no_rest': '长时间运行没有休息'}
+SIGNALS = {'browser_idle_closed': '浏览器在空闲时断开', 'browser_license': '浏览器授权未通过', 'unknown_popup': '看不懂的弹窗', 'login': '登录失效', 'verify_failed': '会话核验失败', 'action_budget': '页面操作额度用满',
+           'navigate_budget': '整页跳转额度用满', 'executor_error': '执行器出错', 'auto_restart': '自动重启'}
+ADVICE = {'risk': '先人工登录查看账号状态和平台通知，再对照当天日报的操作量和操作节奏找原因。这类单子只由管理员关闭。',
+          'missing': '看这台机器是否开着、工作台是否在运行、令牌是否过期；补交后自动关单。机器不再使用就评论 `/retire`。',
+          'idle': '任务应该在运行，但全天没有页面操作：看执行器状态、待办和程序错误。',
+          'behaviour': '对照当天日报里的指标找是哪一类操作造成的，优先从代码里消除重复操作。',
+          'error': '按代码位置定位根因，先写能复现的测试再改。', 'signal': '看当天日报和本机日志里的对应记录，确认是偶发还是持续。'}
+
+
+def report_day(now: datetime) -> date:
+    """该检查哪一天：上海时间 22 点前看前一天（定时任务晚跑过了零点、白天手动运行都不会把还没到时间的当成漏交）。"""
+    local = now.astimezone(SHANGHAI)
+    return local.date() if local.hour >= 22 else local.date() - timedelta(days=1)
+
+
+def _time(text) -> datetime:return datetime.fromisoformat(str(text).replace('Z', '+00:00'))
+def _day(text) -> date:return date.fromisoformat(text)
+
+
+def _valid(r, path):
+    assert isinstance(r, dict) and r['schema'] == SCHEMA, '版本不认识'
+    assert (r['machine'], f"{r['day']}-{r['platform']}") == (path.parent.name, path.stem) and r['platform'] in PLATFORMS, '内容与文件名不一致'
+    _day(r['day']);float(r['generated_at']);float(r['metrics'].get('page_actions') or 0)
+    assert all(isinstance(c, str) for c in r['code']['recent']) and all(isinstance(p['key'], str) and p['priority'] in ('top', 'normal') and isinstance(p['count'], int) for p in r['problems']), '字段不对'
+
+
+def load(root: Path):
+    """读全部日报和机器登记。坏掉或版本不认识的只跳过那一份，并说明是哪一份。"""
+    reports, machines, skipped = [], {}, []
+    for path in sorted((root / 'reports').glob('*/*.json')):
+        try:r = json.loads(path.read_text(encoding='utf-8'));_valid(r, path);reports.append(r)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, AssertionError) as exc:skipped.append(f'{path.relative_to(root)}：{type(exc).__name__}')
+    for path in sorted((root / 'machines').glob('*.json')):
+        try:
+            m = json.loads(path.read_text(encoding='utf-8'));assert m['machine'] == path.stem and isinstance(m['platforms'], dict);float(m['updated_at']);machines[path.stem] = m
+        except (OSError, ValueError, KeyError, TypeError, AssertionError) as exc:skipped.append(f'{path.relative_to(root)}：{type(exc).__name__}')
+    return reports, machines, skipped
+
+
+def _commands(issue, pattern):
+    """可信的人（仓库所有者、成员、协作者）在评论里单独一行写的命令：[(参数, 时间)]。"""
+    return [(m, _time(c['created_at'])) for c in issue.get('comments') or [] if c.get('author_association') in TRUSTED for m in re.findall(pattern, c.get('body') or '', re.M)]
+
+
+def retired(issues, reports) -> set[str]:
+    """评论过 /retire、之后也没再交过日报的机器。之后又交了日报就恢复检查。"""
+    out = set()
+    for i in issues:
+        if not i['key'].startswith('missing:'):continue
+        name = i['key'].split(':')[1]
+        for _, at in _commands(i, r'^/retire\s*$'):
+            if not any(r['machine'] == name and r['generated_at'] > at.timestamp() for r in reports):out.add(name)
+    return out
+
+
+def _window(reports, day):return [r for r in reports if day - timedelta(days=LOOKBACK_DAYS) < _day(r['day']) <= day]
+
+
+def _missing(reports, machines, day, out_of_use):
+    found = {}
+    for name, m in machines.items():
+        if name in out_of_use:continue
+        for platform in m['platforms']:
+            days = {_day(r['day']) for r in reports if r['machine'] == name and r['platform'] == platform and _day(r['day']) <= day}
+            first = max(days) + timedelta(days=1) if days else datetime.fromtimestamp(m['updated_at'], SHANGHAI).date()
+            if first > day:continue
+            first = max(first, day - timedelta(days=LOOKBACK_DAYS - 1));gone = [first + timedelta(days=i) for i in range((day - first).days + 1)]
+            found[f'missing:{name}:{platform}'] = [(g.isoformat(), 1, 'top', name, None) for g in gone]
+    return found
+
+
+def problems(reports, machines, day: date, retired: set[str]) -> dict[str, dict]:
+    seen = _missing(reports, machines, day, retired)
+    for r in _window(reports, day):
+        for p in r['problems']:seen.setdefault(p['key'], []).append((r['day'], p['count'], p['priority'], r['machine'], r['code'].get('commit')))
+    window = [(day - timedelta(days=i)).isoformat() for i in range(WINDOW - 1, -1, -1)];out = {}
+    for key, rows in seen.items():
+        last = max(r[0] for r in rows)
+        out[key] = {'priority': 'top' if any(r[0] == last and r[2] == 'top' for r in rows) else 'normal', 'first_day': min(r[0] for r in rows), 'last_day': last, 'days': len({r[0] for r in rows}), 'total': sum(r[1] for r in rows),
+                    'machines': sorted({r[3] for r in rows}), 'commits': list(dict.fromkeys(r[4] for r in sorted(rows, reverse=True, key=lambda r: r[0]) if r[4]))[:5], 'last14': {w: sum(r[1] for r in rows if r[0] == w) for w in window}}
+    return out
+
+
+def _runs(report, commit):return any(c.startswith(commit) or commit.startswith(c) for c in report['code']['recent'] if c)
+
+
+def verdict(problem_key: str, reports, machines, day: date, fixed) -> tuple[str, str]:
+    """这个问题现在该开着还是可以关（漏报另算，见 plan）。"""
+    if problem_key.startswith('risk:'):return 'open', '风险提示和账号异常只由管理员关闭'
+    rows = _window(reports, day);hits = [r for r in rows if any(p['key'] == problem_key for p in r['problems'])]
+    if not hits:return 'close', f'最近 {LOOKBACK_DAYS} 天没有再出现'
+    if fixed:
+        for name in {r['machine'] for r in hits}:
+            live = [r['day'] for r in rows if r['machine'] == name and _runs(r, fixed)]
+            # 修复上线的第二天起又出现过：这次修复没管用，按没有修复算。上线当天的可能发生在更新之前。
+            if live and any(r['machine'] == name and r['day'] > min(live) and _runs(r, fixed) for r in hits):fixed = None;break
+    active = {r['machine'] for r in rows if (day - _day(r['day'])).days < ACTIVE_MACHINE_DAYS}
+    recent = {r['machine'] for r in hits if (day - _day(r['day'])).days < WINDOW} & active or {r['machine'] for r in hits} & active
+    if not recent:return 'open', '出现过的机器最近都没交日报，不能算好了'
+    ways = set()
+    for name in recent:
+        mine = [r for r in hits if r['machine'] == name];last = max(r['day'] for r in mine);platforms = {r['platform'] for r in mine}
+        after = [r for r in rows if r['machine'] == name and r['platform'] in platforms and r['day'] > last and (r['metrics'].get('page_actions') or 0) >= RUN_DAY_ACTIONS]
+        if fixed and len({r['day'] for r in after if _runs(r, fixed)}) >= FIXED_DAYS:ways.add('fixed')
+        elif len({r['day'] for r in after}) >= QUIET_DAYS:ways.add('quiet')
+        else:return 'open', f'{name} 还没跑够验证天数'
+    if ways == {'fixed'}:return 'close', f'修复 {fixed} 上线后，出现过的机器都有 {FIXED_DAYS} 个以上运行日没再出现'
+    return 'close', f'未修复，未再出现：出现过的机器都有 {QUIET_DAYS} 个以上运行日没再出现'
+
+
+def title(key: str) -> str:
+    kind, _, rest = key.partition(':');a, _, b = rest.partition(':');name = PLATFORMS.get
+    if kind in ('missing', 'idle'):return f"{'没收到日报' if kind == 'missing' else '应该在运行却全天没有操作'}：{a} {name(b, b)}"
+    if kind == 'error':return f'程序错误 {a}：{b}'
+    return f'[{name(a, a)}] ' + {**RISKS, **BEHAVIOURS, **SIGNALS}.get(b, b)
+
+
+def body(problem: dict, key: str) -> str:
+    p = problem
+    return '\n'.join([f'<!-- cloakup-problem: {key} -->', f"**首次** {p['first_day']}　**最近** {p['last_day']}　**出现** {p['days']} 天、共 {p['total']} 次", '', f"- 机器：{'、'.join(p['machines'])}", f"- 出现时的代码：{'、'.join(p['commits']) or '—'}",
+                      f"- 建议：{ADVICE.get(key.split(':')[0], '')}", '', '| 日期 | 次数 |', '| --- | --- |', *[f'| {d} | {n or "·"} |' for d, n in p['last14'].items()], '',
+                      '修好后评论 `/fixed 提交号`（单独一行），代码上线并连续 3 个运行日没再出现就自动关单。以上内容由脚本每晚重写，请把说明写在评论里。', ''])
+
+
+def _resumed(issue, key, reports, day):
+    if _commands(issue, r'^/retire\s*$') and not any(r['machine'] == key.split(':')[1] and _day(r['day']) == day for r in reports):return '这台机器已标记停用，不再检查漏报；它再交日报时自动恢复检查'
+    _, name, platform = key.split(':');got = {r['day']: r.get('late') for r in reports if r['machine'] == name and r['platform'] == platform}
+    start = _time(issue['created_at']).astimezone(SHANGHAI).date();days = [(start + timedelta(days=i)).isoformat() for i in range((day - start).days + 1)]
+    lost, late = [d for d in days if d not in got], [d for d in days if got.get(d)]
+    return '日报已恢复，或这个平台已没有任务' + (f"；缺 {'、'.join(lost)}" if lost else '') + (f"；补交 {'、'.join(late)}" if late else '')
+
+
+def _closed_day(issue):
+    """关单算在哪一天：夜里过了零点才关的，算前一天。"""
+    return (_time(issue['closed_at']) - timedelta(hours=6)).astimezone(SHANGHAI).date().isoformat() if issue.get('closed_at') else ''
+
+
+def plan(problems: dict, issues, reports, machines, day: date) -> list[dict]:
+    """现有 issue 与应有状态的差别，变成一串动作；没有差别就是空的。"""
+    known = {};actions = []
+    for i in sorted(issues, key=lambda i: i['number']):known.setdefault(i['key'], i)
+    for key in sorted({*problems, *known}):
+        p, i = problems.get(key), known.get(key)
+        if key.startswith('missing:'):state, note = ('open', '') if p else ('close', _resumed(i, key, reports, day))
+        else:
+            fixes = sorted(_commands(i, r'^/fixed\s+([0-9a-f]{7,40})\s*$'), key=lambda c: c[1]) if i else []
+            state, note = verdict(key, reports, machines, day, fixes[-1][0] if fixes else None)
+        text = body(p, key) if p else None
+        base = {'key': key, 'number': i and i['number'], 'title': title(key), 'body': text, 'priority': p['priority'] if p else 'normal', 'note': note}
+        if not i:
+            if state == 'open':actions.append({**base, 'do': 'create'})
+        elif i['state'] == 'closed':
+            if state == 'open' and p and p['last_day'] > _closed_day(i):actions.append({**base, 'do': 'reopen', 'note': f"{p['last_day']} 又出现了，重新打开"})
+        elif state == 'close':actions.append({**base, 'do': 'close'})
+        elif p and p['priority'] == 'top' and 'top' not in i['labels']:actions.append({**base, 'do': 'raise', 'note': '升为优先处理'})
+        elif p and (i.get('body') or '').replace('\r\n', '\n').strip() != text.strip():actions.append({**base, 'do': 'update'})
+    return actions
