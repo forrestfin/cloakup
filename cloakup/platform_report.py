@@ -109,23 +109,25 @@ def errors_section(errors, platform, attr):
     for e in errors:
         if not e.get('exception') or attr.of(e) != platform:continue
         key = (e['exception'], _top_frame(e))
-        g = groups.setdefault(key, {'exception': key[0], 'where': key[1], 'count': 0, 'first': e['at'], 'last': e['at'], 'stage': e.get('stage')})
+        last = (e.get('frames') or [{}])[-1]
+        g = groups.setdefault(key, {'exception': key[0], 'where': key[1], 'file': last.get('file') or '', 'function': last.get('function') or '', 'count': 0, 'first': e['at'], 'last': e['at'], 'stage': e.get('stage')})
         g['count'] += 1;g['first'] = min(g['first'], e['at']);g['last'] = max(g['last'], e['at'])
     return sorted(groups.values(), key=lambda g: -g['count'])
 
 
+# 每项：固定代号（日报入库按它跨天认同一个问题，不改名）、名称、事件文字里的关键词。
 SIGNALS = (
-    ('浏览器在空闲时断开', ('执行浏览器在空闲时已关闭',)),
-    ('浏览器授权未通过', ('CloakBrowser 授权未通过', '浏览器授权校验暂未通过')),
-    ('看不懂的弹窗', ('未识别的弹窗',)),
-    ('登录失效', ('登录已失效', '需要重新登录')),
-    ('平台风险提示', ('风险提示',)),
-    ('BOSS 账号异常（登录失效、要求验证）', ('BOSS 账号异常：',)),
-    ('会话核验失败', ('恢复核验',)),
-    ('页面操作额度用满', ('页面操作已达上限',)),
-    ('整页跳转额度用满', ('整页跳转已达上限',)),
-    ('执行器出错', ('执行器出错',)),
-    ('自动重启', ('系统已自动重启执行器',)),
+    ('browser_idle_closed', '浏览器在空闲时断开', ('执行浏览器在空闲时已关闭',)),
+    ('browser_license', '浏览器授权未通过', ('CloakBrowser 授权未通过', '浏览器授权校验暂未通过')),
+    ('unknown_popup', '看不懂的弹窗', ('未识别的弹窗',)),
+    ('login', '登录失效', ('登录已失效', '需要重新登录')),
+    ('risk_notice', '平台风险提示', ('风险提示',)),
+    ('account_incident', 'BOSS 账号异常（登录失效、要求验证）', ('BOSS 账号异常：',)),
+    ('verify_failed', '会话核验失败', ('恢复核验',)),
+    ('action_budget', '页面操作额度用满', ('页面操作已达上限',)),
+    ('navigate_budget', '整页跳转额度用满', ('整页跳转已达上限',)),
+    ('executor_error', '执行器出错', ('执行器出错',)),
+    ('auto_restart', '自动重启', ('系统已自动重启执行器',)),
 )
 
 
@@ -134,9 +136,9 @@ def signals_section(events, platform, attr):
     for e in events:
         if attr.of(e) != platform:continue
         message = str(e.get('message') or '')
-        for name, marks in SIGNALS:
-            if any(m in message for m in marks):counts[name] += 1
-    return [{'name': name, 'count': counts[name]} for name, _ in SIGNALS if counts[name]]
+        for code, _, marks in SIGNALS:
+            if any(m in message for m in marks):counts[code] += 1
+    return [{'code': code, 'name': name, 'count': counts[code]} for code, name, _ in SIGNALS if counts[code]]
 
 
 SUBMIT_ALERT = 3  # 没有提交满这么多次、且比成功的多：报告里标出来
@@ -253,21 +255,21 @@ def behaviour_section(events, cases, platform, attr, start, end, tz, db=None):
                'same_chase_max': max(chase_texts.values()) if chase_texts else 0,
                'hours': {f'{h:02d}': n for h, n in sorted(per_hour.items())}}
     flags = []
-    def flag(level, name, value, advice):flags.append({'level': level, 'name': name, 'value': value, 'advice': advice})
-    if outside:flag('high', '执行时段外有页面操作', f'{outside} 次', '核对是不是岗位维护代办；不是的话立即查原因')
+    def flag(code, level, name, value, advice):flags.append({'code': code, 'level': level, 'name': name, 'value': value, 'advice': advice})
+    if outside:flag('outside_window', 'high', '执行时段外有页面操作', f'{outside} 次', '核对是不是岗位维护代办；不是的话立即查原因')
     if cv is not None and cv < INTERVAL_MECHANICAL_CV and median < INTERVAL_FAST_MEDIAN:
-        flag('medium', '操作间隔过于均匀', f'中位数 {median:.1f} 秒，变异系数 {cv:.2f}', '加大 pacing 的随机范围')
-    if metrics['peak_per_5min'] > BURST_PER_5MIN:flag('medium', '短时操作过密', f"5 分钟最多 {metrics['peak_per_5min']} 次", '降低每小时页面操作上限或拉长单次停顿')
+        flag('uniform_gap', 'medium', '操作间隔过于均匀', f'中位数 {median:.1f} 秒，变异系数 {cv:.2f}', '加大 pacing 的随机范围')
+    if metrics['peak_per_5min'] > BURST_PER_5MIN:flag('burst', 'medium', '短时操作过密', f"5 分钟最多 {metrics['peak_per_5min']} 次", '降低每小时页面操作上限或拉长单次停顿')
     if len(visited) >= 6 and read_no_reply / len(visited) > READ_WITHOUT_REPLY_RATIO:
-        flag('medium', '打开会话却没回复偏多（已读不回）', f'{read_no_reply}/{len(visited)}', '检查只读核对轮与重复打开的原因')
+        flag('read_no_reply', 'medium', '打开会话却没回复偏多（已读不回）', f'{read_no_reply}/{len(visited)}', '检查只读核对轮与重复打开的原因')
     if viewed >= 10 and contacted / viewed < 1 - VIEW_WITHOUT_CONTACT_RATIO:
-        flag('low', '看了资料大多没开聊', f'看 {viewed}、开聊 {contacted}', '收紧搜索条件，减少无效查看')
-    if metrics['max_opens_one_conversation'] >= REOPEN_ONE_CONVERSATION:flag('medium', '同一会话反复打开', f"最多 {metrics['max_opens_one_conversation']} 次", '看打开原因分布，查是哪一类原因没有退避')
-    if metrics['chase_peak_hour'] >= CHASE_PEAK_HOUR:flag('medium', '主动追聊集中发送', f"1 小时最多 {metrics['chase_peak_hour']} 条", '查账号级追聊节奏（followup.CHASE_LIMITS）为什么没拦住')
-    if metrics['same_chase_max'] >= CHASE_TEXT_REPEAT:flag('low', '同一句追聊重复', f"{metrics['same_chase_max']} 次", '追聊话术再加几句轮换')
-    if metrics['same_greeting_max'] >= GREETING_REPEAT:flag('low', '同一句招呼语重复', f"{metrics['same_greeting_max']} 次", '准备两三句招呼语轮换')
-    if path_share > PATH_REPEAT_SHARE:flag('low', '操作路径高度重复', f'{path_share:.0%}', '在可选步骤上加入随机顺序')
-    if active_minutes > 100 and rests == 0:flag('medium', '长时间运行没有休息', f'{active_minutes} 分钟', '核对定时休息是否生效')
+        flag('view_no_contact', 'low', '看了资料大多没开聊', f'看 {viewed}、开聊 {contacted}', '收紧搜索条件，减少无效查看')
+    if metrics['max_opens_one_conversation'] >= REOPEN_ONE_CONVERSATION:flag('reopen', 'medium', '同一会话反复打开', f"最多 {metrics['max_opens_one_conversation']} 次", '看打开原因分布，查是哪一类原因没有退避')
+    if metrics['chase_peak_hour'] >= CHASE_PEAK_HOUR:flag('chase_burst', 'medium', '主动追聊集中发送', f"1 小时最多 {metrics['chase_peak_hour']} 条", '查账号级追聊节奏（followup.CHASE_LIMITS）为什么没拦住')
+    if metrics['same_chase_max'] >= CHASE_TEXT_REPEAT:flag('chase_repeat', 'low', '同一句追聊重复', f"{metrics['same_chase_max']} 次", '追聊话术再加几句轮换')
+    if metrics['same_greeting_max'] >= GREETING_REPEAT:flag('greeting_repeat', 'low', '同一句招呼语重复', f"{metrics['same_greeting_max']} 次", '准备两三句招呼语轮换')
+    if path_share > PATH_REPEAT_SHARE:flag('path_repeat', 'low', '操作路径高度重复', f'{path_share:.0%}', '在可选步骤上加入随机顺序')
+    if active_minutes > 100 and rests == 0:flag('no_rest', 'medium', '长时间运行没有休息', f'{active_minutes} 分钟', '核对定时休息是否生效')
     level = 'high' if any(f['level'] == 'high' for f in flags) else 'medium' if sum(f['level'] == 'medium' for f in flags) >= 1 else 'low'
     return {'metrics': metrics, 'flags': flags, 'level': level}
 
