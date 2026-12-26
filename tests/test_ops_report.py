@@ -333,3 +333,35 @@ def test_windows_launcher_passes_only_the_token_from_ops_env(tmp_path):
 def test_page_for_people_uses_chinese_names():
     text = ops.render(payload(report(pauses=[{'paused': '1', 'resumed': '2', 'minutes': 5, 'reason': 'x', 'cause': 'service_restart', 'resumed_by': 'system'}])))
     assert '| 页面操作 | 100 |' in text and '服务重启 5 分钟' in text and '任务状态 应运行' in text and 'page_actions' not in text
+
+
+# ---- 审阅后补：全天数据与当天的代码版本 ----
+def test_events_after_the_evening_report_are_added_once_after_midnight(manager, monkeypatch):
+    # 20:30 之后的风险提示、时段外操作：当天的日报已经定稿，第二天只读第二天的日志，原来两边都没有。
+    folder = manager.root / 'logs';folder.mkdir();log = folder / f'state-{DAY}.jsonl';log.write_text('');task(manager);hub = enable(manager, monkeypatch)
+    pr.ensure(manager, now=at(20, 31));ops.ensure(manager, now=at(20, 32), client=hub);path = f'reports/pc-1/{DAY}-boss.json'
+    assert json.loads(hub.files[path])['problems'] == [{'key': 'idle:pc-1:boss', 'priority': 'top', 'count': 1}]
+    log.write_text(json.dumps({'at': at(21), 'type': 'platform_risk_notice', 'step': 'paused', 'task_ids': ['tb'], 'level': 'general'}))
+    assert pr.ensure(manager, now=at(23)) == []
+    night = at(0, 10, DAY + timedelta(days=1));assert f'{DAY}:boss' in pr.ensure(manager, now=night);ops.ensure(manager, now=night, client=hub)
+    data = json.loads(hub.files[path]);assert 'risk:boss:risk_notice' in [p['key'] for p in data['problems']] and data['late'] is False  # 当晚交过，不算补交
+    assert pr.ensure(manager, now=night + 600) == []
+
+
+def test_the_final_rebuild_does_not_send_feishu_again(manager):
+    pr.ensure(manager, now=at(20, 31));r = manager.db.get(pr.KIND, f'{DAY}:boss');manager.db.put(pr.KIND, r['id'], {**r, 'delivery': {'status': 'sent'}})
+    pr.ensure(manager, now=at(0, 10, DAY + timedelta(days=1)));assert manager.db.get(pr.KIND, r['id'])['delivery'] == {'status': 'sent'}
+
+
+def test_a_day_keeps_the_code_it_ran(manager, monkeypatch):
+    # 令牌过期几天后更新代码再补传、或日报版本升级后重算：旧日子不能变成“跑的是新代码”，否则 /fixed 会被没跑过修复的日子验证通过。
+    old, new = {'commit': 'aaaaaaa', 'recent': ['aaaaaaa']}, {'commit': 'bbbbbbb', 'recent': ['bbbbbbb', 'aaaaaaa']}
+    task(manager);hub = enable(manager, monkeypatch);monkeypatch.setattr(ops, 'code_version', lambda root: old);pr.ensure(manager, now=at(20, 31))
+    monkeypatch.setattr(ops, 'code_version', lambda root: new);monkeypatch.setattr(pr, 'VERSION', pr.VERSION + 1);later = at(21, 0, DAY + timedelta(days=1))
+    pr.ensure(manager, now=later);ops.ensure(manager, now=later, client=hub)
+    code = lambda day:json.loads(hub.files[f'reports/pc-1/{day}-boss.json'])['code'];assert code(DAY) == old and code(DAY + timedelta(days=1)) == new
+
+
+def test_a_day_first_built_later_has_unknown_code(manager, monkeypatch):
+    monkeypatch.setattr(ops, 'code_version', lambda root: VERSION);pr.ensure(manager, now=at(9, 0, DAY + timedelta(days=1)))
+    assert manager.db.get(pr.KIND, f'{DAY}:boss')['code'] == {'commit': None, 'recent': []}

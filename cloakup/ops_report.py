@@ -298,12 +298,13 @@ def ensure(manager, *, now=None, client=None) -> list[str]:
         if not report.get('complete') or day_text < (cfg['since'] or ''):continue
         if prior.get('regenerate'):report = platform_report.generate(manager, day, platform, now=now)
         elif report.get('version') != platform_report.VERSION or prior.get('source') == report['generated_at'] and prior.get('status') != 'retrying' or (prior.get('next_at') or 0) > now:continue
-        late = day < today;state = platform_state(db, platform, _at(day, *platform_report.READY_AT) if late else now)
+        past = day < today;late = prior['late'] if prior.get('digest') else past  # 当晚交过、零点后按全天数据再传的，不算补交
+        state = platform_state(db, platform, _at(day, *platform_report.READY_AT) if past else now)
         if not state:continue
-        record = {'id': ident, 'at': now, 'source': report['generated_at'], 'attempts': prior.get('attempts', 0) if prior.get('status') == 'retrying' else 0}
+        record = {'id': ident, 'at': now, 'source': report['generated_at'], 'attempts': prior.get('attempts', 0) if prior.get('status') == 'retrying' else 0, 'late': late, 'digest': prior.get('digest')}
         try:
-            if 'version' not in shared:shared.update(version=code_version(CODE_ROOT), names=candidate_names(manager.cases.list()))
-            data = payload(report, machine=cfg['machine'], state=state, version=shared['version'], history=_history(db, platform, day_text), late=late, whole_day=_whole_day(db, platform, day))
+            if 'names' not in shared:shared['names'] = candidate_names(manager.cases.list())
+            data = payload(report, machine=cfg['machine'], state=state, version=report.get('code') or {'commit': None, 'recent': []}, history=_history(db, platform, day_text), late=late, whole_day=_whole_day(db, platform, day))
             digest = hashlib.sha256(json.dumps({**data, 'generated_at': None, 'repo': cfg['repo']}, sort_keys=True).encode()).hexdigest()
             if prior.get('digest') == digest and prior.get('status') == 'sent':db.put(UPLOADS, ident, {**prior, 'source': report['generated_at']});continue
             record['attempts'] += 1;hub = ready();found = violations(data, shared['names'])

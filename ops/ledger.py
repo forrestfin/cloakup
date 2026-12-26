@@ -155,8 +155,8 @@ def _resumed(issue, key, reports, day):
 
 
 def _closed_day(issue):
-    """关单算在哪一天：夜里过了零点才关的，算前一天。"""
-    return (_time(issue['closed_at']) - timedelta(hours=6)).astimezone(SHANGHAI).date().isoformat() if issue.get('closed_at') else ''
+    """关单时已经看过到哪一天的日报：22 点前关的只看过前一天的，当天晚些时候再出现要重新打开。"""
+    return report_day(_time(issue['closed_at'])).isoformat() if issue.get('closed_at') else ''
 
 
 def plan(problems: dict, issues, reports, machines, day: date) -> list[dict]:
@@ -174,14 +174,15 @@ def plan(problems: dict, issues, reports, machines, day: date) -> list[dict]:
         if not i:
             if state == 'open':actions.append({**base, 'do': 'create'})
         elif i['state'] == 'closed':
-            if state == 'open' and p and p['last_day'] > _closed_day(i):actions.append({**base, 'do': 'reopen', 'note': f"{p['last_day']} 又出现了，重新打开"})
+            if state == 'open' and p and p['last_day'] > _closed_day(i):actions.append({**base, 'do': 'reopen', 'note': f"{p['last_day']} 的日报里又有这个问题，重新打开"})
         elif state == 'close':actions.append({**base, 'do': 'close'})
         elif p and p['priority'] == 'top' and 'top' not in i['labels']:actions.append({**base, 'do': 'raise', 'note': '升为优先处理'})
         elif p and (i.get('body') or '').replace('\r\n', '\n').strip() != text.strip():actions.append({**base, 'do': 'update'})
     return actions
 
 
-class ApiError(Exception):pass
+class ApiError(Exception):
+    def __init__(self, message, code=None):super().__init__(message);self.code = code
 
 
 def github(repo, token):
@@ -191,7 +192,7 @@ def github(repo, token):
                               headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'ops-ledger'})
         try:
             with request.urlopen(req, timeout=30) as reply:return json.loads(reply.read() or b'null')
-        except error.HTTPError as exc:raise ApiError(f'GitHub 返回 {exc.code}') from None
+        except error.HTTPError as exc:raise ApiError(f'GitHub 返回 {exc.code}', exc.code) from None
         except (OSError, ValueError):raise ApiError('连不上 GitHub 或回应读不懂') from None
     return call
 
@@ -215,6 +216,14 @@ def read_issues(api):
     return out
 
 
+def _write(api, method, path, data):
+    """仓库属于组织时不能指派给它（422）：去掉指派再写一次，单子照样要开出来。"""
+    try:return api(method, path, data)
+    except ApiError as exc:
+        if exc.code != 422 or 'assignees' not in data:raise
+    return api(method, path, {k: v for k, v in data.items() if k != 'assignees'})
+
+
 def apply(actions, api, owner) -> list[str]:
     """逐个执行；一个失败不影响其余的，返回失败说明。先改状态再评论，重跑不会多评论。"""
     failed = []
@@ -222,10 +231,10 @@ def apply(actions, api, owner) -> list[str]:
         path = f"/issues/{a['number']}";top = a['priority'] == 'top';marks = {'labels': sorted({*(x for x in a.get('labels') or ['cloakup'] if x not in ('top', 'normal')), 'top' if top else 'normal'}), **({'assignees': [owner]} if top else {})}
         text = {'title': a['title'], 'body': a['body']} if a['body'] else {}
         try:
-            if a['do'] == 'create':api('POST', '/issues', {**text, **marks})
+            if a['do'] == 'create':_write(api, 'POST', '/issues', {**text, **marks})
             elif a['do'] == 'update':api('PATCH', path, {'body': a['body']})
             else:
-                api('PATCH', path, {**text, **{'close': {'state': 'closed', 'state_reason': 'completed'}, 'reopen': {'state': 'open', **marks}, 'raise': marks}[a['do']]})
+                _write(api, 'PATCH', path, {**text, **{'close': {'state': 'closed', 'state_reason': 'completed'}, 'reopen': {'state': 'open', **marks}, 'raise': marks}[a['do']]})
                 api('POST', path + '/comments', {'body': a['note']})
         except ApiError as exc:failed.append(f"{a['do']} {a['key']}：{exc}")
     return failed

@@ -473,8 +473,13 @@ def _write(root, report):
 
 def generate(manager, day: date, platform: str, *, now=None):
     report = build(manager.db, manager.cases.list(), manager.root, day, platform, now=now)
-    try:report['delivery'] = manager.db.get(KIND, report['id']).get('delivery')
-    except FileNotFoundError:report['delivery'] = None
+    try:prior = manager.db.get(KIND, report['id'])
+    except FileNotFoundError:prior = {}
+    report['delivery'] = prior.get('delivery')
+    # 12-26 日报上传：记下当天跑的代码。之后重算、补传都沿用；事后才生成、不知道当天代码的就写不知道，免得没跑过修复的日子被算成验证过。
+    from .ops_report import CODE_ROOT, code_version
+    today = datetime.fromtimestamp(report['generated_at'], _tz()).date()
+    report['code'] = prior['code'] if prior.get('code') and (prior.get('complete') or day < today) else code_version(CODE_ROOT) if day == today else {'commit': None, 'recent': []}
     manager.db.put(KIND, report['id'], report);_write(manager.root, report)
     return report
 
@@ -526,7 +531,9 @@ def ensure(manager, *, now=None, client=None):
             ident = f'{day.isoformat()}:{platform}'
             try:prior = manager.db.get(KIND, ident)
             except FileNotFoundError:prior = None
-            if not prior or not prior.get('complete') or prior.get('version') != VERSION:prior = generate(manager, day, platform, now=now);done.append(ident)
+            # 12-26：20:30 定稿后还可能有风险提示、时段外操作；过了零点再按全天数据重算一次（飞书已发的不重发）。
+            partial = prior and prior.get('generated_at', 0) < _day_bounds(day, tz)[1] <= now
+            if not prior or not prior.get('complete') or partial or prior.get('version') != VERSION:prior = generate(manager, day, platform, now=now);done.append(ident)
             delivery = prior.get('delivery') or {}
             if cfg['enabled'] and cfg['recipient'] and day.isoformat() >= (cfg.get('since') or '') and delivery.get('status') != 'sent' and delivery.get('status') != 'failed' and (delivery.get('next_at') or 0) <= now:
                 deliver(manager, prior, client=client, now=now);done.append(ident + ':sent')

@@ -125,7 +125,7 @@ def test_recurrence_reopens_the_same_issue():
 
 def test_issue_closed_by_hand_stays_closed_until_it_happens_again():
     reports = [rep(0, REOPEN)]
-    for closed in (stamp(DAY, 15), stamp(DAY + timedelta(days=1), 0, 40)):assert run(reports, [issue(reports=reports, state='closed', closed=closed)]) == []
+    for closed in (stamp(DAY, 23, 30), stamp(DAY + timedelta(days=1), 0, 40), stamp(DAY + timedelta(days=1), 9)):assert run(reports, [issue(reports=reports, state='closed', closed=closed)]) == []
     assert brief(run(reports, [issue(reports=reports, state='closed', closed=stamp(d(1)))])) == [('reopen', REOPEN)]
 
 
@@ -226,3 +226,24 @@ def test_workflow_has_minimal_permissions():
     assert "cron: '0 15 * * *'" in text and 'workflow_dispatch:' in text and 'group: cloakup-ledger' in text and 'cancel-in-progress: false' in text
     block = text.split('permissions:\n')[1].split('\n\n')[0];assert sorted(x.strip() for x in block.splitlines()) == ['contents: read', 'issues: write']
     assert text.count('permissions:') == 1 and 'secrets.' not in text and 'persist-credentials: false' in text
+
+
+def test_recurrence_after_a_daytime_close_is_not_lost():
+    # 审阅发现：周二 11 点关掉风险单，周二 14 点又来一次；按日期比会一直不重开。
+    key = 'risk:boss:risk_notice';reports = [rep(1, key), rep(0, key)]
+    assert brief(run(reports, [issue(key, reports[:1], state='closed', closed=stamp(DAY, 11))])) == [('reopen', key)]
+
+
+def test_an_owner_that_cannot_be_assigned_does_not_block_the_issue():
+    # 仓库属于组织时，指派给组织会被 GitHub 拒绝（422）；单子照样要开出来。
+    sent = []
+    def hub(method, path, data=None):
+        sent.append(data)
+        if 'assignees' in data:raise lg.ApiError('GitHub 返回 422', 422)
+        return {}
+    assert lg.apply(run([rep(0, 'risk:boss:risk_notice', priority='top')]), hub, 'some-org') == [] and len(sent) == 2 and sent[1]['labels'] == ['cloakup', 'top']
+
+
+def test_days_with_unknown_code_do_not_verify_a_fix():
+    unknown = [{**rep(n), 'code': {'commit': None, 'recent': []}} for n in (3, 2, 1, 0)]
+    assert lg.verdict(REOPEN, [rep(4, REOPEN), *unknown], machine(), DAY, 'aaaaaaa')[0] == 'open'
