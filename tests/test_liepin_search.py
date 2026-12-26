@@ -1220,6 +1220,40 @@ async def test_form_is_filled_only_after_the_page_finished_loading_issue75_12_22
     assert 'city' not in search['skipped'] and COND['city'] in clicked_texts(s) and len(_submits(s)) == 1
 
 
+def _slow_clear(s, monkeypatch, reads):
+    """点“清空”后，旧条件标签过 reads 次读取才消失（None：一直不消失）；这期间页面看起来已经加载好、没有在转圈。"""
+    normal = s.clicks[ls.SEARCH_URL];original = Page._eval;state = {'left': None}
+    def on_click(page, info):
+        normal(page, info)
+        if 'search-clear' in info['cls']:page.html = page.html.replace('<!--CHIPS-->', CHIP + '<!--CHIPS-->');state['left'] = reads
+    async def _eval(page, expr):
+        value = await original(page, expr)
+        if state['left']:
+            state['left'] -= 1
+            if not state['left']:page.html = page.html.replace(CHIP, '')
+        return value
+    s.clicks[ls.SEARCH_URL] = on_click;monkeypatch.setattr(Page, '_eval', _eval)
+
+
+def _leftover_session():return Session(pages={ls.SEARCH_URL: lambda: search_html().replace('<!--CHIPS-->', CHIP + '<!--CHIPS-->')})
+
+
+async def test_slow_clear_is_waited_for_before_giving_up_issue96_12_25(plans, monkeypatch):
+    # 12-25 猎聘现场（issue #96）：一天 4 次“上次留下的条件清不掉”。点“清空”后只等页面加载完、不等旧条件消失，页面反应慢一点就误判、这一批白跑。
+    s = _leftover_session();_slow_clear(s, monkeypatch, 4)
+    assert len(await ls.open_list(s, CASE)) == 4
+    assert clicked_texts(s).count('清空') == 1 and len(_submits(s)) == 1
+
+
+async def test_conditions_that_never_clear_still_stop_the_search_issue96_12_25(plans, monkeypatch):
+    logs = [];monkeypatch.setattr(ls, 'log', lambda kind, **kw: logs.append(kw))
+    s = _leftover_session();_slow_clear(s, monkeypatch, None)
+    with pytest.raises(SourcingError, match='清不掉，未搜索') as e:await ls.open_list(s, CASE)
+    assert e.value.error_level == 'item' and clicked_texts(s).count('清空') == 1 and _submits(s) == [] and s.context.fills == []
+    [note] = [x for x in logs if x.get('step') == 'conditions_not_cleared']
+    assert note['chips'] == 1 and note['loading'] is False and '上次的条件甲' not in json.dumps(note, ensure_ascii=False)  # 只记个数，不记文字
+
+
 async def test_city_that_cannot_be_picked_never_searches_everywhere_issue75_12_22(monkeypatch):
     audits = []
     async def plan_search(manager, case, history, *, llm=None):return {**COND, 'city': '别的城市'}
