@@ -13,7 +13,7 @@ CASE_FIELDS=('id','created_at','job','anonymous_job','platform_job','source_job_
  'desired_greeting','platform_greeting_text','conversation_prompt','ai_data_policy','config_revision','stage')
 # recommend_pool 是 {'cards': 推荐卡片（候选人，过程数据）, 'filters': 当时的筛选条件, 'observed_at'}：只有 filters 是配置。
 RECOMMEND_POOL_FIELDS=('filters',)
-CONFIG_KINDS=('followup_policy','disclosure_consent','scenario_template','scenario_version','scenario_binding')
+CONFIG_KINDS=('followup_policy','disclosure_consent','scenario_template','scenario_version','scenario_binding','first_contact_greetings')  # 12-26 猎聘通用首聊语
 # revision 跟着导：任务保存按它核对库里的修订号（platform.TaskStore.save），scenario_binding 也记着它。
 TASK_FIELDS=('id','config','created_at','revision')
 ACCOUNT_TASK_FIELDS=('id','case_ids','environment_id','work_factor','auto_restart')

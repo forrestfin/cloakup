@@ -104,9 +104,9 @@ def save_config(store,case,body):
   if cfg['anonymous_job'] is not None:
    checked_brief({'job':cfg['anonymous_job'],'candidate':{k:'' for k in ('experience','availability','visible_evidence','coverage')}})
  except (jsonschema.ValidationError,TypeError) as e:raise SourcingError('配置格式不合法：'+str(e).splitlines()[0]) from e
- if not isinstance(cfg['greeting'],str) or not 1<=len(cfg['greeting'].strip())<=100:
-  # 12-16 issue #13：猎聘岗位绑定后话术是空的（系统只选用平台上预存的招呼语，不代写），说清该填什么、去哪里抄。
-  raise SourcingError('首聊话术必须为1至100字'+('：请填猎聘“打招呼语设置”里已保存的一条原文，要一字不差；系统只选用、不代写' if case.get('platform')=='liepin' else ''))
+ if not isinstance(cfg['greeting'],str) or not (0 if case.get('platform')=='liepin' else 1)<=len(cfg['greeting'].strip())<=100:
+  # 12-26 管理员：猎聘岗位可以不填，留空用通用首聊语（liepin_greetings）。
+  raise SourcingError('首聊话术最多100字' if case.get('platform')=='liepin' else '首聊话术必须为1至100字')
  from .facts import checked_facts
  previous_facts={f['id']:f for f in __import__('cloakup.facts',fromlist=['facts_for']).facts_for(case)}
  cfg['facts']=checked_facts(cfg['facts'],case.get('config_revision',0)+1)

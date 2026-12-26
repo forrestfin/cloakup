@@ -144,9 +144,11 @@ def test_must_haves_can_be_saved_before_the_job_joins_a_task_12_07(data):
  with pytest.raises(ValueError):save_must_haves(s,c,{'must_haves':'x'})
 
 
-def test_empty_liepin_greeting_says_where_to_copy_it_from_12_16(data):
- # issue #13 第 3 项：猎聘岗位绑定后话术是空的，保存时只说“必须为1至100字”，不知道该填什么。
+def test_only_a_liepin_job_may_leave_its_greeting_empty_12_26(data):
+ # 12-26 管理员：猎聘岗位可以不填首聊语，留空用通用首聊语；BOSS 仍必填（原 issue #13 第 3 项的“去哪里抄”提示不再需要）。
  s,c=data;b=body(c);b['config']['greeting']=''
  with pytest.raises(SourcingError,match='^首聊话术必须为1至100字$'):save_config(s,c,b)
- c['platform']='liepin'
- with pytest.raises(SourcingError,match='猎聘“打招呼语设置”里已保存的一条原文'):save_config(s,c,b)
+ c['platform']='liepin';b['config']['greeting']='好'*101
+ with pytest.raises(SourcingError,match='^首聊话术最多100字$'):save_config(s,c,b)
+ b['config']['greeting']='';save_config(s,c,b)
+ assert s.load(c['id'])['desired_greeting']==''

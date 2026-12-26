@@ -251,10 +251,11 @@ def first_contact_pause(platform,job)->bool:
 def platform_state(db)->dict:
     """/api/state 的 platforms：platform_flags 的开关，有级别表的平台（猎聘）另带当前首聊级别 outreach_level={level, locked, daily}（12-02 第 3b 批 Task 7）
     和任务每日首聊总额能填的最大值 daily_limit_max（Task 8：最高一级的每天首聊数）；BOSS 没有这两项。"""
-    from . import job_quota, outreach_level
+    from . import job_quota, liepin_greetings, outreach_level
     flags=platform_flags()
     for platform in outreach_level.LEVELS:
         if platform in flags:flags[platform].update(outreach_level=outreach_level_view(db,platform),daily_limit_max=job_quota.limit_ceiling(platform,0))
+    if liepin_greetings.PLATFORM in flags:flags[liepin_greetings.PLATFORM]['common_greetings']=liepin_greetings.common(db)  # 12-26：猎聘的通用首聊语
     return flags
 
 
@@ -2172,6 +2173,11 @@ class Workbench:
         outreach_level.set_level(self.db,platform,level,locked,raise_=raise_)
         return {'platform':platform,**outreach_level_view(self.db,platform)}
 
+    async def set_common_greetings(self,body):
+        """12-26 管理员：保存猎聘的通用首聊语（POST /api/first-contact-greetings/liepin，{"main":"…","alternates":["…"]}）。只改本机记录，下一次首聊生效，不碰页面。"""
+        from . import liepin_greetings
+        return liepin_greetings.save(self.db,body)
+
     async def account_task_action(self,task_id,body):
         action=body.get('action')
         member=next((m for m in self.account_execution.members() if m['id']==task_id),None)
@@ -3333,6 +3339,7 @@ def make_server(manager: Workbench, port: int = 8765):
                 elif re.fullmatch(r'/api/outreach-level/[a-z_]+',self.path):
                     # 12-02 猎聘第 3b 批 Task 7：管理员调低或锁定首聊级别（不能调高）。
                     result=manager.call(manager.set_outreach_level(self.path.split('/')[3],body))
+                elif self.path=='/api/first-contact-greetings/liepin':result=manager.call(manager.set_common_greetings(body))
                 elif re.fullmatch(r'/api/selector-overrides/[a-z_]+\.[a-z_]+/revert',self.path):
                     # 11-28 第四批 Task 3 修正轮 1：撤销一项自动换用的页面定位（删除替换记录，本进程立即恢复原写法）。
                     from .boss_selectors import REGISTRY

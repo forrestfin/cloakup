@@ -2390,11 +2390,13 @@ def test_readonly_platform_task_starts_end_to_end_without_release_governance(man
 def test_state_exposes_platform_write_and_first_contact_flags(manager):
     # 12-01 第 3a 批 Task 7 修正轮 1：页面不再写死“猎聘只读”，按 /api/state 的 platforms 显示：BOSS 可写可首聊，猎聘可写不首聊；只读替身时两项都是 False。
     manager.attention_monitor_future.cancel()
+    from cloakup.liepin_greetings import DEFAULT
     flags=manager._snapshot_now()['platforms']
     # 12-02 第 3b 批 Task 7：有级别表的平台另带当前首聊级别；12-03 起 BOSS 也有（第 1 级每天 8，任务最多填 20）。
     # Task 8：猎聘放开首聊，另标首聊人工阶段（first_contact_manual），并给出任务每日首聊总额能填的最大值（级别表最高一级，50）。
     assert flags=={'boss':{'label':flags['boss']['label'],'writes_enabled':True,'outreach_enabled':True,'outreach_level':{'level':1,'locked':False,'daily':8},'daily_limit_max':20},
-                   'liepin':{'label':'猎聘','writes_enabled':True,'outreach_enabled':True,'first_contact_manual':True,'outreach_level':{'level':1,'locked':False,'daily':5},'daily_limit_max':50}}
+                   'liepin':{'label':'猎聘','writes_enabled':True,'outreach_enabled':True,'first_contact_manual':True,'outreach_level':{'level':1,'locked':False,'daily':5},'daily_limit_max':50,
+                             'common_greetings':{'main':DEFAULT[0],'alternates':list(DEFAULT[1:]),'updated_at':None}}}  # 12-26：通用首聊语
     assert web.platform_flags()['liepin']=={'label':'猎聘','writes_enabled':True,'outreach_enabled':True,'first_contact_manual':True}
 
 

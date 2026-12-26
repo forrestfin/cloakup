@@ -24,7 +24,7 @@ from .sourcing import TERMINAL, page_level
 from .sourcing_platform import (ChatSelectionUnavailable, GreetingVerificationError, ObservationUnavailable, PlatformRiskNotice, ProfileChanged,
                                 SendAborted, SourcingError, adapter_for, adapter_of)
 from .account_execution import ACTION_HEADROOM, NAVIGATE_HEADROOM, ActionBudgetExhausted, ScrollLimited, _env_kw, _low_speed, poll_seconds
-from . import account_incident, job_members, job_quota, outreach_level
+from . import account_incident, job_members, job_quota, liepin_greetings, outreach_level
 from .job_quota import attempted_on
 from .task_policy import effective_task
 
@@ -337,11 +337,12 @@ GREETING_CONTACT='首聊招呼语里有联系方式'
 CONTACT_SETUP_MISMATCH='猎聘开聊弹窗与岗位记录对不上'
 
 
-def pick_greeting(case,cid):
+def pick_greeting(case,cid,common=()):
     """这位候选人首聊用哪一句招呼语。12-09 管理员：猎聘在主句和管理员预存的备用句里按候选人稳定地选一句（重试还是同一句，停用的不选）；
-    BOSS 的招呼语由平台按职位预设的一句发出，只有主句。没有主句时沿用平台上读到的招呼语。"""
+    BOSS 的招呼语由平台按职位预设的一句发出，只有主句。没有主句时沿用平台上读到的招呼语。
+    12-26 管理员：猎聘岗位没有单独填首聊语时用通用首聊语（common，liepin_greetings.texts），同样按候选人稳定地选一句。"""
     from .job_sourcing import greeting_choices
-    choices=greeting_choices(case)
+    choices=greeting_choices(case) or (list(common) if job_quota.case_platform(case)=='liepin' else [])
     if not choices:return case.get('platform_greeting_text')
     if job_quota.case_platform(case)!='liepin' or len(choices)==1:return choices[0]
     return choices[min(len(choices)-1,int(stable_fraction('greeting',case['id'],cid)*len(choices)))]
@@ -1953,8 +1954,8 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
             await P.recommend.close_detail(session)
             return False
         store.save(current)
-        from .job_sourcing import ALTERNATES,UNAVAILABLE
-        if isinstance(exc,LC.ContactSetupMismatch) and exc.kind=='greeting' and m.get('text') in ((current.get('job_sourcing') or {}).get(ALTERNATES) or []):
+        from .job_sourcing import UNAVAILABLE,is_alternate
+        if isinstance(exc,LC.ContactSetupMismatch) and exc.kind=='greeting' and is_alternate(current,m.get('text')):
             # 12-09 招呼语轮换：对不上的是一句备用招呼语（平台上没有预存、改过或不唯一）。停用这一句、生成待办，岗位不放下，接着用其余句子首聊。
             if m['text'] not in (current.get(UNAVAILABLE) or []):current[UNAVAILABLE]=[*(current.get(UNAVAILABLE) or []),m['text']]
             store.save(current);store.audit(current,'greeting_alternate_unavailable',candidate_id=cid,message_id=mid,reason='开聊弹窗里没有与这句备用招呼语全等且唯一的一条，未点“立即开聊”、未发出')
@@ -2136,7 +2137,7 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
                 pool,index=await move_on(case,card);continue
             store.save(case)
         # 11-26 管理员决定“照写不拦”：首聊记录用本任务的问候语；BOSS 实际发出的是该岗位现有招呼语（写入成功时二者一致）。
-        text=pick_greeting(case,cid) if LC is not None else greeting_text(case)
+        text=pick_greeting(case,cid,liepin_greetings.texts(manager.db)) if LC is not None else greeting_text(case)
         if not text and rehearsal is None:raise SourcingError('任务尚未配置首聊话术')  # 演练不发送，招呼语读自平台设置（run_outreach_rehearsal）
         from .decision_runtime import initial_contact_decision
         harness_id=await initial_contact_decision(manager,job,case,c)
@@ -2321,10 +2322,12 @@ def _rehearsal_greeting_note(greetings,title,why=None):
     return f'没有预存招呼语（{where}，通用打招呼语也没有选中的一条）'
 
 
-def _rehearsal_greeting_hint(case,greetings):
+def _rehearsal_greeting_hint(case,greetings,common=()):
     """12-02 猎聘第 3b 批 Task 5（设计 4.0）：首聊按岗位记录的首聊话术原文在开聊弹窗里找全等的一条。演练读到的平台打招呼语里没有一条与它全等时加一句提示
     （只作提示，不作为开聊依据）；平台设置没读出来、岗位没有记录话术时不提示。比对前去掉空白。"""
-    if not greetings or not case.get('desired_greeting'):return ''
+    if not greetings:return ''
+    if not case.get('desired_greeting'):  # 12-26：没有单独的首聊语，正式首聊先用通用首聊语
+        return '；岗位没有单独填首聊语，正式首聊时先在通用首聊语里选一句，猎聘没有预存这一句才照用弹窗里选中的' if common else ''
     from .greeting_policy import render
     try:want=render(case['desired_greeting'],case)
     except ValueError:want=case['desired_greeting']
@@ -2425,7 +2428,7 @@ async def run_outreach_rehearsal(manager,job,session,record):
     budget={'actions':max(0,after[0]-before[0]),'navigations':max(0,after[1]-before[1])} if before and after else {'actions':None,'navigations':None}
     state=getattr(session,'_liepin_search',None);searches=[{k:s.get(k) for k in ('conditions','total','skipped')} for s in (state or {}).get('searches') or []] if isinstance(state,dict) else []
     title=(case.get('platform_job') or {}).get('title') or label
-    note=_rehearsal_greeting_note(greetings,title,why)+_rehearsal_greeting_hint(store.load(case['id']),greetings)
+    note=_rehearsal_greeting_note(greetings,title,why)+_rehearsal_greeting_hint(store.load(case['id']),greetings,liepin_greetings.texts(manager.db))
     store.audit(store.load(case['id']),'outreach_rehearsal',at=time.time(),record_id=record['id'],searches=searches,people=rec['people'],greetings=greetings,greeting_note=note,budget=budget,ended=ended)
     summary=f'演练完成：搜索 {len(searches)} 次，看了 {opened} 位，建议联系 {contact} 位；未开聊、未发送'+('' if ended=='完成' else f'（{ended}）')
     log('action',type='outreach_rehearsal',step='finished',case_id=case['id'],errand_id=record['id'],actor='admin',reason=ended,searches=len(searches),opened=opened,contact=contact,budget=budget)
