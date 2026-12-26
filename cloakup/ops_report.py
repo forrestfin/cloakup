@@ -19,8 +19,9 @@ from .task_notifications import NoRedirect
 SCHEMA = 1
 RUN_DAY_ACTIONS = 30  # 页面操作满这么多次才算一个运行日
 SIGNAL_MIN = 3  # 一般信号当天满这么多次才列成问题
-COMPARED = ('page_actions', 'first_contacts', 'max_opens_one_conversation', 'peak_per_5min')
-CAUSES = {'admin', 'selection', 'task_error', 'platform_risk', 'service_restart'}
+COMPARED = {'page_actions': '页面操作', 'first_contacts': '首聊', 'max_opens_one_conversation': '同一会话最多打开', 'peak_per_5min': '5 分钟内最多操作'}
+CAUSES = {'admin': '管理员暂停', 'selection': '会话核验', 'task_error': '执行出错', 'platform_risk': '平台风险', 'service_restart': '服务重启', 'other': '其他'}
+STATES = {'expected': '应运行', 'admin_paused': '管理员暂停', 'cooldown': '风控冷静期', 'manual_stop': '人工停机', 'system_paused': '系统暂停'}
 RISK_SIGNALS = ('risk_notice', 'account_incident')  # 这两种只认状态日志（platform_report 的 risks），不按事件文字数
 LEVELS = {'low': '低', 'medium': '中', 'high': '高'}
 
@@ -136,13 +137,13 @@ def render(d: dict) -> str:
     show = lambda v:'—' if v is None else str(v)
     listed = lambda x:'、'.join(f'{k} {n}' for k, n in x.items()) or '0'
     m, f = d['metrics'], d['funnel']
-    L = [f"# {d['machine']} · {d['platform']} · {d['day']}", '', f"机器人特征风险：**{LEVELS.get(d['level'], d['level'])}**；任务状态 {d['state']}；代码 {show(d['code']['commit'])}" + ('；补交' if d['late'] else ''), '',
+    L = [f"# {d['machine']} · {d['platform']} · {d['day']}", '', f"机器人特征风险：**{LEVELS.get(d['level'], d['level'])}**；任务状态 {STATES.get(d['state'], d['state'])}；代码 {show(d['code']['commit'])}" + ('；补交' if d['late'] else ''), '',
          '## 问题', '', *([f"- {'【优先】' if p['priority'] == 'top' else ''}`{p['key']}`：{p['count']} 次" for p in d['problems']] or ['- 没有']), '',
-         '## 与前 7 个运行日的中位数比', '', '| 指标 | 当天 | 中位数 |', '| --- | --- | --- |', *[f"| {k} | {show(v['today'])} | {show(v['median7'])} |" for k, v in d['compared'].items()], '',
+         '## 与前 7 个运行日的中位数比', '', '| 指标 | 当天 | 中位数 |', '| --- | --- | --- |', *[f"| {COMPARED[k]} | {show(v['today'])} | {show(v['median7'])} |" for k, v in d['compared'].items()], '',
          '## 运行', '', f"- 岗位：{'、'.join(d['jobs']) or '—'}", f"- 页面操作 {m.get('page_actions', 0)}，整页跳转 {m.get('navigations', 0)}，定时休息 {m.get('rests', 0)} 次，时段外操作 {m.get('outside_window_actions', 0)}",
          f"- 首聊 {f['totals'].get('first_contacts', 0)}，其他消息 {f['totals'].get('messages_sent', 0)}，回执不明 {f['totals'].get('delivery_unknown', 0)}，收到简历 {f['totals'].get('resumes_archived', 0)}",
          f"- 程序错误 {d['counts']['errors']} 次；服务重启 {d['restarts']['service']} 次；执行器自动重启 {listed(d['restarts']['auto'])}；模型调用 {d['model'].get('calls', 0)}，失败 {d['model'].get('failed', 0)}",
-         f"- 暂停 {len(d['pauses'])} 次" + (('（' + '；'.join(f"{p['cause']} {p['minutes']} 分钟" for p in d['pauses']) + '）') if d['pauses'] else ''), f"- 未处理待办：{listed(d['counts']['todos'])}"]
+         f"- 暂停 {len(d['pauses'])} 次" + (('（' + '；'.join(f"{CAUSES[p['cause']]} {p['minutes']} 分钟" for p in d['pauses']) + '）') if d['pauses'] else ''), f"- 未处理待办：{listed(d['counts']['todos'])}"]
     return '\n'.join(L) + '\n'
 
 

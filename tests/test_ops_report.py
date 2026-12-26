@@ -328,3 +328,8 @@ def test_windows_launcher_passes_only_the_token_from_ops_env(tmp_path):
     assert 'CLOAKUP_OPS_TOKEN' not in mod['load_env'](tmp_path)
     (folder / 'ops.env').write_text('CLOAKUP_OPS_TOKEN=tok\nDATABASE_URL=x\nOTHER=1\n');env = mod['load_env'](tmp_path)
     assert env['CLOAKUP_OPS_TOKEN'] == 'tok' and 'OTHER' not in env and env['DATABASE_URL'].startswith('postgresql')
+
+
+def test_page_for_people_uses_chinese_names():
+    text = ops.render(payload(report(pauses=[{'paused': '1', 'resumed': '2', 'minutes': 5, 'reason': 'x', 'cause': 'service_restart', 'resumed_by': 'system'}])))
+    assert '| 页面操作 | 100 |' in text and '服务重启 5 分钟' in text and '任务状态 应运行' in text and 'page_actions' not in text
