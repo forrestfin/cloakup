@@ -111,7 +111,7 @@ def task(manager, status='running', history=(), env='boss:default', ident='tb'):
 
 
 def test_platform_state_follows_the_history_at_that_time(manager):
-    state = lambda now=at(20, 30):ops.platform_state(manager.db, 'boss', now)
+    state = lambda now=None:ops.platform_state(manager.db, 'boss', now or at(20, 30))
     assert state() is None
     task(manager);assert state() == 'expected' and ops.platform_state(manager.db, 'liepin', at(20, 30)) is None
     paused = lambda actor, reason:task(manager, 'paused', [{'at': at(9), 'status': 'running', 'actor': 'admin'}, {'at': at(11), 'status': 'paused', 'actor': actor, 'reason': reason}])
@@ -134,3 +134,153 @@ def test_exact_risk_logs_are_counted_not_wording_12_26(manager):
     (folder / f'event-{DAY}.jsonl').write_text(json.dumps({'at': at(12), 'mode': 'boss_autopilot', 'message': '风险提示后恢复当天不首聊'}, ensure_ascii=False))
     assert pr.build(manager.db, [], manager.root, DAY, 'boss', now=at(21))['risks'] == {'risk_notice': 1, 'account_incident': 1}
     assert pr.build(manager.db, [], manager.root, DAY, 'liepin', now=at(21))['risks'] == {}
+
+
+# ---- 设置与上传 ----
+NOW = at(20, 40)
+
+
+class FakeHub:
+    """内存里的仓库；fail 是接下来每次写入要抛的错误。"""
+    def __init__(self):self.private = True;self.files = {};self.writes = [];self.fail = []
+    def is_private(self):return self.private
+    def read(self, path):return (self.files[path], 'sha') if path in self.files else (None, None)
+    def write(self, path, data, message):
+        if self.fail:raise self.fail.pop(0)
+        self.files[path] = data;self.writes.append(path)
+
+
+def enable(manager, monkeypatch, hub=None, **body):
+    monkeypatch.setenv('CLOAKUP_OPS_TOKEN', 'tok-secret');monkeypatch.setattr(ops, 'code_version', lambda root: VERSION)
+    hub = hub or FakeHub();ops.save_settings(manager.db, {'repo': 'someone/reports', 'machine': 'pc-1', 'enabled': True, **body}, client=hub)
+    doc = manager.db.get(ops.SETTINGS, 'default');manager.db.put(ops.SETTINGS, 'default', {**doc, 'since': DAY.isoformat()})
+    return hub
+
+
+def stored(manager, r=None):
+    r = r or report();manager.db.put(pr.KIND, r['id'], r);return r
+
+
+def record(manager, ident=f'{DAY}:boss'):return manager.db.get(ops.UPLOADS, ident)
+
+
+def test_disabled_by_default_and_nothing_is_sent(manager):
+    task(manager);stored(manager);hub = FakeHub()
+    assert ops.settings(manager.db)['enabled'] is False and ops.ensure(manager, now=NOW, client=hub) == [] and not hub.writes
+
+
+def test_enabling_needs_private_repo_machine_name_and_token(manager, monkeypatch):
+    monkeypatch.delenv('CLOAKUP_OPS_TOKEN', raising=False);good = {'repo': 'someone/reports', 'machine': 'pc-1', 'enabled': True}
+    save = lambda hub=None, **body:ops.save_settings(manager.db, {**good, **body}, client=hub or FakeHub())
+    with pytest.raises(ValueError, match='令牌'):save()
+    monkeypatch.setenv('CLOAKUP_OPS_TOKEN', 'tok-secret')
+    for body, why in (({'repo': 'https://github.com/a/b'}, '仓库'), ({'repo': ''}, '仓库'), ({'machine': '张三的电脑'}, '机器名'), ({'machine': ''}, '机器名')):
+        with pytest.raises(ValueError, match=why):save(**body)
+    public = FakeHub();public.private = False
+    with pytest.raises(ValueError, match='私有'):save(public)
+    assert ops.settings(manager.db)['enabled'] is False
+    cfg = save();assert cfg['enabled'] and cfg['token_ready'] and cfg['since'] and cfg['install_id'] and 'tok-secret' not in json.dumps(cfg)
+    assert save()['install_id'] == cfg['install_id']
+
+
+def test_upload_registers_the_machine_then_writes_md_and_json_once(manager, monkeypatch):
+    task(manager);stored(manager);stored(manager, report('liepin'));hub = enable(manager, monkeypatch)
+    assert ops.ensure(manager, now=NOW, client=hub) == [f'{DAY}:boss']  # 猎聘没有任务：不上传、不登记
+    assert hub.writes == ['machines/pc-1.json', f'reports/pc-1/{DAY}-boss.md', f'reports/pc-1/{DAY}-boss.json']
+    machine = json.loads(hub.files['machines/pc-1.json']);assert machine['platforms'] == {'boss': 'expected'} and machine['install_id']
+    data = json.loads(hub.files[f'reports/pc-1/{DAY}-boss.json']);assert set(data) == KEYS and data['late'] is False
+    assert ops.ensure(manager, now=NOW + 600, client=hub) == [] and len(hub.writes) == 3
+    stored(manager, report(generated_at=NOW + 700));ops.ensure(manager, now=NOW + 1200, client=hub);assert len(hub.writes) == 3  # 重新生成但内容没变
+    stored(manager, report(generated_at=NOW + 1300, metrics={'page_actions': 120}));ops.ensure(manager, now=NOW + 1800, client=hub)
+    assert json.loads(hub.files[f'reports/pc-1/{DAY}-boss.json'])['metrics']['page_actions'] == 120
+
+
+def test_a_late_report_is_marked_and_uses_the_state_of_that_day(manager, monkeypatch):
+    task(manager, 'paused', [{'at': at(9), 'status': 'running', 'actor': 'admin'}, {'at': at(23), 'status': 'paused', 'actor': 'admin'}])
+    stored(manager, report(metrics={'page_actions': 0}));hub = enable(manager, monkeypatch);ops.ensure(manager, now=at(9, 0, DAY + timedelta(days=1)), client=hub)
+    data = json.loads(hub.files[f'reports/pc-1/{DAY}-boss.json'])
+    assert data['late'] is True and data['state'] == 'expected' and [p['key'] for p in data['problems']] == ['idle:pc-1:boss']
+
+
+def test_a_stopped_task_leaves_the_registration(manager, monkeypatch):
+    task(manager);stored(manager);hub = enable(manager, monkeypatch);ops.ensure(manager, now=NOW, client=hub)
+    task(manager, 'stopped');ops.ensure(manager, now=NOW + 600, client=hub)
+    assert json.loads(hub.files['machines/pc-1.json'])['platforms'] == {}
+    count = len(hub.writes);ops.ensure(manager, now=NOW + 1200, client=hub);assert len(hub.writes) == count
+
+
+def test_repo_turned_public_later_stops_the_upload(manager, monkeypatch):
+    task(manager);stored(manager);hub = enable(manager, monkeypatch);hub.private = False
+    assert ops.ensure(manager, now=NOW, client=hub) == [] and not hub.writes
+    assert record(manager)['status'] == 'failed' and '私有' in record(manager)['error']
+
+
+def test_machine_name_taken_by_another_install_is_refused(manager, monkeypatch):
+    task(manager);stored(manager);hub = enable(manager, monkeypatch);hub.files['machines/pc-1.json'] = json.dumps({'install_id': 'other'}).encode()
+    ops.ensure(manager, now=NOW, client=hub)
+    assert not hub.writes and record(manager)['status'] == 'failed' and '另一台机器' in record(manager)['error']
+
+
+def test_privacy_hit_blocks_until_the_report_is_clean(manager, monkeypatch):
+    task(manager);stored(manager, report(funnel={'jobs': ['测试 13800138000']}));hub = enable(manager, monkeypatch);ops.ensure(manager, now=NOW, client=hub)
+    rec = record(manager);assert rec['status'] == 'blocked' and rec['violations'] == [['phone', 'jobs[0]']] and '13800138000' not in json.dumps(rec) and hub.writes == ['machines/pc-1.json']
+    ops.ensure(manager, now=NOW + 600, client=hub);assert record(manager)['status'] == 'blocked'
+    stored(manager, report(generated_at=NOW + 700));ops.ensure(manager, now=NOW + 1200, client=hub);assert record(manager)['status'] == 'sent'
+
+
+def test_retry_times_then_failed(manager, monkeypatch):
+    task(manager);stored(manager);hub = enable(manager, monkeypatch);now = NOW
+    for n, wait in enumerate((600, 1800, 3600), 1):
+        hub.fail = [ops.UploadError('连不上 GitHub', True)];ops.ensure(manager, now=now, client=hub)
+        assert (record(manager)['status'], record(manager)['attempts'], record(manager)['next_at']) == ('retrying', n, now + wait)
+        hub.fail = [ops.UploadError('连不上 GitHub', True)];ops.ensure(manager, now=now + wait - 1, client=hub);assert record(manager)['attempts'] == n;now += wait
+    hub.fail = [ops.UploadError('连不上 GitHub', True)];ops.ensure(manager, now=now, client=hub);assert record(manager)['status'] == 'failed'
+    hub.fail = [];ops.ensure(manager, now=now + 9999, client=hub);assert record(manager)['status'] == 'failed'
+    ops.test_upload(manager, now=now, client=hub);ops.ensure(manager, now=now, client=hub);assert record(manager)['status'] == 'sent'  # 测试上传通过后，之前失败的自动补传
+
+
+def test_test_upload_rebuilds_a_blocked_report(manager, monkeypatch):
+    task(manager);stored(manager, report(funnel={'jobs': ['测试 13800138000']}));hub = enable(manager, monkeypatch);ops.ensure(manager, now=NOW, client=hub)
+    assert ops.test_upload(manager, now=NOW, client=hub)['ok'] and ops.ensure(manager, now=NOW, client=hub) == [f'{DAY}:boss']
+
+
+class Reply:
+    def __init__(self, body, status=200):self.body = json.dumps(body).encode();self.status = status
+    def read(self, *a):return self.body
+    def __enter__(self):return self
+    def __exit__(self, *a):return False
+
+
+def hub_with(monkeypatch, answers):
+    from urllib import error
+    calls = []
+    def open_(req, timeout=None):
+        calls.append(req);a = answers.pop(0)
+        if isinstance(a, int):raise error.HTTPError(req.full_url, a, 'x', {}, None)
+        if isinstance(a, Exception):raise a
+        return Reply(a)
+    monkeypatch.setattr(ops, '_OPENER', NS(open=open_));return ops.GitHub('someone/reports', 'tok-secret'), calls
+
+
+def test_conflict_is_written_again_with_the_new_sha(monkeypatch):
+    hub, calls = hub_with(monkeypatch, [{'sha': 'old', 'content': ''}, 409, {'sha': 'new', 'content': ''}, {}])
+    hub.write('reports/a.json', b'{}', 'm');assert [json.loads(c.data)['sha'] for c in calls if c.data] == ['old', 'new']
+
+
+def test_http_errors_are_classified_and_never_quote_the_request(monkeypatch):
+    for answer, retry in ((401, False), (403, False), (404, False), (422, False), (500, True), (429, True), (TimeoutError('tok-secret'), True)):
+        hub, _ = hub_with(monkeypatch, [answer])
+        with pytest.raises(ops.UploadError) as got:hub.is_private()
+        assert got.value.retryable is retry and 'tok-secret' not in str(got.value) and 'http' not in str(got.value)
+    hub, _ = hub_with(monkeypatch, [404]);assert hub.read('x') == (None, None)
+    hub, _ = hub_with(monkeypatch, [{'private': False}]);assert hub.is_private() is False
+    hub, _ = hub_with(monkeypatch, [{}]);assert hub.is_private() is False
+
+
+def test_token_never_appears(manager, monkeypatch):
+    from cloakup import logbook
+    rows = [];monkeypatch.setattr(logbook, 'log', lambda *a, **k: rows.append((a, k)))
+    task(manager);stored(manager);enable(manager, monkeypatch);hub, _ = hub_with(monkeypatch, [401] * 9)
+    ops.ensure(manager, now=NOW, client=hub)
+    assert record(manager)['status'] == 'failed' and rows
+    assert 'tok-secret' not in json.dumps([manager.db.list(k) for k in (ops.SETTINGS, ops.UPLOADS, ops.MACHINE, pr.KIND)], ensure_ascii=False) + repr(rows)

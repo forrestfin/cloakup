@@ -1,12 +1,20 @@
 """12-26 管理员：把每天的平台日报上传到指定的私有仓库，由仓库归并成问题单（设计 docs/superpowers/specs/2026-12-26-ops-report-loop-design.md）。
 只送白名单里的数字、时间、固定代号、岗位名和代码位置；上传前再查一遍有没有候选人信息。只读本地记录，不影响寻访。"""
+import base64
+import hashlib
+import json
 import os
 import re
 import statistics
 import subprocess
+import time
+import uuid
+from datetime import date, datetime
 from pathlib import Path
+from urllib import error, request
 
 from . import platform_report
+from .task_notifications import NoRedirect
 
 SCHEMA = 1
 RUN_DAY_ACTIONS = 30  # 页面操作满这么多次才算一个运行日
@@ -136,3 +144,188 @@ def render(d: dict) -> str:
          f"- 程序错误 {d['counts']['errors']} 次；服务重启 {d['restarts']['service']} 次；执行器自动重启 {listed(d['restarts']['auto'])}；模型调用 {d['model'].get('calls', 0)}，失败 {d['model'].get('failed', 0)}",
          f"- 暂停 {len(d['pauses'])} 次" + (('（' + '；'.join(f"{p['cause']} {p['minutes']} 分钟" for p in d['pauses']) + '）') if d['pauses'] else ''), f"- 未处理待办：{listed(d['counts']['todos'])}"]
     return '\n'.join(L) + '\n'
+
+
+CODE_ROOT = Path(__file__).resolve().parents[1]
+SETTINGS, UPLOADS, MACHINE = 'ops_report_settings', 'ops_report_upload', 'ops_report_machine'
+TOKEN = 'CLOAKUP_OPS_TOKEN'
+_OPENER = request.build_opener(NoRedirect)  # 令牌不跟随重定向
+
+
+class UploadError(Exception):
+    """上传没成功。文字只有状态码和固定说明，不带网址、响应正文和令牌。"""
+    def __init__(self, message, retryable):super().__init__(message);self.retryable = retryable
+
+
+class GitHub:
+    """私有仓库的读写（Contents 接口）；令牌只留在内存里。"""
+    def __init__(self, repo, token):self.repo = repo;self._token = token
+
+    def _call(self, method, path, body=None):
+        req = request.Request(f'https://api.github.com/repos/{self.repo}{path}', method=method, data=json.dumps(body).encode() if body is not None else None,
+                              headers={'Authorization': 'Bearer ' + self._token, 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'ops-report'})
+        try:
+            with _OPENER.open(req, timeout=30) as reply:return json.loads(reply.read())
+        except error.HTTPError as exc:
+            headers = exc.headers or {};limited = exc.code == 429 or exc.code == 403 and (headers.get('Retry-After') or headers.get('X-RateLimit-Remaining') == '0')
+            why = '请求太频繁' if limited else {401: '令牌无效或已过期', 403: '令牌没有这个仓库的读写权限', 404: '找不到仓库，或令牌没有选中这个仓库', 409: '文件刚被改过', 422: '仓库不接受这次写入'}.get(exc.code, 'GitHub 暂时不可用')
+            failure = UploadError(f'{why}（{exc.code}）', bool(limited) or exc.code not in (401, 403, 404, 422));failure.code = exc.code
+        except (OSError, ValueError):failure = UploadError('连不上 GitHub 或回应读不懂', True)
+        raise failure
+
+    def is_private(self) -> bool:return self._call('GET', '').get('private') is True
+
+    def read(self, path):
+        try:reply = self._call('GET', '/contents/' + path)
+        except UploadError as exc:
+            if getattr(exc, 'code', None) == 404:return None, None
+            raise
+        return base64.b64decode(reply.get('content') or ''), reply.get('sha')
+
+    def write(self, path, data: bytes, message: str) -> None:
+        for last in (False, True):
+            sha = self.read(path)[1]
+            try:self._call('PUT', '/contents/' + path, {'message': message, 'content': base64.b64encode(data).decode(), **({'sha': sha} if sha else {})});return
+            except UploadError as exc:
+                if last or getattr(exc, 'code', None) != 409:raise
+
+
+def _doc(db, kind, ident):
+    try:return db.get(kind, ident) or {}
+    except (FileNotFoundError, KeyError):return {}
+
+
+def settings(db):
+    """仓库、机器名和开关存本机库；令牌只在 data/docker/ops.env，这里只说有没有。默认不上传。"""
+    doc = _doc(db, SETTINGS, 'default')
+    return {'enabled': bool(doc.get('enabled')), 'repo': doc.get('repo') or None, 'machine': doc.get('machine') or None, 'since': doc.get('since'), 'install_id': doc.get('install_id'), 'token_ready': bool(os.environ.get(TOKEN))}
+
+
+def _client(cfg):return GitHub(cfg['repo'], os.environ.get(TOKEN) or '')
+
+
+def _require_private(client):
+    if not client.is_private():raise UploadError('这个仓库不是私有的，没有上传；请改成私有仓库', False)
+
+
+def _require_ready(cfg):
+    if not cfg['repo']:raise ValueError('请先填写仓库（格式：账号/仓库名）')
+    if not cfg['machine']:raise ValueError('请先填写机器名（小写字母、数字和短横线，2–31 个字符）')
+    if not cfg['token_ready']:raise ValueError(f'还没有令牌：请在 data/docker/ops.env 填写 {TOKEN} 后重启')
+
+
+def save_settings(db, body, *, client=None):
+    cfg = settings(db);before = dict(cfg)
+    if 'repo' in body:
+        repo = str(body.get('repo') or '').strip()
+        if repo and not re.fullmatch(r'[\w.-]+/[\w.-]+', repo, re.A):raise ValueError('仓库格式不对，应为 账号/仓库名')
+        cfg['repo'] = repo or None
+    if 'machine' in body:
+        machine = str(body.get('machine') or '').strip()
+        if machine and not re.fullmatch(r'[a-z0-9][a-z0-9-]{1,30}', machine):raise ValueError('机器名只能用小写字母、数字和短横线，2–31 个字符；不要写人名或公司名')
+        cfg['machine'] = machine or None
+    if 'enabled' in body:
+        if bool(body['enabled']) and not cfg['enabled']:cfg['since'] = datetime.now(platform_report._tz()).date().isoformat()  # 只上传打开当天及以后的日报
+        cfg['enabled'] = bool(body['enabled'])
+    if cfg['enabled']:_require_ready(cfg)
+    if cfg['enabled'] or (cfg['repo'] and cfg['repo'] != before['repo'] and cfg['token_ready']):
+        try:_require_private(client or _client(cfg))
+        except UploadError as exc:raise ValueError(str(exc)) from None
+    cfg['install_id'] = cfg['install_id'] or uuid.uuid4().hex
+    db.put(SETTINGS, 'default', {'id': 'default', **{k: cfg[k] for k in ('enabled', 'repo', 'machine', 'since', 'install_id')}})
+    return cfg
+
+
+def _platforms(db, now):
+    states = {p: platform_state(db, p, now) for p in platform_report.PLATFORMS}
+    return {p: s for p, s in states.items() if s}
+
+
+def _register(manager, client, cfg, now, *, force=False):
+    """登记这台机器（漏报检查据此知道该等谁的日报）。名字已被另一台机器占用就拒绝，不覆盖它的日报。"""
+    path = f"machines/{cfg['machine']}.json";raw, _ = client.read(path)
+    try:owner = json.loads(raw) if raw else {}
+    except ValueError:owner = {}
+    if isinstance(owner, dict) and owner.get('install_id') not in (None, cfg['install_id']):raise UploadError('这个机器名已被另一台机器使用，请换一个；如果就是这台机器重装过，请先在仓库里删掉它的登记文件', False)
+    body = {'machine': cfg['machine'], 'install_id': cfg['install_id'], 'platforms': _platforms(manager.db, now), 'updated_at': now}
+    if force or not raw or not isinstance(owner, dict) or owner.get('platforms') != body['platforms']:
+        client.write(path, (json.dumps(body, ensure_ascii=False, indent=1) + '\n').encode(), f"{cfg['machine']} machine")
+    manager.db.put(MACHINE, 'default', {'id': 'default', 'machine': cfg['machine'], 'repo': cfg['repo'], 'platforms': sorted(body['platforms'])})
+
+
+def _at(day, hh, mm):return datetime.combine(day, datetime.min.time(), platform_report._tz()).replace(hour=hh, minute=mm).timestamp()
+
+
+def _whole_day(db, platform, day):
+    """当天中午和收工时任务都在运行，而且当天是执行日：一次页面操作都没有才算空转。"""
+    evening = {m['id'] for m, status, _ in _members(db, platform, _at(day, *platform_report.READY_AT)) if status == 'running'}
+    for m, status, _ in _members(db, platform, _at(day, 12, 0)):
+        if status != 'running' or m['id'] not in evening:continue
+        schedule = (_doc(db, 'task', m['id']).get('config') or {}).get('schedule') or {}
+        if not schedule.get('enabled', True) or day.weekday() in (schedule.get('weekdays') or range(7)):return True
+    return False
+
+
+def _history(db, platform, day):
+    return sorted((r for r in db.list(platform_report.KIND) if r['platform'] == platform and r['day'] < day), key=lambda r: r['day'], reverse=True)
+
+
+def ensure(manager, *, now=None, client=None) -> list[str]:
+    """上传还没上传、内容变了或到了重试时间的日报。返回本次上传的日报编号；没打开就什么都不做。"""
+    from .logbook import log
+    now = time.time() if now is None else now;db = manager.db;cfg = settings(db);done = []
+    if not (cfg['enabled'] and cfg['repo'] and cfg['machine']):return done
+    today = datetime.fromtimestamp(now, platform_report._tz()).date()
+    # 之前失败、测试上传通过后要补的，超过 3 天也补。
+    idents = {f'{d.isoformat()}:{p}' for d in platform_report._due_days(now, platform_report._tz()) for p in platform_report.PLATFORMS} | {r['id'] for r in db.list(UPLOADS) if r.get('status') == 'retrying'}
+    shared = {}  # 这一轮只查一次仓库、登记一次机器；查不过去的，这一轮每份都算没传成
+    def ready():
+        if 'error' in shared:raise shared['error']
+        if 'client' not in shared:
+            try:
+                hub = client or _client(cfg);_require_private(hub);_register(manager, hub, cfg, now, force=True);shared['client'] = hub
+            except UploadError as exc:shared['error'] = exc;raise
+        return shared['client']
+    for ident in sorted(idents):
+        day_text, platform = ident.split(':');day = date.fromisoformat(day_text);report = _doc(db, platform_report.KIND, ident);prior = _doc(db, UPLOADS, ident)
+        if not report.get('complete') or day_text < (cfg['since'] or ''):continue
+        if prior.get('regenerate'):report = platform_report.generate(manager, day, platform, now=now)
+        elif report.get('version') != platform_report.VERSION or prior.get('source') == report['generated_at'] and prior.get('status') != 'retrying' or (prior.get('next_at') or 0) > now:continue
+        late = day < today;state = platform_state(db, platform, _at(day, *platform_report.READY_AT) if late else now)
+        if not state:continue
+        record = {'id': ident, 'at': now, 'source': report['generated_at'], 'attempts': prior.get('attempts', 0) if prior.get('status') == 'retrying' else 0}
+        try:
+            if 'version' not in shared:shared.update(version=code_version(CODE_ROOT), names=candidate_names(manager.cases.list()))
+            data = payload(report, machine=cfg['machine'], state=state, version=shared['version'], history=_history(db, platform, day_text), late=late, whole_day=_whole_day(db, platform, day))
+            digest = hashlib.sha256(json.dumps({**data, 'generated_at': None, 'repo': cfg['repo']}, sort_keys=True).encode()).hexdigest()
+            if prior.get('digest') == digest and prior.get('status') == 'sent':db.put(UPLOADS, ident, {**prior, 'source': report['generated_at']});continue
+            record['attempts'] += 1;hub = ready();found = violations(data, shared['names'])
+            if found:record.update(status='blocked', violations=[list(v) for v in found])
+            else:
+                stem = f"reports/{cfg['machine']}/{day_text}-{platform}";note = f"{cfg['machine']} {day_text} {platform}"
+                hub.write(stem + '.md', render(data).encode(), note);hub.write(stem + '.json', (json.dumps(data, ensure_ascii=False, indent=1) + '\n').encode(), note)
+                record.update(status='sent', digest=digest);done.append(ident)
+        except UploadError as exc:
+            waits = platform_report.SEND_RETRY_SECONDS;final = not exc.retryable or record['attempts'] > len(waits)
+            record.update(status='failed' if final else 'retrying', error=str(exc), next_at=None if final else now + waits[record['attempts'] - 1])
+        db.put(UPLOADS, ident, record)
+        log('state', type='ops_report', step='upload', report_id=ident, status=record['status'], attempts=record['attempts'], actor='system', reason=record.get('error') or record['status'])
+    last = _doc(db, MACHINE, 'default')
+    if not shared.get('client') and not shared.get('error') and last.get('machine') == cfg['machine'] and last.get('platforms') != sorted(_platforms(db, now)):
+        try:ready()  # 任务停止或新开了平台：更新登记，停掉的平台不再等它的日报
+        except UploadError as exc:log('state', type='ops_report', step='register', status='failed', actor='system', reason=str(exc))
+    return done
+
+
+def test_upload(manager, *, now=None, client=None) -> dict:
+    """管理员点“测试上传”：查仓库、写一次本机登记。通过后，之前没传成的重新排上；因隐私检查拦下的先重新生成再查。"""
+    now = time.time() if now is None else now;db = manager.db;cfg = settings(db);_require_ready(cfg)
+    if not cfg['install_id']:cfg = save_settings(db, {}, client=client)
+    try:hub = client or _client(cfg);_require_private(hub);_register(manager, hub, cfg, now, force=True)
+    except UploadError as exc:raise ValueError(str(exc)) from None
+    again = [r for r in db.list(UPLOADS) if r.get('status') in ('failed', 'blocked')]
+    for r in again:db.put(UPLOADS, r['id'], {**r, 'status': 'retrying', 'attempts': 0, 'next_at': None, 'regenerate': r['status'] == 'blocked'})
+    return {'ok': True, 'requeued': len(again)}
+
+
+test_upload.__test__ = False  # 名字以 test_ 开头，不让 pytest 当成用例
