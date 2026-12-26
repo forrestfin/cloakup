@@ -59,6 +59,10 @@ def greeting_choices(case):
  off=case.get(UNAVAILABLE) or []
  return [main,*[t for t in (case.get('job_sourcing') or {}).get(ALTERNATES) or [] if isinstance(t,str) and t and t!=main and t not in off]]
 
+def is_alternate(case,text):
+ """这一句是不是岗位自己的备用招呼语。12-26：岗位没有单独的首聊语时用通用首聊语，岗位上留着的备用句不生效，同样的文字也不算备用句。"""
+ return bool((case or {}).get('desired_greeting')) and text in ((case.get('job_sourcing') or {}).get(ALTERNATES) or [])
+
 def todays_greeting(case,now=None):
  """BOSS 岗位今天用哪一句招呼语（12-09 管理员：BOSS 也轮换）。BOSS 的招呼语是平台上每个职位预设的一句、由平台发出，所以按天轮：
  有备用句时每天在主句和备用句里随机取一句（按岗位 + 日期取稳定值，同一天不变；管理员定：随机，不按固定顺序），首聊前由 greeting_policy.ensure 写到平台并读回核对；没有备用句、或不是 BOSS 岗位，就是主句。"""

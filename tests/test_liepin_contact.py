@@ -805,7 +805,7 @@ async def test_checked_greeting_with_a_url_is_adopted_like_production_12_18(page
 async def test_an_alternate_greeting_is_never_replaced_by_the_checked_one_issue1_12_11(page):
     # 备用招呼语对不上仍按 12-09 的规则停用这一句（autopilot.not_sent），不能被默认那句悄悄顶替，否则轮换形同虚设。
     page.dialog(greetings=[G_OTHER], checked=0)
-    a = adapter(page);case = {**case_for(JOB_B), 'job_sourcing': {'greeting_alternates': [G_BOUND]}}
+    a = adapter(page);case = {**case_for(JOB_B), 'desired_greeting': '岗位主句', 'job_sourcing': {'greeting_alternates': [G_BOUND]}}
     proof = await a.prepare(case, {'profile': {'geek_id': GID}}, {'text': G_BOUND})
     await a.configure('测试岗位', G_BOUND);await a.candidate(proof['geek_id'], proof['job_id'])
     with pytest.raises(ContactSetupMismatch) as e:await a.contact_once(proof)

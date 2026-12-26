@@ -902,7 +902,7 @@ async def test_liepin_simulation_uses_liepin_capabilities(setup,monkeypatch,tmp_
 
 async def test_liepin_validation_covers_first_contact_scenario(setup,monkeypatch,tmp_path):
     # 12-02 猎聘第 3b 批 Task 8：猎聘放开首聊后，完整隔离验收多一个必需场景——我方招呼语（岗位绑定的原文）发出后候选人回复（“我发起的”里接手的会话），
-    # 门槛与候选人先打招呼的 greeting 场景相同（继续交流）；缺了它不算完整验收。岗位没有招呼语时没有这个场景；首聊关着的猎聘替身和 BOSS 的场景清单不变。
+    # 门槛与候选人先打招呼的 greeting 场景相同（继续交流）；缺了它不算完整验收。岗位没有单独的首聊语时用通用首聊语的默认主句（12-26）；首聊关着的猎聘替身和 BOSS 的场景清单不变。
     import dataclasses
     from cloakup import agent_workspace as aw,conversation_semantics as cs,decision_runtime as dr,sourcing_platform as sp
     lab,m,t,c=setup;lt=_liepin_task(m,c);cid=lt['config']['case_ids'][0]
@@ -910,8 +910,9 @@ async def test_liepin_validation_covers_first_contact_scenario(setup,monkeypatch
     case=m.cases.load(cid);case['job_sourcing']={'greeting':'您好，方便聊聊吗？','outreach_terms':[],'recommend_filters':[]};m.cases.save(case)
     draft=lab.draft(lt['id'],{});fixtures=default_fixtures(draft['bundle'])
     silent=copy.deepcopy(draft['bundle']);silent['sources'][0]['sourcing']['greeting']='';silent['config']['greeting']=''
-    bare=default_fixtures(silent)
-    assert bare and not any(f['id'].endswith(':first_contact_reply') for f in bare)
+    from cloakup.liepin_greetings import DEFAULT
+    common=default_fixtures(silent);bare=[f for f in common if not f['id'].endswith(':first_contact_reply')]
+    assert bare and [f['messages'][0]['text'] for f in common if f not in bare]==[DEFAULT[0]]
     assert aw.first_contact_scenario('liepin') is True and aw.first_contact_scenario('boss') is False and aw.first_contact_scenario('nope') is False
     added=[f for f in fixtures if f not in bare]
     assert [f['id'] for f in added]==[cid+':first_contact_reply'] and len(fixtures)==len(bare)+1

@@ -867,10 +867,10 @@ class AttentionStore:
             elif LC.setup_hold(case) is not None and any(m.get('status')=='running' and case['id'] in m.get('case_ids',[]) for m in members):
                 label=case.get('job',{}).get('label','');title=str((case.get('platform_job') or {}).get('title') or label)
                 what={'job':'把开聊弹窗的“开聊职位”下拉从头滚到底读完了全部选项，没有岗位绑定的猎聘职位「'+title+'」，或同名的不止一个、分不清是哪一个',
-                      'greeting':'开聊弹窗的打招呼语里，没有与岗位首聊话术原文完全相同且唯一的一条（猎聘上的打招呼语与岗位记录不一致）',
+                      'greeting':'开聊弹窗的打招呼语里，没有与岗位首聊话术原文完全相同且唯一的一条（猎聘上的打招呼语与岗位记录不一致）' if held.get('greeting') else '开聊弹窗里找不到这次要用的通用首聊语，也没有唯一选中的一条打招呼语可以直接用',
                       'verify':'在开聊弹窗里选好开聊职位和打招呼语后，系统重读弹窗复核，显示的职位或选中的打招呼语与岗位记录不一致'}.get(held.get('mismatch'),'开聊弹窗里的职位或打招呼语与岗位记录对不上')
                 need={'job':'请在猎聘给任意一位候选人点“立即沟通”，看“开聊职位”下拉里有没有「'+title+'」、是不是只有一个：没有就确认它还在招聘中，职位换了就在岗位页重新绑定；有同名的请改名区分',
-                      'greeting':'请二选一：① 在猎聘的打招呼语设置里存一条与岗位页完全一致的原文'+('「'+str(held['greeting'])+'」' if held.get('greeting') else '')+'；② 把岗位页的首聊话术改成猎聘上已有的一句（系统不自动跟随平台上的改动）。'
+                      'greeting':'请在猎聘的打招呼语设置里选中一条要用的打招呼语（系统会照用），或者预存与任务概览里“通用首聊语”完全一致的原文' if not held.get('greeting') else '请二选一：① 在猎聘的打招呼语设置里存一条与岗位页完全一致的原文'+('「'+str(held['greeting'])+'」' if held.get('greeting') else '')+'；② 把岗位页的首聊话术改成猎聘上已有的一句（系统不自动跟随平台上的改动）。'
                                  '也可以在猎聘上把要用的那一条设为默认选中（是主招呼语时系统照用选中的那一句）',
                       'verify':'请告知维护方对照页面核对开聊弹窗的结构'}.get(held.get('mismatch'),'请核对岗位绑定的职位和首聊话术')
                 add(LC.setup_todo_key(case['id'],held.get('at')),'liepin_contact_setup','猎聘开聊弹窗与岗位记录对不上，岗位「'+label+'」的首聊已放下',

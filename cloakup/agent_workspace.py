@@ -100,7 +100,7 @@ SHARED_RUNTIME_FILES=('agent_workspace.py','conversation_semantics.py','decision
 # 11-29 猎聘第 2 批 Task 9：猎聘的页面模块，加上 liepin_* 导入闭包里的平台文件：liepin_chat 复用 boss_chat 的列表轮次、滚动与重载闸门，
 # boss_chat 又导入 boss_contact、boss_selectors，boss_contact 导入 boss_recommend（修正轮 1 R2，守卫测试按传递闭包核对）；这些改了猎聘的已发布版本同样失效。
 PLATFORM_RUNTIME_FILES={'boss':('boss_chat.py','boss_contact.py','boss_recommend.py','boss_selectors.py','boss_adapter.py','boss_access.py'),
-    'liepin':('liepin_adapter.py','liepin_access.py','liepin_chat.py','liepin_contact.py','liepin_jobs.py','liepin_probe.py','liepin_readonly.py','liepin_requests.py','liepin_resume.py','liepin_search.py','liepin_search_plan.py','liepin_selectors.py','boss_chat.py','boss_contact.py','boss_selectors.py','boss_recommend.py')}
+    'liepin':('liepin_adapter.py','liepin_access.py','liepin_chat.py','liepin_contact.py','liepin_greetings.py','liepin_jobs.py','liepin_probe.py','liepin_readonly.py','liepin_requests.py','liepin_resume.py','liepin_search.py','liepin_search_plan.py','liepin_selectors.py','boss_chat.py','boss_contact.py','boss_selectors.py','boss_recommend.py')}
 
 
 def platform_for(engine):
@@ -391,8 +391,9 @@ def default_fixtures(bundle):
         cases.append({'id':cid+':resume_received','case_id':cid,'messages':[{'direction':'in','text':'简历已经发了，谢谢'}],
                       'expected_routes':['continue'],'mandatory':True,'has_resume':True,'pending_resume':False})
         # 首聊场景（见 first_contact_scenario）：会话最早一条是我方发出的招呼语（岗位绑定的原文，系统只选用不改写），随后候选人回复；
-        # 门槛与候选人先打招呼的 greeting 场景相同（继续交流）。岗位没有招呼语就不会首聊，也就没有这个场景。
-        greeting=str(case_for(bundle,cid).get('desired_greeting') or '').strip() if system_initiated else ''
+        # 门槛与候选人先打招呼的 greeting 场景相同（继续交流）。岗位没有单独的首聊语时用通用首聊语的默认主句（12-26；目前只有猎聘有这个场景）。
+        from .liepin_greetings import DEFAULT
+        greeting=(str(case_for(bundle,cid).get('desired_greeting') or '').strip() or DEFAULT[0]) if system_initiated else ''
         if greeting:
             cases.append({'id':cid+':first_contact_reply','case_id':cid,'messages':[{'direction':'out','text':greeting},{'direction':'in','text':'您好，可以聊聊'}],
                           'expected_routes':['continue'],'mandatory':True,'has_resume':False,'pending_resume':False,'system_initiated':True})
@@ -758,7 +759,7 @@ class AgentWorkspace:
                     'properties':{'reply':{'type':'string','minLength':1,'maxLength':2500},'config_patch':{'type':'object','additionalProperties':False,'properties':properties},
                                   'source_patches':{'type':'array','maxItems':20,'items':{'type':'object','additionalProperties':False,'required':['case_id'],'properties':{'case_id':{'enum':draft['bundle']['config']['case_ids']},'facts':{'type':'array'},'faq':{'type':'array'},'sourcing':{'type':'object','additionalProperties':False,'minProperties':1,'properties':{'greeting':{'type':'string','maxLength':100},'outreach_terms':{'type':'array','maxItems':30,'items':{'type':'string','minLength':1,'maxLength':40}},'recommend_filters':{'type':'array','items':{'enum':['本科','硕士','博士','5-10年','10年以上']}}}}}}},
                                   'plan':{'anyOf':[PLAN_SCHEMA,{'type':'null'}]},'tool_request':tool_schema}}
-            facts=[{'case_id':s['case_id'],'sources':source_catalog(case_for(draft['bundle'],s['case_id'])),'job_configuration':{'scope':'per_job','greeting_configured':bool(s['sourcing']['greeting']),'keyword_count':len(s['sourcing']['outreach_terms']),'filter_count':len(s['sourcing']['recommend_filters'])}} for s in draft['bundle']['sources']]
+            facts=[{'case_id':s['case_id'],'sources':source_catalog(case_for(draft['bundle'],s['case_id'])),'job_configuration':{'scope':'per_job','greeting_configured':bool(s['sourcing']['greeting']),**({'greeting_optional':'留空时用平台的通用首聊语，不需要补'} if first_contact_scenario(platform_for(draft['bundle']['config']['engine'])) else {}),'keyword_count':len(s['sourcing']['outreach_terms']),'filter_count':len(s['sourcing']['recommend_filters'])}} for s in draft['bundle']['sources']]
             reports=[{'id':t['id'],'mode':t['mode'],'status':t['status'],'summary':[{k:v for k,v in r.items() if k in ('fixture_id','passed','expected_routes','actual_route','action','error')} for r in t.get('result',{}).get('outcomes',[])]} for t in self.db.list('agent_test') if t['draft_id']==draft['id']][:3]
             dialogue=[{k:v for k,v in message.items() if k in ('role','content','tool_result','draft_revision')} for message in session['messages'][-20:]]
             member=next((m for m in self.m.account_execution.members() if m['id']==task_id),None)

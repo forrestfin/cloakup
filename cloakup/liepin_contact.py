@@ -26,7 +26,7 @@ import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from . import liepin_chat, liepin_jobs, liepin_readonly, pacing
+from . import liepin_chat, liepin_greetings, liepin_jobs, liepin_readonly, pacing
 from .account_execution import ActionBudgetExhausted
 from .account_handover import handed_over
 from .liepin_search import RESUME_PATH, WAIT_READS, _click, _escape, _item, _on, _pause, _read, _res_id, _until, _wheel_over
@@ -279,8 +279,8 @@ class LiepinContact:
         _detail(self.s, geek_id)
         self.case = case
         # 12-11 issue #1：只有主招呼语对不上时才可以改用弹窗里选中的那一句；备用招呼语对不上仍按 12-09 规则停用这一句（autopilot.not_sent）。
-        from .job_sourcing import ALTERNATES
-        self.adoptable = text not in (((case or {}).get('job_sourcing') or {}).get(ALTERNATES) or [])
+        from .job_sourcing import is_alternate
+        self.adoptable = not is_alternate(case, text)
         return {'geek_id': geek_id, 'job_id': job_id, 'job_title': title, 'greeting': text}
 
     async def configure(self, label, text):
@@ -556,17 +556,18 @@ def setup_hold(case):
 
 def settle_setup_holds(store, running_ids, *, cases=None):
     """fix round 1：把已经不成立的“对不上”记录从岗位上去掉（执行器安全点，幂等）：岗位的首聊话术或绑定职位改了、岗位不在运行中的任务里了、
-    或管理员写说明关闭了待办（下一批在页面上重新核对）。返回去掉的条数。"""
+    或管理员写说明关闭了待办（下一批在页面上重新核对）；12-26 起还有：岗位没有单独的首聊语、对不上之后通用首聊语改过。返回去掉的条数。"""
     count = 0
     for case in store.list() if cases is None else cases:
         held = case.get('first_contact_hold') or {}
         if (case.get('platform') or 'boss') != 'liepin' or held.get('kind') != 'contact_setup':continue
         note = _admin_closed(store, setup_todo_key(case['id'], held.get('at')))
         reason = 'record_changed' if setup_hold(case) is None else 'not_running' if case['id'] not in running_ids else 'admin_closed' if note else None
+        if reason is None and held.get('mismatch') == 'greeting' and not case.get('desired_greeting') and (liepin_greetings.common(store.db)['updated_at'] or 0) > (held.get('at') or 0):reason = 'common_changed'
         if reason is None:continue
         case.pop('first_contact_hold');count += 1
-        store.audit(case, 'first_contact_hold_cleared', reason={'record_changed': '岗位的首聊话术或绑定职位已改动', 'not_running': '岗位已不在运行中的任务里', 'admin_closed': '管理员关闭了待办：' + str(note)[:200]}[reason])
-        log('state', type='liepin_first_contact', step='hold_cleared', actor='admin' if reason == 'admin_closed' else 'system', reason=reason, platform='liepin', case_id=case['id'])
+        store.audit(case, 'first_contact_hold_cleared', reason={'record_changed': '岗位的首聊话术或绑定职位已改动', 'not_running': '岗位已不在运行中的任务里', 'common_changed': '通用首聊语已改动', 'admin_closed': '管理员关闭了待办：' + str(note)[:200]}[reason])
+        log('state', type='liepin_first_contact', step='hold_cleared', actor='admin' if reason in ('admin_closed', 'common_changed') else 'system', reason=reason, platform='liepin', case_id=case['id'])
     return count
 
 
