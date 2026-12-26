@@ -201,6 +201,12 @@ def settings(db):
     return {'enabled': bool(doc.get('enabled')), 'repo': doc.get('repo') or None, 'machine': doc.get('machine') or None, 'since': doc.get('since'), 'install_id': doc.get('install_id'), 'token_ready': bool(os.environ.get(TOKEN))}
 
 
+def overview(db):
+    """页面用：设置和最近 14 条上传记录。不含令牌和安装编号。"""
+    rows = sorted(db.list(UPLOADS), key=lambda r: r['id'], reverse=True)[:14]
+    return {'settings': {k: v for k, v in settings(db).items() if k != 'install_id'}, 'uploads': [{'id': r['id'], 'status': r.get('status'), 'at': r.get('at'), 'error': r.get('error')} for r in rows]}
+
+
 def _client(cfg):return GitHub(cfg['repo'], os.environ.get(TOKEN) or '')
 
 

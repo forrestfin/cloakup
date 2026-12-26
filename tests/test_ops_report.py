@@ -284,3 +284,47 @@ def test_token_never_appears(manager, monkeypatch):
     ops.ensure(manager, now=NOW, client=hub)
     assert record(manager)['status'] == 'failed' and rows
     assert 'tok-secret' not in json.dumps([manager.db.list(k) for k in (ops.SETTINGS, ops.UPLOADS, ops.MACHINE, pr.KIND)], ensure_ascii=False) + repr(rows)
+
+
+# ---- 待办、工作台、启动脚本 ----
+def todos(manager):
+    from cloakup.attention import AttentionStore
+    return {t['kind']: t for t in AttentionStore(manager.db).reconcile([], manager.cases.list()) if t['kind'].startswith('ops_report') and t['status'] != 'resolved'}
+
+
+def test_failed_and_blocked_uploads_become_todos_that_close_by_themselves(manager, monkeypatch):
+    task(manager);stored(manager);enable(manager, monkeypatch);assert todos(manager) == {}
+    manager.db.put(ops.UPLOADS, f'{DAY}:boss', {'id': f'{DAY}:boss', 'status': 'failed', 'attempts': 1, 'error': '令牌无效或已过期（401）'})
+    manager.db.put(ops.UPLOADS, f'{DAY}:liepin', {'id': f'{DAY}:liepin', 'status': 'blocked', 'violations': [['phone', 'jobs[0]']]})
+    found = todos(manager);assert set(found) == {'ops_report_failed', 'ops_report_blocked'}
+    assert '令牌无效或已过期' in found['ops_report_failed']['detail'] and '测试上传' in found['ops_report_failed']['detail'] and '2026-12-07' in found['ops_report_failed']['detail']
+    assert '手机号' in found['ops_report_blocked']['detail'] and '岗位名' in found['ops_report_blocked']['detail'] and 'jobs[' not in found['ops_report_blocked']['detail']
+    manager.db.put(ops.UPLOADS, f'{DAY}:boss', {'id': f'{DAY}:boss', 'status': 'sent'});assert set(todos(manager)) == {'ops_report_blocked'}
+    ops.save_settings(manager.db, {'enabled': False});assert todos(manager) == {}
+
+
+def test_upload_trouble_never_stops_the_report_itself(manager, monkeypatch):
+    import asyncio
+    import threading
+    from cloakup import workbench as wb
+    seen = [];monkeypatch.setattr(pr, 'ensure', lambda m, **k:['r'])
+    def boom(m, **k):seen.append(threading.current_thread() is threading.main_thread());raise RuntimeError('x')
+    monkeypatch.setattr(ops, 'ensure', boom)
+    assert asyncio.run(wb.Workbench.ensure_platform_reports(NS())) == ['r'] and seen == [False]
+    monkeypatch.setattr(pr, 'ensure', boom);monkeypatch.setattr(ops, 'ensure', lambda m, **k:['u'])
+    assert asyncio.run(wb.Workbench.ensure_platform_reports(NS())) == ['u']  # 日报这一轮出错，之前生成好的照样上传
+
+
+def test_overview_hides_the_token_and_the_install_id(manager, monkeypatch):
+    enable(manager, monkeypatch);manager.db.put(ops.UPLOADS, 'a', {'id': 'a', 'status': 'sent', 'at': 1, 'attempts': 1, 'digest': 'd'})
+    data = ops.overview(manager.db);assert set(data) == {'settings', 'uploads'} and 'install_id' not in data['settings'] and data['settings']['token_ready'] is True
+    assert data['uploads'] == [{'id': 'a', 'status': 'sent', 'at': 1, 'error': None}] and 'tok-secret' not in json.dumps(data)
+
+
+def test_windows_launcher_passes_only_the_token_from_ops_env(tmp_path):
+    import runpy
+    from pathlib import Path
+    mod = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts' / 'windows_run.py'));folder = tmp_path / 'data' / 'docker';folder.mkdir(parents=True);(folder / 'postgres-password').write_text('pw')
+    assert 'CLOAKUP_OPS_TOKEN' not in mod['load_env'](tmp_path)
+    (folder / 'ops.env').write_text('CLOAKUP_OPS_TOKEN=tok\nDATABASE_URL=x\nOTHER=1\n');env = mod['load_env'](tmp_path)
+    assert env['CLOAKUP_OPS_TOKEN'] == 'tok' and 'OTHER' not in env and env['DATABASE_URL'].startswith('postgresql')

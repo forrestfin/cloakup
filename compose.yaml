@@ -39,6 +39,9 @@ services:
       CLOAKBROWSER_AUTO_UPDATE: '${CLOAKBROWSER_AUTO_UPDATE:-false}'
       LARK_APP_ID: '${LARK_APP_ID:-}'
       LARK_APP_SECRET: '${LARK_APP_SECRET:-}'
+      # 12-26 日报上传：令牌取自 data/docker/ops.env，提交号由 docker_up.py 传入。
+      CLOAKUP_OPS_TOKEN: '${CLOAKUP_OPS_TOKEN:-}'
+      CLOAKUP_CODE_COMMITS: '${CLOAKUP_CODE_COMMITS:-}'
     secrets: [postgres_password]
     ports:
       - '127.0.0.1:${CLOAKUP_PUBLIC_PORT:-8766}:8765'

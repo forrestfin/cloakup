@@ -219,13 +219,14 @@
 
 ## 5. 凭据与数据库
 
-凭据只放在 `D:\cloakup\data\docker\`（`data\` 不进 git），不打印、不提交。需要三个文件：
+凭据只放在 `D:\cloakup\data\docker\`（`data\` 不进 git），不打印、不提交。文件如下：
 
 | 文件 | 内容 | 必需 |
 |---|---|---|
 | `postgres-password` | 数据库用户 `cloakup` 的密码（一行） | 是 |
 | `runtime.env` | 模型网关、模型名、CloakBrowser 许可等（`键=值`，每行一个） | 是 |
 | `lark.env` | 飞书 `LARK_APP_ID`、`LARK_APP_SECRET` | 否 |
+| `ops.env` | 日报上传的令牌 `CLOAKUP_OPS_TOKEN`（做法见 `ops/README.md`） | 否 |
 
 先建目录：
 ```bat

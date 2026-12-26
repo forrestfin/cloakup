@@ -74,3 +74,16 @@ def test_reuse_runtime_reads_a_stopped_container(tmp_path,monkeypatch,listed,exp
         assert captured[0]['ANTHROPIC_API_KEY']=='kept-model-key' and captured[0]['CLOAKBROWSER_LICENSE_KEY']=='kept-license'
     else:
         assert 'docker compose down' in str(result.value.code) and not captured
+
+
+def test_ops_token_and_code_version_reach_the_container_12_26(tmp_path,monkeypatch):
+    # 12-26 日报上传：令牌只取自 ops.env；容器里没有 git，最近的提交号由启动脚本传入。
+    root=Path(__file__).resolve().parents[1];script=tmp_path/'scripts'/'docker_up.py';script.parent.mkdir();script.write_text((root/'scripts'/'docker_up.py').read_text())
+    folder=tmp_path/'data'/'docker';folder.mkdir(parents=True);(folder/'postgres-password').write_text('synthetic-test-password');(folder/'ops.env').write_text('CLOAKUP_OPS_TOKEN=tok\nOTHER=1\n')
+    for key in ('CLOAKUP_OPS_TOKEN','CLOAKUP_CODE_COMMITS','OTHER'):monkeypatch.delenv(key,raising=False)
+    captured=[];monkeypatch.setattr(subprocess,'call',lambda args,**kwargs:captured.append((args,kwargs['env'])) or 0)
+    monkeypatch.setattr(subprocess,'run',lambda args,**kwargs:subprocess.CompletedProcess(args,0,'aaaaaaa\nbbbbbbb\n',''))
+    monkeypatch.setattr(sys,'argv',[str(script)])
+    with pytest.raises(SystemExit):runpy.run_path(str(script),run_name='__main__')
+    args,env=captured[0];assert env['CLOAKUP_OPS_TOKEN']=='tok' and env['CLOAKUP_CODE_COMMITS']=='aaaaaaa,bbbbbbb' and 'OTHER' not in env and 'tok' not in args
+    compose=(root/'compose.yaml').read_text();assert "CLOAKUP_OPS_TOKEN: '${CLOAKUP_OPS_TOKEN:-}'" in compose and "CLOAKUP_CODE_COMMITS: '${CLOAKUP_CODE_COMMITS:-}'" in compose

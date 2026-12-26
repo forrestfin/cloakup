@@ -67,7 +67,9 @@ def run_js(body, with_sourcing=False, with_agents=False):
 
 
 def test_environments_page_has_one_card_per_platform_and_boss_unchanged():
+    # 12-26：页面最下面多了与平台无关的“日报上传”卡片，这里只比平台部分。
     run_js(r'''
+opsReportCard=()=>'';
 const legacy=(()=>{const s=state.account_environments;delete state.account_environments;const h=environmentsView();state.account_environments=s;return h;})();
 state.account_environments=[boss];const bossOnly=environmentsView();
 state.account_environments=[boss,liepin];const both=environmentsView();
@@ -793,3 +795,19 @@ for(const [name,view] of [['list',()=>sourcing()],['detail',()=>jobDetail(lc)]])
  jobsData({pending:[{...p,waiting:'约 00:03 自动继续',auto:true,next_at:Date.now()/1000+600}]});
  assert(!view().includes('data-platform-refresh'),name+' offers to continue one that resumes by itself');}
 ''', with_sourcing=True)
+
+
+def test_report_upload_card_12_26():
+    run_js(r'''
+ui.view='environments';ui.opsReport={at:Date.now(),data:{settings:{enabled:false,repo:null,machine:null,token_ready:false},uploads:[]}};
+let h=environmentsView();assert(h.includes('日报上传')&&h.includes('请在 data/docker/ops.env 填写 CLOAKUP_OPS_TOKEN 后重启'),'token hint');
+assert(!/type="password"/.test(h)&&!/name="token"/.test(h),'no token input');
+assert(h.match(/<button[^>]*data-ops-test[^>]*>/)[0].includes('disabled'),'test needs token');
+ui.opsReport.data={settings:{enabled:true,repo:'a/b',machine:'pc-1',token_ready:true},uploads:[{id:'2026-12-07:boss',status:'failed',at:1,error:'<x>'}]};
+h=environmentsView();assert(h.includes('value="a/b"')&&h.includes('value="pc-1"')&&h.includes('&lt;x&gt;'),'values');
+await click(el(h,'data-ops-test'));assert(calls.some(([p,b])=>p==='/api/ops-report/test'&&b),'test request');
+globalThis.FormData=class{constructor(f){this.f=f;}get(k){return this.f.fields[k]??null;}};
+for(const [type,fn] of handlers)if(type==='submit')fn({preventDefault(){},target:{id:'ops-report-form',dataset:{},fields:{repo:'a/b',machine:'pc-2',enabled:'on'}}});
+await new Promise(r=>setTimeout(r,0));const sent=calls.filter(([p])=>p==='/api/ops-report/settings');
+assert(sent.length===1&&JSON.stringify(sent[0][1])==='{"repo":"a/b","machine":"pc-2","enabled":true}','save request '+JSON.stringify(sent));
+''')
