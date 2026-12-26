@@ -3768,6 +3768,8 @@ async def run_account_executor(manager,job,session):
                     note_outreach_batch(manager,funnel,cid,confirmed,outcome,P.platform)
                     # 12-12：这一批是不是接着上一批的列表看的；记下列表上还剩几张没看，下一批同岗位可以接着看（只有猎聘有）。
                     list_continued=bool(getattr(P.recommend,'continued',lambda _s:False)(session))
+                    # 12-23 终审：这次搜到的人太少、还能放宽（只有猎聘有）；finish、park 之前先问。
+                    list_too_few=bool(getattr(P.recommend,'too_few',lambda _s:False)(session))
                     if getattr(P.recommend,'finish',None):P.recommend.finish(session,funnel.get('left') if isinstance(funnel,dict) and outcome in ('contacted','blocked') else None)
                     if funnel is not None:session._outreach_funnel=None
                     # 11-28 警告后降强度：开聊批次结束后不再立即重读沟通列表（原来每批成功后把各岗位收件时间清零），收件仍按约 20 分钟的轮询间隔。
@@ -3780,7 +3782,13 @@ async def run_account_executor(manager,job,session):
                     if parked not in drained:drained.append(parked)
                 if drained:job['outreach_exhausted']={day:drained}
                 # 12-12：接着上一批的列表看、这次没有可联系的人，只说明这份列表看完了，不算岗位今天没人：不让出额度，下一批重新搜索。
-                if outcome=='no_candidates' and not confirmed and not list_continued:
+                if outcome=='no_candidates' and not confirmed and not list_continued and list_too_few:
+                    # 12-23 终审：收紧后搜到的人太少（800 人收紧成 0 人）不是岗位今天没人：不让出额度，像本批都不合适一样约 12 分钟后放宽一档再找；放宽到头仍没人才走下面。
+                    wait=_screened_out_backoff(P.platform);due[cid]=max(due.get(cid,0),time.time()+jitter(wait))
+                    from .logbook import log
+                    log('state',type='outreach_search_too_few',case_id=cid,task_id=member['id'],actor='executor',reason='too_few_results')
+                    manager.event(job,'step',f'该岗位这次搜索结果太少，没有可联系的人，约 {round(wait/60)} 分钟后放宽条件再找')
+                elif outcome=='no_candidates' and not confirmed and not list_continued:
                     drained.append(cid);job['outreach_exhausted']={day:drained};manager.persist(job)
                     from .logbook import log
                     log('state',type='outreach_exhausted',case_id=cid,task_id=member['id'],actor='executor',reason='no_candidates')

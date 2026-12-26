@@ -630,6 +630,98 @@ assert(!taskJobsPanel(def('tl')).includes('data-autonomy-case'),'liepin overview
 ''')
 
 
+def test_search_preset_form_has_city_and_companies_12_23():
+    # 12-23 管理员：岗位页“猎聘搜索条件”也能固定城市和公司名称。
+    run_js(r'''
+const sum=spSummary({city:'武汉',companies:{scope:'past',words:['甲','乙']}});
+assert(JSON.stringify(sum)===JSON.stringify(['城市：武汉','公司名称（曾任）：甲、乙']),'summary '+JSON.stringify(sum));
+const c=state.cases.find(x=>x.id==='cl');c.job_sourcing={search_preset:{fixed:{city:'武汉',companies:{scope:'past',words:['甲','乙']}},note:''}};
+ui.searchPresetEdit='tl:cl';const html=searchPresetPanel(c);
+for(const t of ['name="city"','name="companies_scope"','name="companies_words"'])assert(html.includes(t),'form misses '+t);
+assert(/name="city"[^>]*value="武汉"/.test(html),'city not prefilled');
+assert(/name="companies_words" value="甲、乙"/.test(html),'companies not prefilled');
+assert(/name="companies_scope">(?:(?!<\/select>).)*value="past" selected/.test(html),'companies scope not prefilled');
+assert(html.includes('要与猎聘找人页直接列出的城市一致；列表里没有时系统不搜索，当天满 3 次会生成待办。'),'no city hint');
+let values={};globalThis.FormData=class{constructor(){}get(k){return values[k]??'';}};
+const submit=async v=>{values=v;calls.length=0;const form={dataset:{spSave:'',task:'tl',spCase:'cl',persist:'sp-tl:cl'}};for(const [type,fn] of handlers)if(type==='submit')fn({target:form,preventDefault(){}});await new Promise(r=>setTimeout(r,0));return calls[0];};
+let call=await submit({city:' 武汉 ',companies_scope:'past',companies_words:'甲、乙'});
+assert(call&&call[0]==='/api/tasks/tl/jobs','no post '+JSON.stringify(calls));
+assert(JSON.stringify(call[1].search_preset.fixed)===JSON.stringify({city:'武汉',companies:{scope:'past',words:['甲','乙']}}),'fixed '+JSON.stringify(call[1]));
+call=await submit({city:'',companies_scope:'current',companies_words:''});
+assert(JSON.stringify(call[1].search_preset.fixed)==='{}','empty fields sent '+JSON.stringify(call[1]));
+let error='';guarded=async fn=>{try{await fn();}catch(e){error=e.message;}};
+for(const bad of ['甲、乙、丙、丁、戊、己','长'.repeat(21)]){error='';await submit({companies_scope:'current',companies_words:bad});assert(error&&!calls.length,'bad companies accepted: '+bad);}
+''', with_agents=True)
+
+
+def test_search_preset_panel_reads_options_from_the_page_12_23():
+    # 12-23：猎聘搜索条件区“读取猎聘选项”：显示上次读取时间和没读到的项，排队时停用；排队名称写明是读取选项。
+    run_js(r'''
+state.definitions[1].config.case_ids=['cl'];const c=state.cases[1];
+let html=searchPresetPanel(c);assert(html.includes('读取猎聘选项')&&!el(html,'data-sp-options').disabled&&html.includes('还没有读取过'),html);
+state.liepin_search_options={at:1700000000,fields:{},missing:['school','job_hop']};
+html=searchPresetPanel(c);assert(html.includes('T1700000000')&&html.includes('院校要求')&&html.includes('跳槽频率')&&!html.includes('保留以前'),html);
+state.liepin_search_options={at:1700000000,fields:{school:['甲']},missing:['school','job_hop']};
+html=searchPresetPanel(c);assert(html.includes('其中院校要求保留以前读到的'),html);
+await click(el(html,'data-sp-options'));assert(calls.some(x=>x[0]==='/api/platform-search-options'&&x[1].platform==='liepin'),JSON.stringify(calls));
+state.liepin_search_options={pending:true,waiting:'<b>时段外'};
+html=searchPresetPanel(c);assert(el(html,'data-sp-options').disabled&&html.includes('&lt;b&gt;时段外')&&!html.includes('<b>时段外'),html);
+const q=errandQueue([{kind:'search_options',status:'pending'}]);assert(q.waiting.length===1&&errandName(q.waiting[0])==='读取猎聘搜索条件选项',JSON.stringify(q));
+''',with_agents=True)
+
+
+def test_search_preset_form_picks_from_the_page_options_12_23():
+    # 12-23：期望城市、统招、院校、活跃度、跳槽频率从读到的选项里选；没读过选项时停用并提示先读取；存着的旧值不在选项里要标出来、不能悄悄丢掉。
+    run_js(r'''
+const five=['expected_city','enrollment','school','active','job_hop'],names=['期望城市','统招要求','院校要求','活跃度','跳槽频率'];
+const c=state.cases.find(x=>x.id==='cl');c.job_sourcing={search_preset:{fixed:{active:'旧<活跃'},note:''}};ui.searchPresetEdit='tl:cl';
+const label=(html,name)=>{const m=html.match(new RegExp('<label>'+name+'(?:(?!</label>).)*</label>'));assert(m,'missing '+name+' '+html);return m[0];};
+let html=searchPresetPanel(c);
+for(const [i,n] of names.entries())if(five[i]!=='active'){const l=label(html,n);assert(/<select disabled/.test(l)&&l.includes('请先读取猎聘选项')&&!html.includes('name="'+five[i]+'"'),n+' not disabled '+l);}
+// 存着旧值又没读过选项：可以保留（保存时服务端请先读取）或清掉，不用隐藏域
+const kept=label(html,'活跃度');assert(kept.includes('name="active"')&&!kept.includes('disabled')&&kept.includes('<option value="">不固定</option>')&&/<option value="旧&lt;活跃" selected>旧&lt;活跃（请先读取猎聘选项/.test(kept)&&!html.includes('type="hidden"'),kept);
+state.liepin_search_options={at:1,fields:{expected_city:['武汉'],enrollment:['选项甲'],school:['选项丁'],active:['选项乙'],job_hop:['选项丙']},missing:[]};
+c.job_sourcing.search_preset.fixed.enrollment='选项甲';html=searchPresetPanel(c);
+for(const k of five)assert(html.includes('<select id="sp-cl-'+k+'" name="'+k+'"')&&!new RegExp('<input[^>]*name="'+k+'"').test(html),k+' is not a select');
+assert(/<option value="选项甲" selected>选项甲</.test(label(html,'统招要求')),'enrollment not prefilled');
+assert(label(html,'活跃度').includes('<option value="旧&lt;活跃" selected>旧&lt;活跃（猎聘上没有这一项，请重选）</option>'),label(html,'活跃度'));
+assert(!label(html,'期望城市').includes('请重选'),'unset field flagged');
+let values={};globalThis.FormData=class{constructor(){}get(k){return values[k]??null;}};
+const submit=async v=>{values=v;calls.length=0;const form={dataset:{spSave:'',task:'tl',spCase:'cl',persist:'sp-tl:cl'}};for(const [type,fn] of handlers)if(type==='submit')fn({target:form,preventDefault(){}});await new Promise(r=>setTimeout(r,0));return calls[0][1].search_preset.fixed;};
+const all={expected_city:'武汉',enrollment:'选项甲',school:'选项丁',active:'选项乙',job_hop:'选项丙'};
+const sent=await submit(all);assert(five.every(k=>sent[k]===all[k])&&Object.keys(sent).length===5,JSON.stringify(sent));
+assert(Object.keys(await submit({})).length===0,'empty fields sent');
+const want=['期望城市：武汉','统招要求：选项甲','院校要求：选项丁','活跃度：选项乙','跳槽频率：选项丙'];
+const sum=spSummary(all);for(const t of want)assert(sum.includes(t),t+' '+JSON.stringify(sum));
+ui.searchPresetEdit=null;c.search_recent=[{at:1,conditions:all,total:9,not_applied:['school','keywords','<b>']},{at:2,conditions:all,total:9,not_applied:[]}];
+html=searchPresetPanel(c);assert(html.includes('没生效：院校要求、关键词、&lt;b&gt;')&&html.split('没生效').length===2,html);
+// 12-23 终审：没填上的公司、职位名称、工龄、学历等也写中文名
+c.search_recent=[{at:1,conditions:all,total:9,not_applied:['companies','titles','years','education','keywords_mode','titles_scope','companies_scope','unified','industry','current_title','unticked_hide_viewed','unticked_hide_chat']}];
+html=searchPresetPanel(c);assert(html.includes('没生效：公司名称、职位名称、工作年限、学历、关键词方式、职位名称范围、公司名称范围、统招、当前行业、当前职位、隐藏已查看、隐藏已沟通</span>'),html);
+''',with_agents=True)
+
+
+def test_rehearsal_shows_the_admin_conditions_12_23():
+    # 12-23：首聊演练记录里的实际条件和“页面上没填”也认得新增的几项。
+    run_js(r'''
+const reh=rehearsalConditions({expected_city:'武汉',enrollment:'选项甲',school:'选项丁',active:'选项乙',job_hop:'选项丙'});
+assert(reh==='期望城市：武汉；统招要求：选项甲；院校要求：选项丁；活跃度：选项乙；跳槽频率：选项丙',reh);
+for(const [k,n] of [['expected_city','期望城市'],['enrollment','统招要求'],['school','院校要求'],['job_hop','跳槽频率']])assert(RH_SKIP[k]===n,'RH_SKIP '+k);
+''',with_sourcing=True)
+
+
+def test_search_preset_form_keeps_unsaved_edits_on_rerender_12_23():
+    # 12-23 审查：rememberForms 只记有 id 的输入；没有 id 时，点“读取猎聘选项”引起的重画会丢掉没保存的修改。重新点“编辑”从已保存的内容开始。
+    run_js(r'''
+const c=state.cases.find(x=>x.id==='cl');c.job_sourcing={search_preset:{fixed:{active:'旧'},note:''}};ui.searchPresetEdit='tl:cl';
+const html=searchPresetPanel(c),tags=html.match(/<(?:input|select|textarea)[^>]*>/g).filter(t=>/ name="/.test(t)),ids=tags.map(t=>(t.match(/ id="([^"]+)"/)||[])[1]);
+assert(tags.length===13&&ids.every((id,i)=>id==='sp-cl-'+tags[i].match(/ name="([^"]+)"/)[1])&&new Set(ids).size===ids.length,JSON.stringify(ids));
+ui.searchPresetEdit=null;ui.forms={'sp-tl:cl':{'sp-cl-note':{value:'取消掉的修改'}},other:{}};
+const b={dataset:{spEdit:'tl:cl'},closest(q){return q.includes('data-sp-edit')?b:null;}};for(const [type,fn] of handlers)if(type==='click')fn({target:b,preventDefault(){}});
+assert(ui.searchPresetEdit==='tl:cl'&&!ui.forms['sp-tl:cl']&&ui.forms.other,'old edits restored');
+''',with_agents=True)
+
+
 BIND_SETUP = r'''
 const lc=state.cases[1];lc.platform_source={encrypt_id:'11112222'};lc.editable_config={revision:1,jd:'',execution:{outreach_terms:[],resume_receipt_message:''},filters:[],greeting:'',plan:{},faq:[],facts:[]};
 const job={encrypt_id:'11112222',title:'数据工程师',detail:'上海',status_text:'正在发布'};

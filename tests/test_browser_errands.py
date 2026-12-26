@@ -104,7 +104,7 @@ async def test_job_maintenance_runs_at_the_safe_point_outside_the_execution_wind
     env.state['busy']=executor()
     record=await be.request_refresh(env.m)
     assert [r['status'] for r in await be.at_safe_point(env.m,env.state['busy'],Session())]==['done']
-    assert env.db.get(be.KIND,record['id'])['status']=='done' and be.MAINTENANCE_KINDS=={'job_list','job_bind','jd_read'} and be.REHEARSAL not in be.MAINTENANCE_KINDS
+    assert env.db.get(be.KIND,record['id'])['status']=='done' and be.MAINTENANCE_KINDS=={'job_list','job_bind','jd_read','search_options'} and be.REHEARSAL not in be.MAINTENANCE_KINDS
 
 
 async def test_safe_point_skips_during_manual_takeover_or_a_held_browser_lock(env):
@@ -508,7 +508,7 @@ async def test_readonly_platform_runs_only_read_errands(env,liepin):
     done=await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
     assert [r['id'] for r in done]==[lp['id']]
     assert env.db.get(be.KIND,other['id'])['status']=='pending'
-    assert be.READ_KINDS=={'job_list','job_bind','jd_read'}
+    assert be.READ_KINDS=={'job_list','job_bind','jd_read','search_options'}
 
 
 async def test_liepin_refresh_and_bind_queue_for_the_liepin_executor(env,liepin):
@@ -797,6 +797,69 @@ async def test_jd_read_errand_waits_when_navigations_run_short(env,liepin,monkey
     assert await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())==[]
     assert env.db.get(be.KIND,record['id'])['status']=='pending' and liepin.calls['details']==details
     assert any('暂缓' in e for e in env.state['events'])
+
+
+async def test_search_options_errand_saves_and_keeps_missing_fields_12_23(env,liepin,monkeypatch):
+    # 12-23 现场：固定条件的选项从找人页读回；读不到的一项保留上次的值并记进 missing。不需要任何猎聘岗位。
+    from cloakup import sourcing_platform as sp
+    from cloakup.liepin_search import OPTION_FIELDS
+    from cloakup.liepin_search_plan import options
+    read={k:[k+'甲'] for k in OPTION_FIELDS}
+    async def read_options(session):
+        if isinstance(read,Exception):raise read
+        return dict(read)
+    monkeypatch.setattr(sp.adapter_for('liepin').recommend,'read_options',read_options)
+    assert options(env.db)=={}
+    with pytest.raises(ValueError,match='^只有猎聘'):await be.request_search_options(env.m,{'platform':'boss'})
+    env.state['busy']=executor()
+    record=await be.request_search_options(env.m,{'platform':'liepin'})
+    assert (record['kind'],record['platform'],record['status'])==('search_options','liepin','pending') and 'case_id' not in record
+    with pytest.raises(ValueError,match='^已有读取搜索条件选项的代办等待执行'):await be.request_search_options(env.m,{'platform':'liepin'})
+    assert be.search_options_view(env.db)['pending'] is True
+    [done]=await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    first=options(env.db)
+    assert done['status']=='done' and first['fields']==read and first['missing']==[] and first['at'] and 'pending' not in be.search_options_view(env.db)
+    assert be.step_of(done).startswith('读取找人页条件选项') and be.label(done)=='读取猎聘搜索条件选项'
+    read={k:[k+'乙'] for k in OPTION_FIELDS if k!='school'}
+    await be.request_search_options(env.m,{'platform':'liepin'});await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    second=options(env.db)
+    assert second['fields']=={**read,'school':['school甲']} and second['missing']==['school'] and second['at']>=first['at']
+    read=SourcingError('猎聘登录已失效',error_level='page',error_code='login_required')
+    record=await be.request_search_options(env.m,{'platform':'liepin'})
+    with pytest.raises(SourcingError,match='登录已失效'):await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    assert env.db.get(be.KIND,record['id'])['status']=='failed' and options(env.db)==second
+
+
+async def test_search_options_errand_reports_a_dialog_that_appears_while_reading_12_23(env,liepin,monkeypatch):
+    # 12-23 复审：真正的读取函数走一遍代办；读到一半弹出看不懂的弹窗，代办记失败并按页面级问题停下，不能记成功。
+    from cloakup import liepin_search as ls
+    from cloakup.liepin_search_plan import options
+    from tests import test_liepin_search as page
+    async def sleep(_):pass
+    monkeypatch.setattr(ls.asyncio,'sleep',sleep)
+    env.state['busy']=executor()
+    session=page.options_session()
+    record=await be.request_search_options(env.m,{'platform':'liepin'})
+    [done]=await be.read_errands_at_safe_point(env.m,executor(),session)
+    assert done['status']=='done' and options(env.db)['fields']==page.EXPECTED
+    first=options(env.db)
+    session=page.options_session();session.clicks[ls.SEARCH_URL]=page.dialog_after_first_dropdown
+    record=await be.request_search_options(env.m,{'platform':'liepin'})
+    with pytest.raises(SourcingError,match='未识别的弹窗'):await be.read_errands_at_safe_point(env.m,executor(),session)
+    assert env.db.get(be.KIND,record['id'])['status']=='failed' and options(env.db)==first and len(session.context.pages)==2
+
+
+async def test_search_options_errand_fails_when_nothing_was_read_12_23(env,liepin,monkeypatch):
+    from cloakup import sourcing_platform as sp
+    from cloakup.liepin_search_plan import options
+    async def read_options(session):return {}
+    monkeypatch.setattr(sp.adapter_for('liepin').recommend,'read_options',read_options)
+    env.db.put('liepin_search_options','liepin',{'id':'liepin','at':1.0,'fields':{'city':['示例城市甲']},'missing':[]})
+    env.state['busy']=executor()
+    record=await be.request_search_options(env.m,{'platform':'liepin'})
+    [done]=await be.read_errands_at_safe_point(env.m,executor(),LiepinSession())
+    assert done['id']==record['id'] and done['status']=='failed' and '一项都没读到' in done['error']
+    assert options(env.db)=={'id':'liepin','at':1.0,'fields':{'city':['示例城市甲']},'missing':[]}
 
 
 def test_step_of_tolerates_a_boss_jd_read_record():

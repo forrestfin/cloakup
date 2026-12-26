@@ -15,7 +15,7 @@ from tests.liepin_dom import fixture, evaluate, run
 COND = {'keywords': {'mode': 'any', 'words': ['示例词一', '示例词二']}, 'titles': {'scope': 'current', 'words': ['示例职位甲']}, 'companies': {'scope': 'all', 'words': []},
         'city': '示例城市甲', 'years': '5-10年', 'education': '本科', 'unified': True, 'industry': '示例行业', 'current_title': None, 'active': '3天内活跃'}
 CASE = {'id': 'case1', 'platform_job': {'platform': 'liepin', 'encrypt_id': '12345678'}, 'job': {'label': '测试职位A'}}
-OPTIONS = {'switch-keyword-type': ['包含全部关键词', '包含任意关键词'], 'switch-type': ['全部', '目前', '过往'], 'sfilter-other-select': ['不限', '今天活跃', '3天内活跃', '一周内活跃']}
+OPTIONS = {'switch-keyword-type': ['包含全部关键词', '包含任意关键词'], 'switch-type': ['全部', '目前', '过往'], 'sfilter-other-select': ['不限', '今天活跃', '3天内活跃', '一周内活跃'], 'edu-tz-select': ['不限', '示例统招甲', '示例统招乙']}
 PROMO = ('<div class="ant-modal-root"><div class="ant-modal-mask"></div><div tabindex="-1" class="ant-modal-wrap" role="dialog"><div role="document" class="ant-modal" aria-modal="true"><div class="ant-modal-content">'
          '<button type="button" aria-label="Close" class="ant-modal-close"><span class="ant-modal-close-x">×</span></button><div class="ant-modal-body"><div class="coupon"><p>TEXT</p>'
          '<button type="button" class="ant-btn ant-btn-primary"><span>立即抢!</span></button></div></div></div></div></div></div>')
@@ -25,7 +25,7 @@ WRITE_WORDS = ('立即沟通', '继续沟通', '立即开聊', '超级聊聊', '
 TARGET_JS = r'''setup(V.html,V.url);let set=[document];for(const [css,n] of V.chain){const next=[];for(const p of set)for(const e of Array.from(p.querySelectorAll(css)))if(!next.includes(e))next.push(e);set=n==null?next:(next[n]?[next[n]]:[])}
  if(set.length!==1)return {count:set.length};const e=set[0];const tr=e.closest('tr');const sel=e.closest('.ant-select');
  return {count:1,text:String(e.innerText||'').replace(/\s+/g,''),cls:e.getAttribute('class')||'',tag:e.tagName,row:tr?tr.getAttribute('class'):null,select:sel?sel.getAttribute('class'):null,
-  forbidden:!!e.closest(V.forbid)||!!e.querySelector(V.forbid)}'''
+  forbidden:!!e.closest(V.forbid)||!!e.querySelector(V.forbid),title:e.closest('.search-item')?String((e.closest('.search-item').querySelector('.search-item-title')||{}).innerText||''):''}'''
 
 
 class Ctx:
@@ -47,7 +47,7 @@ class Page:
             self.html = self.html.replace(self._dropdown(), '') if '<div class="ant-select-dropdown"' in self.html else self.html
         self.keyboard = NS(press=press)
         self.on_click = None
-        self.box_open, self.dd_kind = False, None  # 职位／公司条件框是否展开（展开时才看得到“确定”）；当前展开的是哪个下拉
+        self.box_open, self.dd_kind, self.dd_title = False, None, None  # 职位／公司条件框是否展开（展开时才看得到“确定”）；当前展开的是哪个下拉
         self.loading_reads = 0  # 12-01 第五批现场：勾选“隐藏已查看”后结果区转圈加载（ant-spin-blur），这几次读取期间点击被遮罩挡住
         self.cover, self.cover_escapes, self.cover_by = set(), True, 'help-child'
         async def wheel(dx, dy):
@@ -116,32 +116,48 @@ def search_html(total='128'):
     return fixture('search.html').replace('>128</i>', '>' + str(total) + '</i>')
 
 
+def _marked(html, title, old, new):
+    """在标题为 title 的条件行里换上选中后的样子（行标题之后第一处）。"""
+    i = html.index('>' + title + '<');return html[:i] + html[i:].replace(old, new, 1)
+
+
+def _select_title(info):
+    return '统招要求' if 'edu-tz-select' in str(info['select']) else info['title'].strip()
+
+
 def search_clicks(totals):
-    """找人页的点击效果：下拉展开／选中、勾选框勾上、点搜索换结果数、点卡片姓名开新标签页。"""
-    totals = list(totals)
+    """找人页的点击效果：下拉展开／选中、勾选框勾上、点搜索换结果数、点卡片姓名开新标签页。活跃度、跳槽频率、统招、期望城市、院校选中后留在页面上（换结果不清）。"""
+    totals = list(totals);picked = []
+    def pick(page, title, old, new):picked.append((title, old, new));page.html = _marked(page.html, title, old, new)
     def on_click(page, info):
         ctx = page.ctx;cls = info['cls']
         if 'ant-select-item-option' in cls:
             ctx.chosen.append(info['text']);page.html = page.html.replace(page._dropdown(), '')
             if page.dd_kind == 'switch-type':page.box_open = False  # 12-01 现场：选了“全部／目前／过往”，条件框随即收起
+            if page.dd_title:pick(page, page.dd_title, 'title="不限">不限<', 'title="%s">%s<' % (info['text'], info['text']))
             return
         if info['select'] and 'ant-select-dropdown' not in cls:
             kind = next(k for k in OPTIONS if k in info['select'])
-            page.dd_kind = kind
+            page.dd_kind, page.dd_title = kind, _select_title(info) if kind in ('sfilter-other-select', 'edu-tz-select') else None
+            options = HOPS if page.dd_title == '跳槽频率' else OPTIONS[kind]
             if kind == 'switch-type':page.box_open = True  # 点范围下拉会展开条件框
-            dd = '<div class="ant-select-dropdown">' + ''.join('<div class="ant-select-item ant-select-item-option" title="%s">%s</div>' % (o, o) for o in OPTIONS[kind]) + '</div><!--/DD-->'
+            dd = '<div class="ant-select-dropdown">' + ''.join('<div class="ant-select-item ant-select-item-option" title="%s">%s</div>' % (o, o) for o in options) + '</div><!--/DD-->'
             page.html = page.html.replace('<!--DROPDOWN-->', dd + '<!--DROPDOWN-->');return
         for name in ('hide-view-checkbox', 'hide-chat-checkbox'):
             if name in cls:
                 page.html = page.html.replace('ant-checkbox-wrapper ' + name + '"', 'ant-checkbox-wrapper ' + name + ' ant-checkbox-wrapper-checked"').replace(SPIN, SPIN_BLUR, 1)
                 page.loading_reads = 6  # 勾选后结果区重新加载（真实页面上持续一两秒）
         if 'search-clear' in cls:page.html = page.html.replace(CHIP, '').replace(CITY_ON, CITY_OFF)
+        if 'tag-item' in cls and info['title'].strip() in ('期望城市', '院校要求'):
+            if info['title'].strip() == '院校要求':pick(page, '院校要求', '<label class="tag-item selected">不限', '<label class="tag-item">不限')  # 单选：选了别的，“不限”就不再选中
+            pick(page, info['title'].strip(), '<label class="tag-item">' + info['text'], '<label class="tag-item selected">' + info['text']);return
         if 'tag-item' in cls and info['text'] == COND['city']:page.html = page.html.replace(CITY_OFF, CITY_ON, 1)  # 点中的城市标签带 selected
         if 'search-btn' in cls:
             html = search_html(totals.pop(0))
             for name in ('hide-view-checkbox', 'hide-chat-checkbox'):  # 换结果不清勾选框
                 if 'ant-checkbox-wrapper ' + name + ' ant-checkbox-wrapper-checked"' in page.html:html = html.replace('ant-checkbox-wrapper ' + name + '"', 'ant-checkbox-wrapper ' + name + ' ant-checkbox-wrapper-checked"')
             if CITY_ON in page.html:html = html.replace(CITY_OFF, CITY_ON, 1)  # 换结果不清已选的城市
+            for mark in picked:html = _marked(html, *mark)
             page.html = html
         if 'new-resume-personal-name' in cls:
             rid = info['row'].split()[0][2:]
@@ -324,19 +340,164 @@ async def test_open_list_retries_once_when_results_are_empty(plans):
     s = Session(totals=(0, 0))
     assert await ls.open_list(s, CASE) == []
     # 第 2 次带着 history：只有本批 plan_search 的输出、读到的结果数和没用上的条件名，没有页面文字；第 3 次不会发生。
-    assert plans == [[], [{'conditions': COND, 'total': 0, 'passed': 0, 'reviewed': 0, 'skipped': ['unified', 'industry']}]]  # 12-01 起也带没用上的条件名
+    assert plans == [[], [{'conditions': COND, 'total': 0, 'passed': 0, 'reviewed': 0, 'rejected_by': {}, 'skipped': ['unified', 'industry'], 'level': 0}]]  # 12-01 起也带没用上的条件名；12-23 起带档位
     assert s.navs == [ls.SEARCH_URL, ls.SEARCH_URL] and [x['total'] for x in s._liepin_search['searches']] == [0, 0]
 
 
-async def test_too_many_results_are_read_without_a_second_search_12_04(plans):
-    # 12-04 管理员“统一的找人收窄方案”第 4 条：以前结果超过 500 就再定一次条件、再搜一次，下午每批都是 3000+ 两次，白用一次整页跳转。
-    # 现在每批最多搜一次：结果太宽照样读第 1 页（“隐藏已查看”保证是新的人），收紧留给下一批（liepin_search_plan.adjust）；只有一个都没搜到才放宽再搜。
-    audits = []
-    s = Session(totals=('3000+', 60));s.manager.cases = NS(audit=lambda case, kind, **d: audits.append((kind, d)))
-    cards = await ls.open_list(s, CASE)
-    assert len(plans) == 1 and len(cards) == 4 and s.navs == [ls.SEARCH_URL] and [x['total'] for x in s._liepin_search['searches']] == [3001]
-    applied = audits[0][1].pop('applied');assert applied['total'] == 3001 and audits[0][1].pop('not_applied') == ['keywords']  # 12-22 issue #75 起另记页面实际条件
-    assert audits == [('search_run', {'conditions': COND, 'total': 3001, 'skipped': ['unified', 'industry'], 'reused': False})]
+def _audited(s):
+    runs = [];s.manager.cases = NS(audit=lambda case, kind, **d: runs.append(d) if kind == 'search_run' else None);return runs
+
+
+async def test_wide_result_is_searched_once_more_before_reading_people_12_23(plans, monkeypatch):
+    # 12-17～12-19 日报：猎聘搜索结果中位数 3000+，每批照样从第 1 页看人。超过 500 人先收紧重搜一次，再读卡片。
+    reads = [];real = ls.read_cards
+    async def read_cards(session):
+        reads.append(session._liepin_search['total']);return await real(session)
+    monkeypatch.setattr(ls, 'read_cards', read_cards)
+    s = Session(totals=(501, 60));runs = _audited(s)
+    assert len(await ls.open_list(s, CASE)) == 4 and reads == [60]
+    assert [(r['total'], r['level'], r['narrowed']) for r in runs] == [(501, 0, False), (60, 1, True)]
+    assert plans[1][-1]['total'] == 501 and plans[1][-1]['level'] == 0
+    # 12-22 issue #75：审计另记页面读回的实际条件和没生效的条件名
+    assert runs[0]['applied']['total'] == 501 and runs[0]['not_applied'] == ['keywords']
+    assert runs[0]['conditions'] == COND and runs[0]['skipped'] == ['unified', 'industry'] and runs[0]['reused'] is False
+
+
+async def test_result_of_500_is_not_searched_again_12_23(plans):
+    s = Session(totals=(500,));await ls.open_list(s, CASE);assert len(plans) == 1
+
+
+async def test_still_wide_after_the_retry_is_used_12_23(plans):
+    s = Session(totals=('3000+', '3000+', 60))
+    assert len(await ls.open_list(s, CASE)) == 4 and len(plans) == 2 and s._liepin_search['level'] == 1
+    ls.finish(s, 20);assert ls.continuable(s) == 'case1'   # 档位已到头：照旧接着看
+
+
+async def test_retry_that_finds_nobody_ends_the_batch_12_23(plans):
+    s = Session(totals=(3000, 0, 60));runs = _audited(s)
+    assert await ls.open_list(s, CASE) == [] and len(plans) == 2
+    assert ls.next_level(runs) == 0                        # 1 档搜到 0 人，下一批回到 0 档
+
+
+@pytest.mark.parametrize('why', ['navigation', 'actions'])
+async def test_no_retry_without_budget_and_the_wide_list_is_not_continued_12_23(plans, monkeypatch, why):
+    logs = [];monkeypatch.setattr(ls, 'log', lambda category, **kw: logs.append(kw))
+    s = Session(totals=(3000, 60), left=3 if why == 'navigation' else 6)
+    if why == 'actions':s.manager.account_execution.budget_headroom = lambda need, **_kw: need < 50
+    assert len(await ls.open_list(s, CASE)) == 4 and len(plans) == 1 and s._liepin_search['level'] == 0
+    assert [x['reason'] for x in logs if x.get('step') == 'narrow_skipped'] == [why]
+    ls.finish(s, 20);assert ls.continuable(s) is None and ls._why_not(s) == 'too_wide'
+
+
+@pytest.fixture
+def batches(monkeypatch):
+    """12-23 终审：几批连着跑。真的定条件（liepin_search_plan），模型替身照抄历史里最后一次的条件（历史里没有的字段填 fill）；页面搜索换成按顺序给结果数。
+    run(*totals) 跑一批，返回这批写的 search_run 审计；审计留在岗位上给下一批用。给了结果数就重新搜索（当作上一批的列表已过期），不给就接着看上一批的。"""
+    from cloakup import liepin_search_plan as sp
+    case = {**CASE, 'job': {'label': '测试职位A', 'snapshot': {'title': '测试职位A'}}, 'job_sourcing': {}, 'candidates': {}, 'audit': []}
+    env = NS(case=case, histories=[], logs=[], fill={**COND, 'unified': None, 'industry': None, 'active': None}, session=Session())
+    class Echo:
+        async def json(self, *, content, **_kw):
+            history = json.loads(content)['history'];env.histories.append(history)
+            return {**env.fill, **(history[-1]['conditions'] if history else {})}
+    monkeypatch.setattr(sp, '_model', lambda manager, llm:Echo())
+    monkeypatch.setattr(ls, 'log', lambda category, **kw:env.logs.append(kw))
+    env.session.manager.cases = NS(audit=lambda c, kind, **d:case['audit'].append({'kind': kind, 'at': 100.0 * (len(case['audit']) + 1), 'details': json.loads(json.dumps(d))}))
+    async def run(*totals):
+        left = list(totals);before = len(case['audit'])
+        async def search(session, conditions):
+            session.page = Page(session.context, ls.SEARCH_URL, search_html(left[0]));return left.pop(0), []
+        monkeypatch.setattr(ls, '_search', search)
+        if totals:env.session._liepin_search = None
+        ls.reset(env.session, 'case1');env.cards = await ls.open_list(env.session, case);env.few = ls.too_few(env.session);ls.finish(env.session, 20)
+        assert not left
+        return [a['details'] for a in case['audit'][before:] if a['kind'] == 'search_run']
+    env.run = run
+    env.passed = lambda:case['candidates'].update({str(i):{'screening': {'at': case['audit'][-1]['at'] + 1, 'outcome': 'pass', 'items': []}} for i in range(2)})
+    env.fix = lambda **fixed:case['job_sourcing'].update(search_preset={'fixed': fixed, 'note': ''})
+    return env
+
+
+async def test_a_list_kept_because_narrower_found_nobody_is_used_and_continued_12_23(batches):
+    # 终审：0 档 800 人 → +1 档 0 人 → 0 档 800 人 → 又收紧……永远没人可看。上一次收紧后太少时，这次不再收紧，用这份列表，下一批接着看。
+    first = await batches.run(800, 0)
+    assert [(r['total'], r['level']) for r in first] == [(800, 0), (0, 1)] and batches.cards == [] and batches.few is True
+    second = await batches.run(800)
+    assert [(r['total'], r['level']) for r in second] == [(800, 0)] and len(batches.cards) == 4 and batches.few is False
+    assert [x['reason'] for x in batches.logs if x.get('step') == 'narrow_skipped'] == ['too_few']
+    assert ls.continuable(batches.session) == 'case1'
+    assert await batches.run() == [] and batches.session._liepin_search['batches'] == 2
+    # 再下一次重新搜索从 +1 档起，又是 0 人：当批放宽回 0 档，这份 800 人的列表同样可以接着看
+    assert [(r['total'], r['level']) for r in await batches.run(0, 800)] == [(0, 1), (800, 0)] and ls.continuable(batches.session) == 'case1'
+
+
+async def test_wide_result_is_still_narrowed_when_the_last_few_was_not_one_level_up_12_23(batches):
+    assert len(await batches.run(20)) == 1 and batches.few is True         # 0 档 20 人
+    assert len(await batches.run(30)) == 1 and batches.few is True         # -1 档 30 人
+    assert len(await batches.run(20)) == 1 and batches.few is False        # -2 档：到头，不能再放宽
+    assert [r['level'] for r in await batches.run(800, 60)] == [-2, -1]    # 上一次就是 -2 档：800 人照常收紧
+
+
+async def test_raised_years_are_counted_once_across_batches_12_23(batches):
+    # 终审：历史里带着加过 2 年的工龄，模型照抄后又加 2 年：5-10年 → 7 → 9 → 11……
+    years = lambda runs:[(r['level'], r['conditions']['years'], r.get('years_base')) for r in runs]
+    raised = (1, [7, 50], '5-10年')
+    assert years(await batches.run(800, 800)) == [(0, '5-10年', None), raised]
+    for _ in range(2):
+        assert years(await batches.run(300)) == [raised]
+    assert all(h['conditions']['years'] == '5-10年' for sent in batches.histories for h in sent)
+    # 直接沿用的条件也带着原值，不会从这一批起丢掉
+    batches.passed();asked = len(batches.histories);reused = await batches.run(20)
+    assert years(reused) == [raised] and reused[0]['reused'] is True and len(batches.histories) == asked
+    assert years(await batches.run(200)) == [(0, '5-10年', None)]           # 20 人太少，回到 0 档：也回到原来的工龄
+
+
+async def test_unfixed_conditions_are_planned_again_and_not_echoed_12_23(batches):
+    # 终审：上一批效果好就沿用条件，管理员取消固定的城市、公司、职位名称一直留着；重新定条件时历史里也不能带着旧值让模型照抄。
+    batches.fix(city='示例城市乙', companies={'scope': 'all', 'words': ['示例公司乙']}, education='硕士')
+    [first] = await batches.run(200)
+    assert first['fixed'] == ['city', 'companies', 'education'] and first['conditions']['city'] == '示例城市乙'
+    batches.passed();[again] = await batches.run(200)
+    assert again['reused'] is True and again['fixed'] == first['fixed']     # 还固定着：照旧沿用
+    batches.case['candidates'].clear();batches.passed();batches.fix(education='硕士');batches.fill['city'] = None
+    [planned] = await batches.run(200)
+    assert planned['reused'] is False and planned['fixed'] == ['education']
+    assert planned['conditions']['city'] is None and planned['conditions']['companies']['words'] == [] and planned['conditions']['education'] == '硕士'
+    assert all(not {'city', 'companies'} & set(h['conditions']) and h['conditions']['education'] == '硕士' for h in batches.histories[-1])
+
+
+async def test_same_conditions_are_not_searched_again_12_23(monkeypatch):
+    async def plan_search(manager, case, history, *, llm=None):return COND
+    monkeypatch.setattr(ls, 'plan_search', plan_search)
+    s = Session(totals=(3000, 60))
+    assert len(await ls.open_list(s, CASE)) == 4 and s.navs == [ls.SEARCH_URL]
+    ls.finish(s, 20);assert ls.continuable(s) == 'case1'   # 已经没有更窄的条件：别每批都重搜
+
+
+async def test_wide_result_is_kept_when_replanning_fails_12_23(monkeypatch):
+    calls = []
+    async def plan_search(manager, case, history, *, llm=None):
+        calls.append(1)
+        if len(calls) > 1:raise ls.ScreeningUnavailable('模型定搜索条件暂不可用')
+        return COND
+    monkeypatch.setattr(ls, 'plan_search', plan_search)
+    s = Session(totals=(3000,))
+    assert len(await ls.open_list(s, CASE)) == 4 and s.navs == [ls.SEARCH_URL] and len(calls) == 2
+
+
+async def test_replanning_failure_after_nobody_found_still_raises_12_23(monkeypatch):
+    calls = []
+    async def plan_search(manager, case, history, *, llm=None):
+        calls.append(1)
+        if len(calls) > 1:raise ls.ScreeningUnavailable('模型定搜索条件暂不可用')
+        return COND
+    monkeypatch.setattr(ls, 'plan_search', plan_search)
+    with pytest.raises(ls.ScreeningUnavailable):await ls.open_list(Session(totals=(0,)), CASE)
+
+
+def test_retry_room_covers_the_search_and_the_usual_reserve_12_23():
+    from cloakup import autopilot
+    assert ls.RESEARCH_ACTION_NEED == 20 + autopilot.ACTION_HEADROOM + autopilot.OUTREACH_INBOX_RESERVE
 
 
 async def test_good_conditions_from_the_last_batch_are_reused_12_04(plans):
@@ -346,6 +507,10 @@ async def test_good_conditions_from_the_last_batch_are_reused_12_04(plans):
     audits = []
     s = Session();s.manager.cases = NS(audit=lambda c, kind, **d: audits.append((kind, d)))
     assert len(await ls.open_list(s, case)) == 4 and plans == [] and audits[0][1]['reused'] is True and audits[0][1]['conditions'] == COND
+    assert audits[0][1]['level'] == 0 and audits[0][1]['narrowed'] is False
+    narrower = {**case, 'audit': [{**case['audit'][0], 'details': {**case['audit'][0]['details'], 'level': -1}}]}
+    s2 = Session();runs = _audited(s2);await ls.open_list(s2, narrower)
+    assert plans == [] and runs[0]['reused'] is True and runs[0]['level'] == -1  # 12-23：沿用的条件照样记档位，下一批不会掉回 0 档
     bad = {**case, 'candidates': {'a': {'screening': {'at': 110.0, 'outcome': 'reject', 'items': []}}, 'b': {'screening': {'at': 120.0, 'outcome': 'pass', 'items': []}}}}
     s = Session();await ls.open_list(s, bad)
     assert len(plans) == 1 and plans[0][-1]['reviewed'] == 2 and plans[0][-1]['passed'] == 1
@@ -686,7 +851,7 @@ async def test_search_records_what_the_page_remembered_without_extra_page_action
     [first] = [kw for cat, kw in logs if kw.get('step') == 'condition_memory']
     assert first['case_id'] == 'case1' and first['had_last'] is False and first['same_conditions'] is None and first['left_same_as_last'] is None
     assert isinstance(first['left']['chips'], list) and isinstance(first['filled']['chips'], list) and first['filled']['total'] == 128
-    assert set(first['left']) == {'chips', 'keyword', 'mode', 'city', 'years', 'education', 'active', 'total', 'cards', 'loading'}
+    assert set(first['left']) == {'chips', 'keyword', 'mode', 'city', 'expected_city', 'years', 'education', 'school', 'enrollment', 'active', 'job_hop', 'total', 'cards', 'loading'}
     ls.reset(s);logs.clear()
     async def same(manager, case, history, *, llm=None):return COND
     monkeypatch.setattr(ls, 'plan_search', same)
@@ -755,7 +920,7 @@ def test_executor_can_reach_the_list_continuation_through_the_adapter_12_13():
     from cloakup import liepin_search
     from cloakup.sourcing_platform import adapter_for
     rec = adapter_for('liepin').recommend
-    for name in ('continuable', 'finish', 'continued', 'reset'):
+    for name in ('continuable', 'finish', 'continued', 'reset', 'too_few'):
         assert getattr(rec, name, None) is getattr(liepin_search, name), name
 
 
@@ -1088,3 +1253,224 @@ async def test_search_audit_records_what_the_page_actually_applied_issue75_12_22
     [(kind, kw)] = audits
     assert kind == 'search_run' and kw['conditions'] == COND and kw['applied']['city'] == [COND['city']] and kw['applied']['total'] == 128
     assert kw['not_applied'] == ['keywords']  # 替身换结果时不留关键词：页面上没有，就如实标出来
+
+
+# 12-23 现场：岗位页固定条件要能从找人页的选项里挑。只读页面上的选项文字：不选任何一项、不点搜索，年龄、性别不碰。
+ENROLLMENT, ACTIVE, HOPS = ['不限', '示例统招甲', '示例统招乙'], ['不限', '今天活跃', '3天内活跃'], ['不限', '示例跳槽甲', '示例跳槽乙']
+
+
+def option_clicks(page, info):
+    """按下拉所在行区分选项：两个 sfilter-other-select 同类名，看行标题。"""
+    select = str(info['select']);title = info['title'].strip()
+    options = ENROLLMENT if 'edu-tz-select' in select else {'活跃度': ACTIVE, '跳槽频率': HOPS}[title]
+    dd = '<div class="ant-select-dropdown">' + ''.join('<div class="ant-select-item ant-select-item-option" title="%s">%s</div>' % (o, o) for o in options) + '</div><!--/DD-->'
+    page.html = page.html.replace('<!--DROPDOWN-->', dd + '<!--DROPDOWN-->')
+
+
+def options_session(**kw):
+    s = Session(**kw);s.clicks[ls.SEARCH_URL] = option_clicks;return s
+
+
+EXPECTED = {'city': ['示例城市甲', '示例城市乙', '示例城市丙', '示例城市丁'], 'expected_city': ['示例城市甲', '示例城市乙', '示例城市丙', '示例城市丁'],
+            'enrollment': ENROLLMENT[1:], 'school': ['示例院校甲', '示例院校乙'], 'active': ACTIVE[1:], 'job_hop': HOPS[1:]}
+
+
+async def test_read_options_never_searches_or_picks_12_23():
+    s = options_session()
+    assert await ls.read_options(s) == EXPECTED and set(EXPECTED) == set(ls.OPTION_FIELDS)
+    assert s.navs == [ls.SEARCH_URL]
+    clicks = s.context.clicks
+    assert len(clicks) == 3 and all('ant-select' in c['cls'] and 'ant-select-item-option' not in c['cls'] for c in clicks)
+    assert not any('search-btn' in c['cls'] or 'sexSelectStyle' in str(c['select']) or 'age' in c['cls'] or c['forbidden'] for c in clicks) and s.context.fills == []
+    assert all(s.kinds[i + 1] == 'key' for i, k in enumerate(s.kinds) if k == 'click') and s.context.keys == ['Escape'] * 3
+    assert s.context.pages == [s.page] and liepin_chat.is_chat_page(s.page)
+
+
+async def test_read_options_keeps_going_when_one_dropdown_is_covered_12_23():
+    s = options_session();go = s.navigate
+    async def navigate(url):
+        await go(url);s.page.cover, s.page.cover_escapes = {'.edu-tz-select'}, False
+    s.navigate = navigate
+    assert await ls.read_options(s) == {k: v for k, v in EXPECTED.items() if k != 'enrollment'}
+    assert liepin_chat.is_chat_page(s.page) and len(s.context.pages) == 1
+
+
+async def test_read_options_goes_back_to_chat_without_a_chat_tab_12_23():
+    # 直接运行的代办：浏览器里没有沟通页标签页时在当前标签页打开，读完回沟通页。
+    s = options_session();s.page.url = 'https://h.liepin.com/job/showlistpage';s.page.html = fixture('jobs.html')
+    assert await ls.read_options(s) == EXPECTED and s.navs == [ls.SEARCH_URL, liepin_chat.CHAT_URL]
+
+
+async def test_read_options_leaves_the_tab_for_the_admin_on_a_page_problem_12_23():
+    s = options_session(pages={ls.SEARCH_URL: lambda: fixture('unknown_dialog.html')})
+    with pytest.raises(SourcingError) as raised:await ls.read_options(s)
+    assert raised.value.error_level == 'page' and len(s.context.pages) == 2 and liepin_chat.is_chat_page(s.page)
+
+
+# 12-23 复审：页面打开之后才弹出的登录、验证、看不懂的弹窗必须按页面级问题报出；个别控件不在、点击超时只缺那一项。
+DIALOG = PROMO.replace('TEXT', '示例提示').replace('立即抢!', '知道了')
+
+
+def dialog_after_first_dropdown(page, info):
+    option_clicks(page, info)
+    if 'ant-modal-root' not in page.html:page.html = page.html.replace('</body>', DIALOG + '</body>')
+
+
+async def test_read_options_item_error_is_replaced_by_the_page_problem_12_23(monkeypatch):
+    async def broken(session, page):
+        page.html = page.html.replace('</body>', DIALOG + '</body>');raise ls._item('示例单项失败')
+    monkeypatch.setattr(ls, '_options', broken)
+    with pytest.raises(SourcingError) as raised:await ls.read_options(options_session())
+    assert raised.value.error_level == 'page' and raised.value.error_code == 'unknown_dialog'
+
+
+async def test_read_options_skips_a_missing_control_12_23():
+    s = options_session(pages={ls.SEARCH_URL: lambda: search_html().replace('edu-tz-select', 'edu-tz-gone')})
+    assert await ls.read_options(s) == {k: v for k, v in EXPECTED.items() if k != 'enrollment'}
+    assert s.context.keys == ['Escape'] * 2 and len(s.context.pages) == 1
+
+
+async def test_read_options_skips_a_dropdown_whose_click_times_out_12_23():
+    def on_click(page, info):
+        if 'edu-tz-select' in str(info['select']):raise TimeoutError('Locator.click: Timeout 15000ms exceeded.')
+        option_clicks(page, info)
+    s = options_session();s.clicks[ls.SEARCH_URL] = on_click
+    assert await ls.read_options(s) == {k: v for k, v in EXPECTED.items() if k != 'enrollment'}
+    assert s.context.keys == ['Escape'] * 3
+
+
+async def test_read_options_still_raises_when_the_page_budget_runs_out_12_23():
+    s = options_session()
+    def gate(kind):
+        if kind == 'click':raise ActionBudgetExhausted('hour', 0)
+    s.before_act = gate
+    with pytest.raises(ActionBudgetExhausted):await ls.read_options(s)
+
+
+async def test_read_options_stops_on_a_stop_error_without_a_type_12_23():
+    # 12-23 复审：管理员接管、任务已暂停、冷静期拒绝都是没标类型的错误（workbench.WebSession._act），不能当成“这一项没读到”接着点下一个。
+    s = options_session();stops = []
+    def gate(kind):
+        if kind == 'click':stops.append(kind);raise SourcingError('岗位任务已暂停，取消后续页面操作')
+    s.before_act = gate
+    with pytest.raises(SourcingError, match='任务已暂停'):await ls.read_options(s)
+    assert len(stops) == 1 and s.context.clicks == []
+
+
+async def test_read_options_reports_the_dialog_behind_a_click_timeout_12_23():
+    # 12-23 复审：点击超时是弹窗盖住造成的：先查页面、报出弹窗，不能先按 Esc 把它关掉。
+    def on_click(page, info):
+        page.html = page.html.replace('</body>', DIALOG + '</body>');raise TimeoutError('Locator.click: Timeout 15000ms exceeded.')
+    s = options_session();s.clicks[ls.SEARCH_URL] = on_click
+    with pytest.raises(SourcingError) as raised:await ls.read_options(s)
+    assert raised.value.error_level == 'page' and raised.value.error_code == 'unknown_dialog' and s.context.keys == []
+
+
+# 12-23 管理员“目前猎聘中支持的搜索条件都要能去设置”：期望城市、统招、院校、跳槽频率由管理员固定，填进页面并读回核对。
+ADMIN = {'expected_city': '示例城市乙', 'enrollment': '示例统招乙', 'school': '示例院校甲', 'job_hop': '示例跳槽甲'}
+
+
+def _planned(monkeypatch, **conditions):
+    async def plan_search(manager, case, history, *, llm=None):return {**COND, **conditions}
+    monkeypatch.setattr(ls, 'plan_search', plan_search)
+
+
+async def test_admin_conditions_are_filled_on_the_page_12_23(monkeypatch):
+    _planned(monkeypatch, **ADMIN);s = Session();audits = _audited(s)
+    assert len(await ls.open_list(s, CASE)) == 4
+    tags = [(c['title'].strip(), c['text']) for c in s.context.clicks if 'tag-item' in c['cls']]
+    assert tags == [('目前城市', '示例城市甲'), ('期望城市', '示例城市乙'), ('工作年限', '5-10年'), ('教育经历', '本科'), ('院校要求', '示例院校甲')]
+    # 活跃度和跳槽频率是同类下拉，按行标题点对
+    opened = [_select_title(c) for c in s.context.clicks if 'sfilter-other-select' in str(c['select']) or 'edu-tz-select' in str(c['select'])]
+    assert opened == ['统招要求', '活跃度', '跳槽频率'] and s.context.chosen[2:] == ['示例统招乙', '3天内活跃', '示例跳槽甲']
+    [kw] = audits
+    assert kw['applied']['city'] == ['示例城市甲'] and kw['applied']['expected_city'] == ['示例城市乙'] and kw['applied']['school'] == ['示例院校甲']
+    assert (kw['applied']['enrollment'], kw['applied']['active'], kw['applied']['job_hop']) == ('示例统招乙', '3天内活跃', '示例跳槽甲')
+    assert kw['not_applied'] == ['keywords'] and kw['skipped'] == ['unified', 'industry'] and len(_submits(s)) == 1
+    assert not any(c['forbidden'] for c in s.context.clicks)
+
+
+async def test_expected_city_that_cannot_be_picked_never_searches_12_23(monkeypatch):
+    _planned(monkeypatch, expected_city='别的城市');s = Session();audits = _audited(s)
+    with pytest.raises(SourcingError, match='期望城市「别的城市」.*没有搜索') as e:await ls.open_list(s, CASE)
+    assert e.value.error_level == 'item' and _submits(s) == [] and audits == []
+
+
+async def test_expected_city_that_never_stays_selected_stops_before_searching_12_23(monkeypatch):
+    # 目前城市选上了、期望城市没选上：再完整填一次，已选上的目前城市不重点（再点会取消），仍没选上就不搜。
+    _planned(monkeypatch, expected_city='示例城市乙');s = Session();normal = s.clicks[ls.SEARCH_URL]
+    def redraw(page, info):normal(page, info);page.html = page.html.replace('<label class="tag-item selected">示例城市乙', '<label class="tag-item">示例城市乙')
+    s.clicks[ls.SEARCH_URL] = redraw
+    with pytest.raises(SourcingError, match='期望城市「示例城市乙」没有选上.*没有搜索'):await ls.open_list(s, CASE)
+    assert clicked_texts(s).count('示例城市乙') == 2 and clicked_texts(s).count(COND['city']) == 1 and _submits(s) == []
+
+
+async def test_missing_school_option_is_recorded_and_the_search_goes_on_12_23(monkeypatch):
+    _planned(monkeypatch, school='页面没有的院校', job_hop='页面没有的频率');s = Session();audits = _audited(s)
+    assert len(await ls.open_list(s, CASE)) == 4
+    [kw] = audits
+    assert {'school', 'job_hop'} <= set(kw['skipped']) and kw['not_applied'] == ['school', 'job_hop', 'keywords'] and len(_submits(s)) == 1
+
+
+async def test_missing_enrollment_control_is_recorded_and_the_search_goes_on_12_23(monkeypatch):
+    _planned(monkeypatch, **ADMIN);s = Session(pages={ls.SEARCH_URL: lambda: search_html().replace('edu-tz-select', 'edu-tz-gone')});audits = _audited(s)
+    monkeypatch.setitem(globals(), 'search_html', lambda total='128', real=search_html: real(total).replace('edu-tz-select', 'edu-tz-gone'))
+    assert len(await ls.open_list(s, CASE)) == 4
+    assert 'enrollment' in audits[0]['skipped'] and audits[0]['not_applied'] == ['enrollment', 'keywords']
+
+
+async def test_refill_does_not_click_a_selected_school_again_12_23(monkeypatch):
+    # 12-23 审查：期望城市没留住、整份再填一次时，已选上的院校不能再点（再点会取消）。
+    _planned(monkeypatch, **ADMIN);s = Session();audits = _audited(s);normal = s.clicks[ls.SEARCH_URL];lost = []
+    def redraw(page, info):
+        normal(page, info)
+        if info['title'].strip() == '期望城市' and not lost:lost.append(1);page.html = page.html.replace('<label class="tag-item selected">示例城市乙', '<label class="tag-item">示例城市乙')
+    s.clicks[ls.SEARCH_URL] = redraw
+    assert len(await ls.open_list(s, CASE)) == 4
+    assert clicked_texts(s).count('示例城市乙') == 2 and clicked_texts(s).count('示例院校甲') == 1 and audits[0]['not_applied'] == ['keywords']
+
+
+def _is_control(info, field):
+    title = {'school': '院校要求', 'enrollment': '统招要求', 'active': '活跃度', 'job_hop': '跳槽频率'}[field]
+    return bool(info['select'] or 'tag-item' in info['cls']) and _select_title(info) == title
+
+
+@pytest.mark.parametrize('field', ['school', 'enrollment', 'active', 'job_hop'])
+async def test_click_timeout_on_an_optional_condition_only_skips_it_12_23(monkeypatch, field):
+    # 12-23 审查：院校、统招、活跃度、跳槽频率点击超时只记没生效，其余条件照填、照常搜索。
+    _planned(monkeypatch, **ADMIN);s = Session();audits = _audited(s);normal = s.clicks[ls.SEARCH_URL]
+    def on_click(page, info):
+        if _is_control(info, field):raise TimeoutError('Locator.click: Timeout 15000ms exceeded.')
+        normal(page, info)
+    s.clicks[ls.SEARCH_URL] = on_click
+    assert len(await ls.open_list(s, CASE)) == 4
+    [kw] = audits
+    assert field in kw['skipped'] and kw['not_applied'] == [field, 'keywords'] and len(_submits(s)) == 1 and s.context.keys == ['Escape'] * 2  # 关键词联想 1 次、超时收起 1 次
+
+
+async def test_page_problem_or_stop_behind_an_optional_condition_still_stops_12_23(monkeypatch):
+    # 超时是弹窗盖住的：报出弹窗、不按 Esc 关它；管理员接管、任务暂停这类没标类型的停止照常抛出。两种都不搜索。
+    def dialog(page, info):page.html = page.html.replace('</body>', DIALOG + '</body>');raise TimeoutError('Locator.click: Timeout 15000ms exceeded.')
+    def stop(page, info):raise SourcingError('岗位任务已暂停，取消后续页面操作')
+    for act, match in ((dialog, None), (stop, '任务已暂停')):
+        _planned(monkeypatch, **ADMIN);s = Session();normal = s.clicks[ls.SEARCH_URL]
+        s.clicks[ls.SEARCH_URL] = lambda page, info, act=act, normal=normal: (act if _is_control(info, 'enrollment') else normal)(page, info)
+        with pytest.raises(SourcingError, match=match) as raised:await ls.open_list(s, CASE)
+        assert raised.value.error_code == ('unknown_dialog' if act is dialog else None)
+        assert _submits(s) == [] and s.context.keys == ['Escape']  # 只有关键词联想那一次
+
+
+async def test_reused_list_conditions_follow_the_page_activity_options_12_23(monkeypatch):
+    # 沿用上一批条件时，活跃度不在读到的选项里就去掉（open_list 把选项带给 reusable）。
+    from cloakup import liepin_search_plan as sp
+    s = Session();audits = _audited(s);s.manager.db = NS(get=lambda kind, key: {'fields': {'active': ['今天活跃']}} if kind == sp.OPTIONS_KIND else {})
+    monkeypatch.setattr(ls, '_prior_history', lambda case, db=None: [{'conditions': COND, 'total': 200, 'passed': 2, 'reviewed': 2, 'level': 0}])
+    await ls.open_list(s, CASE)
+    assert audits[0]['reused'] and audits[0]['conditions'] == {**COND, 'active': None}
+
+
+async def test_read_options_leaves_out_texts_too_long_to_save_12_23():
+    from cloakup.liepin_search_plan import OPTION_TEXT_LIMIT
+    fits, over = '长' * OPTION_TEXT_LIMIT, '长' * (OPTION_TEXT_LIMIT + 1)
+    s = options_session(pages={ls.SEARCH_URL: lambda: search_html().replace('示例院校甲', fits).replace('示例院校乙', over)})
+    assert (await ls.read_options(s))['school'] == [fits]

@@ -291,8 +291,8 @@ function loadPlatformJobs(platform,taskId,force=false){const key=platform+':'+ta
 // 11-30：岗位页“新增岗位”选平台来源时同样用这个面板（t 为空）：不要求先有任务，岗位建好后在新建任务时选上；有本平台任务时后端并入它。
 function readonlyJobsPanel(t){return platformJobsPanel(taskPlatform(t),t);}
 // 12-18 管理员：前面有读取或绑定在排队、在执行时不再登记新的读取（后端只推进现有队列）；按钮跟着状态走，排队提示写明为什么等、等到几点。
-const errandName=r=>r.kind==='job_list'?'读取职位列表':r.kind==='jd_read'?'读取「'+(r.title||'')+'」JD':'绑定「'+(r.title||'')+'」';
-function errandQueue(pending){const list=(pending||[]).filter(r=>['job_list','job_bind','jd_read'].includes(r.kind)),running=list.filter(r=>r.status==='running'),waiting=list.filter(r=>r.status==='pending'),reasons=[...new Set(waiting.map(r=>r.waiting).filter(Boolean))],auto=waiting.length>0&&waiting.every(r=>r.auto&&r.next_at*1000>Date.now());
+const errandName=r=>r.kind==='job_list'?'读取职位列表':r.kind==='jd_read'?'读取「'+(r.title||'')+'」JD':r.kind==='search_options'?'读取猎聘搜索条件选项':'绑定「'+(r.title||'')+'」';
+function errandQueue(pending){const list=(pending||[]).filter(r=>['job_list','job_bind','jd_read','search_options'].includes(r.kind)),running=list.filter(r=>r.status==='running'),waiting=list.filter(r=>r.status==='pending'),reasons=[...new Set(waiting.map(r=>r.waiting).filter(Boolean))],auto=waiting.length>0&&waiting.every(r=>r.auto&&r.next_at*1000>Date.now());
  return {list,running,waiting,reasons,label:running.length?'处理中…':auto?'排队中，到点自动继续':waiting.length?`继续处理排队的 ${waiting.length} 条`:null,disabled:running.length>0||auto};}
 function errandNotice(q){if(!q.list.length)return '';return `<div class="notice">${q.running.length?'正在处理：'+esc(q.running.map(errandName).join('、'))+'。':''}${q.waiting.length?`排队 ${q.waiting.length} 条：${esc(q.waiting.map(errandName).join('、'))}。`+(q.reasons.length?'暂未执行：'+esc(q.reasons.join('；')):'执行器在跑时由它在安全点逐条处理，没有执行器时直接开始，不用重复点。'):''}</div>`;}
 function errandClickNotice(rec,done){if(rec?.reused)return notify(`前面还有 ${rec.queue?.length||1} 条在排队或处理中（${(rec.queue||[]).join('、')}），没有重复登记`+(rec.waiting?.reason?'；'+rec.waiting.reason:''));notify(rec?.waiting?'已登记，暂未执行：'+rec.waiting.reason:done);}

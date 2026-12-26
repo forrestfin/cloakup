@@ -55,6 +55,7 @@ function mk(tag,attrs){const e={nodeType:1,tagName:tag.toUpperCase(),attrs,child
   const t=e.children.map(c=>c.nodeType===3?c.text:c.innerText).join('');return block?t.replace(/^\s+|\s+$/g,'')+'\n':t},configurable:true});
  e.hidden_=()=>{for(let n=e;n&&n.nodeType===1;n=n.parent)if(hiddenSelf(n))return true;return false};
  e.getBoundingClientRect=()=>e.hidden_()?{width:0,height:0}:{width:100,height:20};
+ e.getClientRects=()=>e.hidden_()?[]:[e.getBoundingClientRect()];
  Object.defineProperty(e,'value',{get(){return ['TEXTAREA','INPUT'].includes(e.tagName)?(e.attrs.value!=null?e.attrs.value:e.textContent):undefined},configurable:true});
  e.matches=s=>matches(e,s);
  e.closest=s=>{for(let n=e;n&&n.nodeType===1;n=n.parent)if(matches(n,s))return n;return null};
@@ -71,6 +72,7 @@ function parseHTML(html){const root=mk('#root',{});let cur=root;
  return root}
 function setup(html,url){const root=parseHTML(html);const htmlEl=root.querySelector('html')||root;const body=root.querySelector('body')||root;
  const title=root.querySelector('title');const u=new URL(url);const win={};win.top=win;
+ globalThis.getComputedStyle=e=>{const s=e.attrs.style||'';return {display:hiddenSelf(e)?'none':'block',visibility:/visibility\s*:\s*hidden/.test(s)?'hidden':'visible'}};
  globalThis.window=win;globalThis.location={href:url,hostname:u.hostname,pathname:u.pathname};
  globalThis.document={body,documentElement:htmlEl,title:title?title.textContent:'',querySelectorAll:s=>root.querySelectorAll(s),querySelector:s=>root.querySelector(s)};
  globalThis.OBSERVERS=[];globalThis.MutationObserver=class{constructor(cb){this.cb=cb;this.live=false;OBSERVERS.push(this)}observe(){this.live=true}disconnect(){this.live=false}};

@@ -504,6 +504,11 @@ class AttentionStore:
                 add('browser_errand:'+errand['id'],'browser_errand',errand_platform(errand)+' 首聊演练未完成',errand_label(errand)+'未完成，卡在“'+errand_step(errand)+'”：'+((INTERRUPTED if orphan else errand.get('error')) or '原因未记录')+'。已做：只标记这一条演练，没有开聊、没有向候选人发消息，任务其他工作照常。需要：按原因处理后在岗位页重新登记演练，或把此待办标记为已处理（放弃）。',
                     errand_id=errand['id'],job_label=errand.get('title') or '')
                 continue
+            if errand['kind']=='search_options':
+                # 12-23：读取找人页条件选项。任务里任何一条更新的同类代办（再点一次“读取猎聘选项”）自动解除。
+                add('browser_errand:'+errand['id'],'browser_errand',errand_platform(errand)+'搜索条件选项读取未完成',errand_label(errand)+'未完成，卡在“'+errand_step(errand)+'”：'+((INTERRUPTED if orphan else errand.get('error')) or '原因未记录')+'。已做：只标记这一条代办，没有搜索、没有向候选人发消息；搜索照常用现有的条件。需要：按原因处理后在岗位页的猎聘搜索条件里再点“读取猎聘选项”，或把此待办标记为已处理（放弃）。',
+                    errand_id=errand['id'],job_label='')
+                continue
             add('browser_errand:'+errand['id'],'browser_errand',errand_platform(errand)+' 岗位读取或绑定未完成',errand_label(errand)+'未完成，卡在“'+errand_step(errand)+'”：'+((INTERRUPTED if orphan else errand.get('error')) or '原因未记录')+'。已做：只标记这一条代办，任务其他工作照常，没有向候选人发消息。需要：查看原因后在岗位导入页重试，或把此待办标记为已处理（放弃）。',
                 errand_id=errand['id'],job_label=errand.get('title') or '')
         # 代办在执行时段内排队超过 30 分钟仍未执行（执行器被接管、已停止等）：执行后自动解除；时段外排队是正常等待，不提醒。
@@ -519,6 +524,11 @@ class AttentionStore:
                     name=errand_platform(errand);waiting=(errand.get('waiting') or {}).get('reason')
                     add('browser_errand_stuck:'+errand['id'],'browser_errand_stuck',name+' 首聊演练等待超时',errand_label(errand)+'在执行时段内排队超过 30 分钟仍未执行'+('（最近一次没能开始：'+waiting+'）' if waiting else '')+'。已做：演练保持排队，只由运行中的'+name+'账号执行器在安全点处理，不另起浏览器运行。'
                         '需要：启动或恢复'+name+'账号任务，确认没有被管理员接管；执行后此待办自动解除。',errand_id=errand['id'],job_label=errand.get('title') or '')
+                    continue
+                if errand['kind']=='search_options':
+                    waiting=(errand.get('waiting') or {}).get('reason')
+                    add('browser_errand_stuck:'+errand['id'],'browser_errand_stuck',errand_platform(errand)+'搜索条件选项读取等待超时',errand_label(errand)+'在执行时段内排队超过 30 分钟仍未执行'+('（最近一次没能开始：'+waiting+'）' if waiting else '')+'。已做：代办保持排队，搜索照常用现有的条件。'
+                        '需要：在任务页的'+errand_platform(errand)+'岗位区点“继续处理”，或启动'+errand_platform(errand)+'账号任务，确认没有被管理员接管；执行后此待办自动解除。',errand_id=errand['id'],job_label='')
                     continue
                 if (errand.get('platform') or 'boss')!='boss':
                     # 11-29 猎聘第 2 批 Task 9b 裁定 R3：没有该平台执行器时，再点刷新或绑定会直接起一次只读代办运行（过账号级闸）；被拦的原因记在 waiting 里。

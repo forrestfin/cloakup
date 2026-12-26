@@ -505,7 +505,7 @@ async def test_search_preset_change_needs_no_validation_and_applies_at_the_safe_
     # 只写岗位 job_sourcing.search_preset，下一批定搜索条件时用上。只有猎聘任务能设（BOSS 不走搜索）。
     from cloakup import job_sourcing
     s=setup;task,case=_liepin_released(s);tests=len(s.m.db.list('agent_test'));release=s.m.db.get('agent_release',task['id'])['version_id']
-    preset={'fixed':{'years':[7,50]},'note':'优先猎头公司出身'}
+    preset={'fixed':{'years':[7,50],'city':'武汉'},'note':'优先猎头公司出身'}
     for body,match in [({'action':'search_preset','case_id':case['id'],'search_preset':{'fixed':{'age':[20,30]}}},'固定条件只能是'),
                        ({'action':'search_preset','case_id':s.b['id'],'search_preset':preset},'岗位不在任务中')]:
         with pytest.raises(ValueError,match=match):jc.request(s.m,task['id'],body)
@@ -520,6 +520,21 @@ async def test_search_preset_change_needs_no_validation_and_applies_at_the_safe_
     s.busy['job']=None
     assert jc.request(s.m,task['id'],{'action':'search_preset','case_id':case['id'],'search_preset':{'fixed':{},'note':''}})['status']=='applied'
     assert job_sourcing.PRESET not in s.m.cases.load(case['id'])['job_sourcing']
+
+
+async def test_search_preset_options_are_checked_when_saving_12_23(setup):
+    # 12-23：期望城市、统招、院校、活跃度、跳槽频率要在从猎聘读回的选项里。只在保存时核对：等安全点期间选项又读了一次、少了这一项，变更照样生效（填条件时没选上另有记录）。
+    s=setup;task,case=_liepin_released(s);put=lambda fields:s.m.db.put('liepin_search_options','liepin',{'id':'liepin','at':1.0,'fields':fields,'missing':[]})
+    save=lambda fixed:jc.request(s.m,task['id'],{'action':'search_preset','case_id':case['id'],'search_preset':{'fixed':fixed,'note':''}})
+    for fixed in ({'school':'选项丁'},{'active':'选项乙'}):
+        with pytest.raises(ValueError,match='请先读取猎聘选项'):save(fixed)
+    put({'enrollment':['选项甲']})
+    with pytest.raises(ValueError,match='统招要求.*不在猎聘的选项里'):save({'enrollment':'没有这项'})
+    s.busy['job']={'id':'run','mode':'liepin_autopilot'}
+    assert save({'enrollment':'选项甲'})['status']=='pending'
+    put({'enrollment':['选项戊']})
+    assert jc.apply_pending(s.m,platform='liepin')[0]['status']=='applied'
+    assert s.m.cases.load(case['id'])['job_sourcing']['search_preset']['fixed']=={'enrollment':'选项甲'}
 
 
 async def test_job_change_on_a_paused_task_keeps_the_pause_reason_12_07(setup):

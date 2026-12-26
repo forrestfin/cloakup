@@ -155,7 +155,7 @@ def test_checked_preset_accepts_only_page_fields_and_short_note():
     assert out['fixed'] == PRESET['fixed'] and out['note'] == PRESET['note']
     assert sp.checked_preset({'fixed': {}, 'note': ''}) == {'fixed': {}, 'note': ''}
     assert sp.checked_preset(None) == {'fixed': {}, 'note': ''}
-    assert set(sp.PRESET_FIELDS) == {'years', 'education', 'titles', 'keywords', 'active'}
+    assert set(sp.PRESET_FIELDS) == {'years', 'education', 'city', 'titles', 'companies', 'keywords', 'active', 'expected_city', 'enrollment', 'school', 'job_hop'}
     for bad in ({'fixed': {'age': [25, 35]}}, {'fixed': {'gender': '男'}}, {'fixed': {'industry': 'x'}}, {'fixed': {'years': '7年'}},
                 {'fixed': {'years': [10, 3]}}, {'fixed': {'titles': {'scope': 'now', 'words': []}}}, {'note': 'x' * 201}, {'fixed': [], 'note': ''}, 'x'):
         with pytest.raises(ValueError):sp.checked_preset(bad)
@@ -175,6 +175,24 @@ async def test_fixed_conditions_override_the_model_and_note_reaches_it_redacted(
     assert set(json.loads(llm2.calls[0]['content'])) == {'job', 'facts', 'must_haves', 'history', 'unsupported'}
 
 
+def test_preset_city_is_one_plain_name_12_23():
+    # 12-23 管理员固定城市：只能填一个城市名，和找人页选项一致（不带“市”），多个城市写在一起要拒绝并说明。
+    city = lambda v: sp.checked_preset({'fixed': {'city': v}, 'note': ''})['fixed']
+    assert city(' 武汉市 ') == city('武汉') == {'city': '武汉'}
+    for bad in ('武汉、长沙', '武汉,长沙', '武汉，长沙', '武汉 长沙', '武汉/长沙'):
+        with pytest.raises(ValueError, match='城市只能填一个'):city(bad)
+    with pytest.raises(ValueError):city(3)
+    assert city('') == {} and city('  ') == {} and city(None) == {}
+
+
+async def test_fixed_city_and_companies_override_the_model_12_23():
+    # 12-23：管理员固定的城市、公司名称覆盖模型给的同名字段。
+    fixed = {'city': '武汉', 'companies': {'scope': 'past', 'words': ['示例公司']}}
+    case = job_case();case['job_sourcing']['search_preset'] = sp.checked_preset({'fixed': fixed, 'note': ''})
+    out = await sp.plan_search(NS(cases=Cases()), case, [], llm=FakeLLM({**GOOD, 'city': None}))
+    assert out['city'] == '武汉' and out['companies'] == fixed['companies']
+
+
 def test_recent_searches_for_the_job_page():
     # 12-04：岗位页“猎聘搜索条件”的最近效果：最近几次定下的条件（含哪些是管理员固定的）、时间；只取程序自己写的审计，不含候选人信息。
     audit = [{'kind': 'search_run', 'at': 10.0 + i, 'details': {'conditions': {**GOOD, 'years': [i, 50]}, 'total': 100 + i, 'skipped': [], 'reused': i == 4}} for i in range(5)]
@@ -186,8 +204,8 @@ def test_recent_searches_for_the_job_page():
 
 
 # 12-04 管理员“统一的找人收窄方案”：① 正式批次的搜索带上这次搜索之后的初筛审阅、通过数和各条必须项筛掉的人数；
-# ② 结果 3000+ 时代码按固定顺序收紧（目前职位 → 全部包含 → 活跃度 → 工龄下限 +2），过少时按反顺序放宽；③ 效果好的条件下一批直接沿用；
-# （④ 每批最多搜一次在 liepin_search）。只改字段的收窄方式，不加任何岗位词；管理员固定的字段不动。
+# ②（12-23 起作废：改为按上一次结果数定档位，见 next_level／adjust；原做法是连续 3000+ 时按固定顺序收紧、过少时反顺序放宽）；③ 效果好的条件下一批直接沿用；
+# （④ 12-23 起：结果超过 500 时当批最多再收紧搜一次，在 liepin_search）。只改字段的收窄方式，不加任何岗位词；管理员固定的字段不动。
 def _person(at, outcome, unmet=()):
     return {'screening': {'at': at, 'outcome': outcome, 'items': [{'id': i, 'verdict': 'unmet'} for i in unmet]}}
 
@@ -196,34 +214,54 @@ def test_run_history_counts_screening_after_each_search():
     case = {'job_sourcing': {'must_haves': [{'id': 'mh_a', 'text': 'A'}, {'id': 'mh_b', 'text': 'B'}]},
             'audit': [{'kind': 'search_run', 'at': 100.0, 'details': {'conditions': GOOD, 'total': 3001, 'skipped': ['industry']}},
                       {'kind': 'conversation_visit', 'at': 150.0, 'details': {}},
-                      {'kind': 'search_run', 'at': 200.0, 'details': {'conditions': {**GOOD, 'city': None}, 'total': 120, 'skipped': []}}],
+                      {'kind': 'search_run', 'at': 200.0, 'details': {'conditions': {**GOOD, 'city': None}, 'total': 120, 'skipped': [], 'level': -1}}],
             'candidates': {'1': _person(110, 'reject', ['mh_b']), '2': _person(120, 'pass'), '3': _person(130, 'reject', ['mh_b', 'mh_a']),
                            '4': _person(210, 'pass'), '5': _person(220, 'pass'), '6': {'screening': None}, '7': _person(50, 'reject', ['mh_a'])}}
     assert sp.run_history(case) == [
         {'conditions': GOOD, 'total': 3001, 'passed': 1, 'reviewed': 3, 'rejected_by': {'1': 1, '2': 2}, 'skipped': ['industry']},
-        {'conditions': {**GOOD, 'city': None}, 'total': 120, 'passed': 2, 'reviewed': 2, 'rejected_by': {}, 'skipped': []}]
+        {'conditions': {**GOOD, 'city': None}, 'total': 120, 'passed': 2, 'reviewed': 2, 'rejected_by': {}, 'skipped': [], 'level': -1}]
     out = sp._history(sp.run_history(case))
     assert out[0]['reviewed'] == 3 and out[0]['rejected_by'] == {'1': 1, '2': 2} and out[0]['capped']
     assert 'rejected_by' in sp.SYSTEM
 
 
-def test_capped_results_tighten_in_a_fixed_order_and_few_results_loosen():
-    wide = {**GOOD, 'titles': {'scope': 'all', 'words': ['职位一']}, 'keywords': {'mode': 'any', 'words': ['词一', '词二']}, 'years': '5-10年', 'active': None}
-    capped = lambda n: [{'total': 3001}] * n
-    assert sp.adjust(wide, [{'total': 120}]) == (wide, [])
-    one, steps = sp.adjust(wide, capped(1))
-    assert steps == ['titles_current'] and one['titles']['scope'] == 'current' and one['keywords']['mode'] == 'any'
-    two, steps = sp.adjust(wide, [{'total': 120}] + capped(2))
-    assert steps == ['titles_current', 'keywords_all'] and two['keywords']['mode'] == 'all'
-    four, steps = sp.adjust(wide, capped(6))
-    assert four['years'] == [7, 50] and 'years_up' in steps and four['active'] == sp.ACTIVE_RECENT
-    assert sp.adjust({**wide, 'years': [8, 12]}, capped(4))[0]['years'] == [10, 50]
-    # 管理员固定的字段不动（之后还会被固定条件覆盖）
-    assert sp.adjust(wide, capped(4), fixed=('titles', 'years'))[0]['titles'] == wide['titles']
-    narrow = {**GOOD, 'titles': {'scope': 'current', 'words': ['职位一']}, 'keywords': {'mode': 'all', 'words': ['词一']}, 'active': '示例活跃'}
-    loose, steps = sp.adjust(narrow, [{'total': 3}, {'total': 0}])
-    assert steps == ['active_off', 'keywords_any'] and loose['active'] is None and loose['keywords']['mode'] == 'any' and loose['titles']['scope'] == 'current'
-    for out, _ in (one, two, four, loose) if False else ((one, 0), (two, 0), (four, 0), (loose, 0)):assert sp.checked(out) == out
+# 12-23 管理员：条件限制太少、结果常 3000+。改为按档位（-2～+1）收紧或放宽，每次按上一次的结果数升降一档，起点就收紧。
+def test_next_level_12_23():
+    run = lambda total, level=None: {'total': total, **({} if level is None else {'level': level})}
+    assert sp.next_level([]) == 0 and sp.next_level([run(3001)]) == 0      # 旧记录没有档位：从 0 开始
+    assert sp.next_level([run(501, 0)]) == 1 and sp.next_level([run(3001, 1)]) == 1
+    assert sp.next_level([run(49, 0)]) == -1 and sp.next_level([run(0, -2)]) == -2
+    assert [sp.next_level([run(t, -1)]) for t in (50, 500)] == [-1, -1]
+    assert sp.next_level([run(3001, 0), run(60, 1)]) == 1                  # 只看最后一次
+
+
+def test_levels_tighten_and_loosen_12_23():
+    base = {**GOOD, 'titles': {'scope': 'all', 'words': ['职位一']}, 'keywords': {'mode': 'any', 'words': ['一', '二', '三', '四']}, 'years': '5-10年', 'active': '示例活跃'}
+    zero = sp.adjust(base, 0)[0]
+    assert zero == {**base, 'titles': {'scope': 'current', 'words': ['职位一']}, 'keywords': {'mode': 'all', 'words': ['一', '二', '三']}}
+    assert sp.adjust(base, 1)[0] == {**zero, 'years': [7, 50]}
+    assert sp.adjust({**base, 'years': None}, 1)[0]['years'] is None
+    one = sp.adjust(zero, -1)[0]
+    assert (one['titles']['scope'], one['keywords']['mode'], one['active']) == ('current', 'any', None)
+    two = sp.adjust(zero, -2)[0]
+    assert (two['titles']['scope'], two['keywords']['mode'], two['active']) == ('all', 'any', None)
+    for level in range(sp.LEVEL_MIN, sp.LEVEL_MAX + 1):
+        assert sp.adjust(base, level, fixed=('titles', 'keywords', 'years', 'active')) == (base, [])
+        assert sp.checked(sp.adjust(base, level)[0])
+    empty = {**base, 'titles': {'scope': 'all', 'words': []}, 'keywords': {'mode': 'any', 'words': []}}
+    assert sp.adjust(empty, 0) == (empty, [])
+
+
+async def test_plain_city_location_reaches_the_model_12_23():
+    # 12-23：工作地点只写城市名时原来不送模型，模型无从填城市。
+    llm = FakeLLM(GOOD);await sp.plan_search(NS(cases=Cases()), job_case(JOB_B), [], llm=llm)
+    assert json.loads(llm.calls[0]['content'])['job']['location'] == '宁德'
+    llm = FakeLLM(GOOD);await sp.plan_search(NS(cases=Cases()), job_case({**JOB_B, 'location': ''}), [], llm=llm)
+    assert 'location' not in json.loads(llm.calls[0]['content'])['job']
+
+
+def test_prompt_asks_for_a_narrow_start_12_23():
+    for text in ('50 到 500 人', 'job.location', '不限城市', '超过 500'): assert text in sp.SYSTEM
 
 
 def test_good_conditions_are_reused_without_asking_the_model():
@@ -242,3 +280,123 @@ async def test_plan_search_applies_the_ladder_before_admin_fixed_fields():
     llm, cases = FakeLLM({**GOOD, 'titles': {'scope': 'all', 'words': ['职位一']}}), Cases()
     out = await sp.plan_search(NS(cases=cases), job_case(), [{'conditions': GOOD, 'total': 3001, 'passed': 0}], llm=llm)
     assert out['titles']['scope'] == 'current' and cases.audits[0][1]['adjusted'] == ['titles_current']
+
+
+# 12-23 管理员“目前猎聘中支持的搜索条件都要能去设置”：期望城市、统招、院校、跳槽频率只由管理员设置；连同活跃度都要在从找人页读回的选项里。
+OPTS = {'at': 1.0, 'fields': {'city': ['武汉'], 'expected_city': ['武汉'], 'enrollment': ['选项甲'], 'active': ['选项乙'], 'job_hop': ['选项丙']}, 'missing': ['school']}
+ADMIN = {'expected_city': '武汉', 'enrollment': '选项甲', 'school': '选项丁', 'job_hop': '选项丙'}
+
+
+def _options_db(doc):
+    def get(kind, key):
+        assert (kind, key) == (sp.OPTIONS_KIND, 'liepin')
+        if doc is None:raise FileNotFoundError(key)
+        return doc
+    return NS(get=get)
+
+
+def test_admin_fields_must_be_page_options_12_23():
+    ok = {'expected_city': '武汉', 'enrollment': '选项甲', 'active': '选项乙', 'job_hop': '选项丙'}
+    assert sp.checked_preset({'fixed': ok, 'note': ''}, OPTS)['fixed'] == ok
+    for bad in ({'enrollment': '没有这项'}, {'active': '活跃'}, {'city': '宁德'}):
+        with pytest.raises(ValueError, match='不在猎聘的选项里'):sp.checked_preset({'fixed': bad, 'note': ''}, OPTS)
+    for options in ({}, OPTS):
+        with pytest.raises(ValueError, match='请先读取猎聘选项'):sp.checked_preset({'fixed': {'school': '选项丁'}, 'note': ''}, options)
+    with pytest.raises(ValueError, match='请先读取猎聘选项'):sp.checked_preset({'fixed': {'active': '选项乙'}, 'note': ''}, {})
+    assert sp.checked_preset({'fixed': {'city': '宁德'}, 'note': ''}, {})['fixed'] == {'city': '宁德'}   # 没读过选项：城市照旧可填
+    assert sp.checked_preset({'fixed': {'city': '武汉市', 'school': None}, 'note': ''}, OPTS)['fixed'] == {'city': '武汉'}
+    # 读取已存的预设不核对选项：以前自由填写的活跃度、选项后来变了的条件照旧有效
+    old = {'active': '活跃', **ADMIN}
+    assert sp.checked_preset({'fixed': old, 'note': ''})['fixed'] == old
+
+
+def test_reused_conditions_drop_unfixed_admin_fields_12_23():
+    last = {'conditions': {**GOOD, 'expected_city': '武汉'}, 'total': 200, 'passed': 2, 'reviewed': 3}
+    assert sp.reusable({'job_sourcing': {}}, [last]) == GOOD
+    fixed = {'job_sourcing': {'search_preset': {'fixed': {'expected_city': '武汉'}, 'note': ''}}}
+    assert sp.reusable(fixed, [last]) == {**GOOD, 'expected_city': '武汉'}
+
+
+async def test_only_the_admin_sets_the_four_admin_fields_12_23():
+    case = job_case();case['job_sourcing']['search_preset'] = {'fixed': {**ADMIN, 'education': '硕士'}, 'note': ''}
+    history = [{'conditions': {**GOOD, **ADMIN}, 'total': 3001, 'passed': 0, 'skipped': ['school']}]
+    llm = FakeLLM(GOOD);out = await sp.plan_search(NS(cases=Cases()), case, history, llm=llm)
+    assert {k: out[k] for k in sp.ADMIN_FIELDS} == ADMIN and out['education'] == '硕士'
+    # 模型的输出格式里没有这四项，载荷里也不出现（提示词要求照原样填写 fixed，填了就不合格）
+    payload = json.loads(llm.calls[0]['content'])
+    assert payload['fixed'] == {'education': '硕士'} and payload['history'][0]['conditions'] == GOOD
+    assert llm.calls[0]['schema'] is sp.SEARCH_SCHEMA and not set(sp.ADMIN_FIELDS) & set(sp.SEARCH_SCHEMA['properties'])
+    with pytest.raises(ScreeningUnavailable):await sp.plan_search(NS(cases=Cases()), job_case(), [], llm=FakeLLM({**GOOD, 'school': '选项丁'}))
+    # 只固定了这四项：载荷里没有空的 fixed
+    case['job_sourcing']['search_preset']['fixed'] = dict(ADMIN)
+    llm = FakeLLM(GOOD);await sp.plan_search(NS(cases=Cases()), case, [], llm=llm)
+    assert 'fixed' not in json.loads(llm.calls[0]['content'])
+    # 任何档位都不动这四项
+    for level in range(sp.LEVEL_MIN, sp.LEVEL_MAX + 1):
+        assert {k: sp.adjust({**GOOD, **ADMIN}, level)[0][k] for k in ADMIN} == ADMIN
+
+
+async def test_model_activity_outside_the_page_options_is_dropped_12_23():
+    async def plan(active, db):
+        llm = FakeLLM({**GOOD, 'active': active});out = await sp.plan_search(NS(cases=Cases(), db=db), job_case(), [], llm=llm)
+        return out['active'], json.loads(llm.calls[0]['content'])
+    active, payload = await plan('活跃', _options_db(OPTS))
+    assert active is None and payload['active_options'] == ['选项乙'] and 'active_options' in sp.SYSTEM
+    assert (await plan('选项乙', _options_db(OPTS)))[0] == '选项乙'
+    for doc in (None, {'at': 1.0, 'fields': {}, 'missing': ['active']}):   # 没有读到活跃度的选项：和原来一样
+        active, payload = await plan('活跃', _options_db(doc))
+        assert active == '活跃' and 'active_options' not in payload
+
+
+def test_recent_searches_say_what_did_not_apply_12_23():
+    run = lambda at, **kw: {'kind': 'search_run', 'at': at, 'details': {'conditions': GOOD, 'total': 100, 'skipped': [], **kw}}
+    out = sp.recent_searches({'audit': [run(1.0), run(2.0, not_applied=None), run(3.0, not_applied=['school'])]})
+    assert [x['not_applied'] for x in out] == [['school'], [], []]   # 旧记录没有这一项、那次页面没读出来都不显示
+
+
+def test_reused_activity_must_still_be_a_page_option_12_23():
+    # 12-23 审查：以前搜得好的条件里带着页面没有的活跃度，沿用时也要去掉；管理员固定的不动，没读过选项时照旧。
+    last = {'conditions': {**GOOD, 'active': '活跃'}, 'total': 200, 'passed': 2, 'reviewed': 3};case = {'job_sourcing': {}}
+    assert sp.reusable(case, [last], _options_db(OPTS)) == GOOD
+    for db in (None, _options_db(None)):assert sp.reusable(case, [last], db)['active'] == '活跃'
+    listed = {**last, 'conditions': {**GOOD, 'active': '选项乙'}}
+    assert sp.reusable(case, [listed], _options_db(OPTS))['active'] == '选项乙'
+    fixed = {'job_sourcing': {'search_preset': {'fixed': {'active': '活跃'}, 'note': ''}}}
+    assert sp.reusable(fixed, [last], _options_db(OPTS))['active'] == '活跃'
+
+
+async def test_long_page_options_can_be_saved_and_used_12_23():
+    # 12-23 审查：超过 20 字的选项能选却存不进去，报错还写着英文字段名。
+    long = '近五年' * 9
+    fields = {k: [long] for k in ('expected_city', 'enrollment', 'school', 'active', 'job_hop')};fixed = {k: long for k in fields}
+    assert sp.checked_preset({'fixed': fixed, 'note': ''}, {'fields': fields})['fixed'] == fixed
+    assert sp.checked({**GOOD, **fixed})
+    out = await sp.plan_search(NS(cases=Cases(), db=_options_db({'fields': fields})), job_case(), [], llm=FakeLLM({**GOOD, 'active': long}))
+    assert out['active'] == long   # 模型照选项填的也合格
+    for field, name in (('school', '院校要求'), ('active', '活跃度'), ('years', '工作年限'), ('titles', '职位名称')):
+        with pytest.raises(ValueError, match='固定条件「' + name + '」格式不对'):sp.checked_preset({'fixed': {field: 3}, 'note': ''})
+
+
+def test_old_audits_without_the_new_fields_keep_working_12_23():
+    # 终审：years_base（加工龄之前的值）和 fixed（当时固定的字段名）是新加的；旧记录没有，照旧沿用、照原样送模型。
+    last = {'conditions': {**GOOD, 'years': [7, 50]}, 'total': 200, 'passed': 2, 'reviewed': 3}
+    out = sp.reusable({'job_sourcing': {}}, [last])
+    assert out == last['conditions'] and out.years_base is None and sp._history([last])[0]['conditions'] == last['conditions']
+    # 管理员后来固定了工龄：沿用时以固定的为准，不再记加之前的值
+    fixed = {'job_sourcing': {'search_preset': {'fixed': {'years': [3, 50]}, 'note': ''}}}
+    out = sp.reusable(fixed, [{**last, 'years_base': '5-10年'}])
+    assert out['years'] == [3, 50] and out.years_base is None
+    # 坏记录不让整批失败
+    assert sp.reusable({'job_sourcing': {}}, [{**last, 'conditions': '坏记录'}], _options_db(OPTS)) is None
+
+
+async def test_model_city_is_normalised_like_the_admin_one_12_23():
+    # 终审：找人页的城市选项不带“市”；模型写了“苏州市”就对不上选项，这一批不搜索。
+    for given, want in (('苏州市', '苏州'), (' 苏州 ', '苏州'), ('津市', '津市'), (' ', None), (None, None)):
+        assert (await sp.plan_search(NS(cases=Cases()), job_case(), [], llm=FakeLLM({**GOOD, 'city': given})))['city'] == want
+
+
+def test_recent_searches_include_what_was_skipped_12_23():
+    # 终审：公司、职位名称、工龄、学历没填上时只记在 skipped 里，岗位页看不到。
+    run = {'kind': 'search_run', 'at': 1.0, 'details': {'conditions': GOOD, 'total': 100, 'not_applied': ['school', 'keywords'], 'skipped': ['titles', 'school', 'years']}}
+    assert sp.recent_searches({'audit': [run]})[0]['not_applied'] == ['school', 'keywords', 'titles', 'years']
