@@ -158,3 +158,71 @@ def test_codes_match_the_report_codes():
     from cloakup import platform_report as pr
     source = (ROOT / 'cloakup' / 'platform_report.py').read_text()
     assert set(lg.BEHAVIOURS) == set(re.findall(r"flag\('([a-z_]+)', '", source)) and set(lg.SIGNALS) | set(lg.RISKS) == {c for c, _, _ in pr.SIGNALS}
+
+
+# ---- 写 issue 与定时流程 ----
+class FakeGitHub:
+    """按 GitHub 接口的形状回答：分页、issue 列表里混着 PR。"""
+    def __init__(self, items=(), comments=None):self.items = list(items);self.comments = comments or {};self.calls = [];self.broken = set()
+    def __call__(self, method, path, data=None):
+        from urllib.parse import parse_qs, urlsplit
+        url = urlsplit(path);q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        if method == 'GET':
+            rows = self.comments.get(int(url.path.split('/')[-2]), []) if url.path.endswith('/comments') else self.items
+            n, size = int(q['page']), int(q['per_page']);return rows[(n - 1) * size:n * size]
+        self.calls.append((method, url.path, data))
+        if any(b in json.dumps(data, ensure_ascii=False) + url.path for b in self.broken):raise lg.ApiError('GitHub 返回 500')
+        return {'number': 900}
+
+
+def raw(number, key, text=None, state='open', labels=('cloakup', 'normal'), comments=0, **over):
+    return {'number': number, 'body': text or f'<!-- cloakup-problem: {key} -->\nx', 'state': state, 'closed_at': None, 'created_at': stamp(d(5)), 'labels': [{'name': n} for n in labels], 'comments': comments, **over}
+
+
+def test_apply_reads_every_page():
+    text = lg.body(lg.problems([rep(0, REOPEN)], machine(), DAY, set())[REOPEN], REOPEN)
+    hub = FakeGitHub([*[raw(n, None, '普通 issue') for n in range(1, 140)], raw(140, REOPEN, text, pull_request={}), raw(141, REOPEN, text, comments=1)], {141: [{'body': 'x', 'author_association': 'NONE', 'created_at': stamp(d(1))}] * 101})
+    issues = lg.read_issues(hub);assert [(i['number'], i['key'], len(i['comments'])) for i in issues] == [(141, REOPEN, 101)]
+    assert run([rep(0, REOPEN)], issues) == []
+
+
+def test_marker_counts_only_on_the_first_line():
+    assert lg.read_issues(FakeGitHub([raw(1, None, f'引用\n<!-- cloakup-problem: {REOPEN} -->')])) == []
+
+
+def test_unchanged_body_is_not_written():
+    reports = [rep(0, REOPEN)];hub = FakeGitHub();assert lg.apply(run(reports, [issue(reports=reports)]), hub, 'owner') == [] and hub.calls == []
+    lg.apply(run([rep(1, REOPEN), rep(0, REOPEN)], [issue(reports=reports)]), hub, 'owner');assert [(m, p) for m, p, _ in hub.calls] == [('PATCH', '/issues/1')]  # 只改正文，不评论
+
+
+def test_top_is_assigned_to_the_owner():
+    hub = FakeGitHub();lg.apply(run([rep(0, REOPEN, 'risk:boss:risk_notice', priority='top')]), hub, 'owner')
+    assert all(data['assignees'] == ['owner'] and data['labels'] == ['cloakup', 'top'] for _, _, data in hub.calls) and len(hub.calls) == 2
+    hub = FakeGitHub();lg.apply(run([rep(0, REOPEN)]), hub, 'owner');assert 'assignees' not in hub.calls[0][2] and hub.calls[0][2]['labels'] == ['cloakup', 'normal']
+
+
+def test_close_reopen_and_raise_change_the_state_then_comment():
+    reports = [rep(9, REOPEN), rep(0, REOPEN)];hub = FakeGitHub();lg.apply(run(reports, [issue(reports=reports[:1], state='closed', closed=stamp(d(2)))]), hub, 'owner')
+    assert hub.calls[0][2]['state'] == 'open' and hub.calls[1][1] == '/issues/1/comments'
+    quiet = [rep(8, REOPEN), *[rep(n) for n in range(7, 0, -1)]];hub = FakeGitHub();lg.apply(run(quiet, [issue(reports=quiet)]), hub, 'owner')
+    assert (hub.calls[0][2]['state'], hub.calls[0][2]['state_reason']) == ('closed', 'completed') and '未修复，未再出现' in hub.calls[1][2]['body']
+    top = [rep(0, REOPEN, priority='top')];hub = FakeGitHub();lg.apply(run(top, [issue(reports=top, labels=('cloakup', 'normal', '我加的'))]), hub, 'owner')
+    assert sorted(hub.calls[0][2]['labels']) == ['cloakup', 'top', '我加的'] and hub.calls[0][2]['assignees'] == ['owner']
+
+
+def test_one_failed_action_does_not_stop_the_rest(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / 'reports' / 'pc-1';folder.mkdir(parents=True);(tmp_path / 'machines').mkdir();(tmp_path / 'machines' / 'pc-1.json').write_text(json.dumps(machine()['pc-1']))
+    (folder / f'{DAY}-boss.json').write_text(json.dumps(rep(0, REOPEN, 'signal:boss:login')));(folder / f'{d(1)}-boss.json').write_text('{')
+    for k, v in {'GITHUB_TOKEN': 'tok-secret', 'GITHUB_REPOSITORY': 'o/r', 'GITHUB_REPOSITORY_OWNER': 'o'}.items():monkeypatch.setenv(k, v)
+    now = datetime(2026, 12, 20, 23, tzinfo=SH);hub = FakeGitHub();hub.broken = {REOPEN}
+    assert lg.main(['--dry-run'], root=tmp_path, api=hub, now=now) == 0 and hub.calls == []
+    assert lg.main([], root=tmp_path, api=hub, now=now) == 1 and len(hub.calls) == 2
+    out = capsys.readouterr().out;assert f'{d(1)}-boss.json' in out and 'tok-secret' not in out
+    assert lg.main([], root=tmp_path, api=FakeGitHub(), now=now) == 0
+
+
+def test_workflow_has_minimal_permissions():
+    text = (ROOT / 'ops' / 'workflow.yml').read_text()
+    assert "cron: '0 15 * * *'" in text and 'workflow_dispatch:' in text and 'group: cloakup-ledger' in text and 'cancel-in-progress: false' in text
+    block = text.split('permissions:\n')[1].split('\n\n')[0];assert sorted(x.strip() for x in block.splitlines()) == ['contents: read', 'issues: write']
+    assert text.count('permissions:') == 1 and 'secrets.' not in text and 'persist-credentials: false' in text

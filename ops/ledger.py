@@ -2,9 +2,12 @@
 只用标准库。每次都从最近 90 天的日报重新算，不做累加，所以重跑、补交、覆盖上传的结果都一样。
 安装见 ops/README.md；设计见 docs/superpowers/specs/2026-12-26-ops-report-loop-design.md。"""
 import json
+import os
 import re
+import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from urllib import error, request
 
 SCHEMA = 1
 LOOKBACK_DAYS = 90
@@ -167,7 +170,7 @@ def plan(problems: dict, issues, reports, machines, day: date) -> list[dict]:
             fixes = sorted(_commands(i, r'^/fixed\s+([0-9a-f]{7,40})\s*$'), key=lambda c: c[1]) if i else []
             state, note = verdict(key, reports, machines, day, fixes[-1][0] if fixes else None)
         text = body(p, key) if p else None
-        base = {'key': key, 'number': i and i['number'], 'title': title(key), 'body': text, 'priority': p['priority'] if p else 'normal', 'note': note}
+        base = {'key': key, 'number': i and i['number'], 'title': title(key), 'body': text, 'priority': p['priority'] if p else 'normal', 'note': note, 'labels': i['labels'] if i else None}
         if not i:
             if state == 'open':actions.append({**base, 'do': 'create'})
         elif i['state'] == 'closed':
@@ -176,3 +179,72 @@ def plan(problems: dict, issues, reports, machines, day: date) -> list[dict]:
         elif p and p['priority'] == 'top' and 'top' not in i['labels']:actions.append({**base, 'do': 'raise', 'note': '升为优先处理'})
         elif p and (i.get('body') or '').replace('\r\n', '\n').strip() != text.strip():actions.append({**base, 'do': 'update'})
     return actions
+
+
+class ApiError(Exception):pass
+
+
+def github(repo, token):
+    """调用 GitHub 接口：api(方法, 路径, 数据)。出错只报状态码。"""
+    def call(method, path, data=None):
+        req = request.Request(f'https://api.github.com/repos/{repo}{path}', method=method, data=json.dumps(data).encode() if data is not None else None,
+                              headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'ops-ledger'})
+        try:
+            with request.urlopen(req, timeout=30) as reply:return json.loads(reply.read() or b'null')
+        except error.HTTPError as exc:raise ApiError(f'GitHub 返回 {exc.code}') from None
+        except (OSError, ValueError):raise ApiError('连不上 GitHub 或回应读不懂') from None
+    return call
+
+
+def _pages(api, path):
+    rows, page = [], 1
+    while True:
+        got = api('GET', f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}");rows += got
+        if len(got) < 100:return rows
+        page += 1
+
+
+def read_issues(api):
+    """本脚本管的 issue（正文第一行有标记），含已关闭的，带评论；PR 不算。"""
+    out = []
+    for i in _pages(api, '/issues?state=all'):
+        mark = re.match(r'<!-- cloakup-problem: (\S+) -->', i.get('body') or '')
+        if not mark or 'pull_request' in i:continue
+        out.append({'number': i['number'], 'key': mark[1], 'state': i['state'], 'closed_at': i.get('closed_at'), 'created_at': i['created_at'], 'body': i['body'], 'labels': [x['name'] for x in i['labels']],
+                    'comments': _pages(api, f"/issues/{i['number']}/comments") if i.get('comments') else []})
+    return out
+
+
+def apply(actions, api, owner) -> list[str]:
+    """逐个执行；一个失败不影响其余的，返回失败说明。先改状态再评论，重跑不会多评论。"""
+    failed = []
+    for a in actions:
+        path = f"/issues/{a['number']}";top = a['priority'] == 'top';marks = {'labels': sorted({*(x for x in a.get('labels') or ['cloakup'] if x not in ('top', 'normal')), 'top' if top else 'normal'}), **({'assignees': [owner]} if top else {})}
+        text = {'title': a['title'], 'body': a['body']} if a['body'] else {}
+        try:
+            if a['do'] == 'create':api('POST', '/issues', {**text, **marks})
+            elif a['do'] == 'update':api('PATCH', path, {'body': a['body']})
+            else:
+                api('PATCH', path, {**text, **{'close': {'state': 'closed', 'state_reason': 'completed'}, 'reopen': {'state': 'open', **marks}, 'raise': marks}[a['do']]})
+                api('POST', path + '/comments', {'body': a['note']})
+        except ApiError as exc:failed.append(f"{a['do']} {a['key']}：{exc}")
+    return failed
+
+
+def main(argv=None, *, root=None, api=None, now=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv;root = root or Path.cwd();day = report_day(now or datetime.now(timezone.utc))
+    api = api or github(os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_TOKEN'])
+    reports, machines, skipped = load(root)
+    for s in skipped:print('::warning::跳过一份读不懂的文件 ' + s)
+    try:issues = read_issues(api)
+    except ApiError as exc:print(f'::error::读取 issue 失败：{exc}');return 1
+    actions = plan(problems(reports, machines, day, retired(issues, reports)), issues, reports, machines, day)
+    print(f'检查 {day}：日报 {len(reports)} 份，机器 {len(machines)} 台，要做 {len(actions)} 件事')
+    for a in actions:print(f"- {a['do']} {a['key']}" + (f"：{a['note']}" if a['note'] else ''))
+    if '--dry-run' in argv:return 0
+    failed = apply(actions, api, os.environ.get('GITHUB_REPOSITORY_OWNER') or '')
+    for f in failed:print('::error::没做成 ' + f)
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':sys.exit(main())
