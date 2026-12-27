@@ -1,6 +1,7 @@
 # 11-30 猎聘外联演练 Task 5b：猎聘找人页、简历详情、打招呼语的只读页面动作（liepin_search）。
 # 页面替身把夹具装进 node 假 DOM（tests/liepin_dom.py）；点击、输入经替身记录，并按被点元素改写页面（下拉展开、勾选、开新标签页、关弹窗、切标签）。
 import json
+import re
 from types import SimpleNamespace as NS
 
 import pytest
@@ -28,6 +29,9 @@ TARGET_JS = r'''setup(V.html,V.url);let set=[document];for(const [css,n] of V.ch
   forbidden:!!e.closest(V.forbid)||!!e.querySelector(V.forbid),title:e.closest('.search-item')?String((e.closest('.search-item').querySelector('.search-item-title')||{}).innerText||''):''}'''
 
 
+KEYWORD_INPUT = re.compile(r'(auto-input-wrap-v3.*?<input[^>]* value=")([^"]*)(")', re.S)  # 关键词框
+
+
 class Ctx:
     def __init__(self):self.pages, self.clicks, self.fills, self.chosen, self.keys = [], [], [], [], []
     async def new_page(self):
@@ -43,10 +47,12 @@ class Page:
             ctx.keys.append(key)
             if key == 'Escape':
                 self.suggest_open = False
+                if self.keyword_focused:self.set_keyword('')  # 12-27 现场：关键词框是 type="search"，Chromium 按 Esc 会清空它
                 if self.cover_escapes:self.cover = set()
             self.html = self.html.replace(self._dropdown(), '') if '<div class="ant-select-dropdown"' in self.html else self.html
         self.keyboard = NS(press=press)
         self.on_click = None
+        self.keyword_focused = False
         self.box_open, self.dd_kind, self.dd_title = False, None, None  # 职位／公司条件框是否展开（展开时才看得到“确定”）；当前展开的是哪个下拉
         self.loading_reads = 0  # 12-01 第五批现场：勾选“隐藏已查看”后结果区转圈加载（ant-spin-blur），这几次读取期间点击被遮罩挡住
         self.cover, self.cover_escapes, self.cover_by = set(), True, 'help-child'
@@ -55,6 +61,8 @@ class Page:
             if self.cover_by == 'suck-top-box' and dy < 0:self.cover = set()  # 滚回上面，吸顶栏不再压着工具栏
         self.mouse = NS(wheel=wheel)
         self.suggest_open = False  # 12-01 现场：关键词输入后的联想下拉，盖住下面职位名称一行，开着时点别处被它挡住
+    def keyword(self):return KEYWORD_INPUT.search(self.html).group(2)
+    def set_keyword(self, text):self.html = KEYWORD_INPUT.sub(lambda m: m.group(1) + text + m.group(3), self.html, count=1)
     def _dropdown(self):
         start = self.html.index('<div class="ant-select-dropdown"');return self.html[start:self.html.index('<!--/DD-->') + len('<!--/DD-->')]
     def is_closed(self):return self.closed
@@ -85,17 +93,18 @@ class Loc:
         info = self._target();info['page'] = self.page.url
         if SPIN_BLUR in self.page.html:
             raise TimeoutError('Locator.click: Timeout 15000ms exceeded. ant-spin-nested-loading subtree intercepts pointer events')
-        if self.page.suggest_open and 'ant-select-item-option' not in info['cls']:
+        if self.page.suggest_open and 'ant-select-item-option' not in info['cls'] and 'search-btn' not in info['cls']:  # “搜索”按钮在关键词框右边，不在下拉下面
             raise TimeoutError('Locator.click: Timeout 15000ms exceeded. ant-select-item-option-content subtree intercepts pointer events')
         # 12-01 现场：条件框收起后“确定”不可见，真实页面上点击等 15 秒超时。
         if 'shadow-box-submit-btn' in info['cls'] and not any('year-custom-box' in css for css, _ in self.chain):
             if not self.page.box_open:raise TimeoutError('Locator.click: Timeout 15000ms exceeded. element is not visible')
             self.page.box_open = False
-        self.page.ctx.clicks.append(info)
+        self.page.ctx.clicks.append(info);self.page.keyword_focused = self.page.suggest_open = False  # 点到框外，焦点离开、联想下拉自己收起
         if self.page.on_click:self.page.on_click(self.page, info)
     async def fill(self, text, **_kw):
         info = self._target();self.page.ctx.fills.append((info, text))
-        self.page.suggest_open = any('auto-input-wrap' in css for css, _ in self.chain)  # 输关键词弹出联想；在别处输入会收起它
+        self.page.keyword_focused = self.page.suggest_open = any('auto-input-wrap' in css for css, _ in self.chain)
+        if self.page.keyword_focused:self.page.set_keyword(text)  # 输关键词弹出联想；在别处输入会收起它
         if 'auto-select-base' in str(info['select']):self.page.box_open = True  # 在条件框里输入会展开它
 
 
@@ -153,12 +162,12 @@ def search_clicks(totals):
             pick(page, info['title'].strip(), '<label class="tag-item">' + info['text'], '<label class="tag-item selected">' + info['text']);return
         if 'tag-item' in cls and info['text'] == COND['city']:page.html = page.html.replace(CITY_OFF, CITY_ON, 1)  # 点中的城市标签带 selected
         if 'search-btn' in cls:
-            html = search_html(totals.pop(0))
+            html = search_html(totals.pop(0));kept = page.keyword()
             for name in ('hide-view-checkbox', 'hide-chat-checkbox'):  # 换结果不清勾选框
                 if 'ant-checkbox-wrapper ' + name + ' ant-checkbox-wrapper-checked"' in page.html:html = html.replace('ant-checkbox-wrapper ' + name + '"', 'ant-checkbox-wrapper ' + name + ' ant-checkbox-wrapper-checked"')
             if CITY_ON in page.html:html = html.replace(CITY_OFF, CITY_ON, 1)  # 换结果不清已选的城市
             for mark in picked:html = _marked(html, *mark)
-            page.html = html
+            page.html = html;page.set_keyword(kept)  # 换结果不清关键词框
         if 'new-resume-personal-name' in cls:
             rid = info['row'].split()[0][2:]
             url = ctx.detail_url or 'https://h.liepin.com/resume/showresumedetail/?res_id_encode=' + ctx.detail_ids.get(rid, rid) + '&index=0&cur_page=0'
@@ -225,8 +234,8 @@ async def test_open_list_fills_conditions_and_hides_contacted(plans):
     cards = await ls.open_list(s, CASE)
     assert plans == [[]]
     # 填入的值等于 plan_search 输出：关键词（任意）、职位名称（目前）、城市、年限、学历、活跃度。
-    assert [(f[0]['cls'], f[1]) for f in s.context.fills] == [('ant-select-selection-search-input', '示例词一 示例词二'), ('ant-select-selection-search-input', '示例职位甲')]
-    assert s.context.fills[1][0]['select'].startswith('ant-select ant-select-lg ant-select-auto-complete auto-select-base')
+    assert [(f[0]['cls'], f[1]) for f in s.context.fills] == [('ant-select-selection-search-input', '示例职位甲'), ('ant-select-selection-search-input', '示例词一 示例词二')]  # 12-27：关键词最后填
+    assert s.context.fills[0][0]['select'].startswith('ant-select ant-select-lg ant-select-auto-complete auto-select-base')
     assert s.context.chosen == ['包含任意关键词', '目前', '3天内活跃']
     assert {'示例城市甲', '5-10年', '本科', '搜索', '隐藏已查看', '隐藏已沟通'} <= set(clicked_texts(s))
     assert '隐藏已沟通' in clicked_texts(s) and 'ant-checkbox-wrapper-checked' in s.page.html.split('hide-chat-checkbox', 1)[1][:40]
@@ -249,7 +258,7 @@ async def test_title_scope_is_chosen_before_typing_so_the_box_stays_open(plans):
     await ls.open_list(s, CASE)
     order = [('choose', c['text']) if 'ant-select-item-option' in c['cls'] else ('submit', None) for c in s.context.clicks if 'ant-select-item-option' in c['cls'] or 'shadow-box-submit-btn' in c['cls']]
     assert order == [('choose', '包含任意关键词'), ('choose', '目前'), ('submit', None), ('choose', '3天内活跃')]
-    assert s.context.fills[1][1] == '示例职位甲'
+    assert s.context.fills[0][1] == '示例职位甲'
 
 
 async def test_hidden_box_submit_after_typing_skips_that_condition_12_03(plans, monkeypatch):
@@ -267,11 +276,63 @@ async def test_hidden_box_submit_after_typing_skips_that_condition_12_03(plans, 
     assert '搜索' in clicked_texts(s) and search['total'] == 128
 
 
-async def test_keyword_suggestions_are_closed_before_clicking_below(plans):
+async def test_keyword_suggestions_never_cover_the_conditions_below(plans):
     # 12-01 第三批演练现场：关键词输入后联想下拉没收起，盖住职位名称一行的“全部／目前／过往”，点击 15 秒超时、整批失败。
+    # 12-27 起关键词最后填，不靠按 Esc 收下拉（Esc 会清空关键词）。
     s = Session()
     await ls.open_list(s, CASE)
-    assert 'Escape' in s.context.keys and s.context.chosen[:2] == ['包含任意关键词', '目前']
+    assert s.context.keys == [] and s.context.chosen[:2] == ['包含任意关键词', '目前']
+
+
+def _keyword_at_submit(s):
+    """记下每次点“搜索”那一刻关键词框里的字。"""
+    seen = [];normal = s.clicks[ls.SEARCH_URL]
+    def on_click(page, info):
+        if 'search-btn' in info['cls']:seen.append(page.keyword())
+        normal(page, info)
+    s.clicks[ls.SEARCH_URL] = on_click;return seen
+
+
+async def test_keywords_are_still_there_when_search_is_clicked_12_27(plans):
+    # 12-27 14:01 猎聘现场：输完关键词按 Esc 收联想下拉，type="search" 的输入框被浏览器清空，两次搜索都没带关键词。
+    s = Session();audits = _audited(s);seen = _keyword_at_submit(s)
+    await ls.open_list(s, CASE)
+    assert seen == ['示例词一 示例词二'] and audits[0]['applied']['keyword'] == '示例词一 示例词二' and audits[0]['not_applied'] == []
+
+
+async def test_covered_condition_does_not_cost_the_keywords_12_27(plans):
+    # 只去掉输完关键词的那次 Esc 不够：后面的条件被浮层盖住时还会按一次。关键词要在其他条件之后填。
+    s = Session();seen = _keyword_at_submit(s);real = s.navigate
+    async def navigate(url):
+        await real(url)
+        if url == ls.SEARCH_URL:s.page.cover = {'switch-type'}
+    s.navigate = navigate
+    await ls.open_list(s, CASE)
+    assert 'Escape' in s.context.keys and seen == ['示例词一 示例词二']
+
+
+@pytest.mark.parametrize('lost, tries, kept', [(1, 2, True), (9, 2, False)])
+async def test_lost_keywords_are_refilled_once_then_searched_anyway_12_27(plans, monkeypatch, lost, tries, kept):
+    # 点“搜索”前读回核对：没留住再填一次；还是没留住就照常搜索，记为没生效。
+    s = Session();audits = _audited(s);normal = Loc.fill;left = [lost]
+    async def fill(self, text, **kw):
+        await normal(self, text, **kw)
+        if self.page.keyword_focused and left[0]:left[0] -= 1;self.page.set_keyword('')
+    monkeypatch.setattr(Loc, 'fill', fill)
+    assert len(await ls.open_list(s, CASE)) == 4
+    [kw] = audits
+    assert sum(text == '示例词一 示例词二' for _, text in s.context.fills) == tries and len(_submits(s)) == 1
+    assert ('keywords' in kw['skipped'], kw['not_applied']) == ((False, []) if kept else (True, ['keywords']))
+
+
+async def test_old_keywords_do_not_stay_when_the_plan_has_none_12_27(monkeypatch):
+    # 关键词现在真的会留在页面上：这次计划没有关键词，框里还留着上次的，就清掉再搜。
+    async def plan_search(manager, case, history, *, llm=None):return {**COND, 'keywords': {'mode': 'any', 'words': []}}
+    monkeypatch.setattr(ls, 'plan_search', plan_search)
+    old = lambda: KEYWORD_INPUT.sub(lambda m: m.group(1) + '上次的词' + m.group(3), search_html(), count=1)
+    s = Session(pages={ls.SEARCH_URL: old});seen = _keyword_at_submit(s)
+    await ls.open_list(s, CASE)
+    assert seen == ['']
 
 
 async def test_ticks_wait_for_the_result_list_to_finish_loading(plans):
@@ -359,7 +420,7 @@ async def test_wide_result_is_searched_once_more_before_reading_people_12_23(pla
     assert [(r['total'], r['level'], r['narrowed']) for r in runs] == [(501, 0, False), (60, 1, True)]
     assert plans[1][-1]['total'] == 501 and plans[1][-1]['level'] == 0
     # 12-22 issue #75：审计另记页面读回的实际条件和没生效的条件名
-    assert runs[0]['applied']['total'] == 501 and runs[0]['not_applied'] == ['keywords']
+    assert runs[0]['applied']['total'] == 501 and runs[0]['not_applied'] == []
     assert runs[0]['conditions'] == COND and runs[0]['skipped'] == ['unified', 'industry'] and runs[0]['reused'] is False
 
 
@@ -607,7 +668,7 @@ async def test_leftover_conditions_are_cleared_and_unlisted_options_skipped(monk
         plans.append(json.loads(json.dumps(history, ensure_ascii=False)));return {**COND, 'active': '半年内活跃', 'education': '页面没有的学历'}
     monkeypatch.setattr(ls, 'plan_search', plan_search)
     await ls.open_list(s, CASE)
-    assert clicked_texts(s).count('清空') == 2 and s.context.keys == ['Escape'] * 4  # 每次搜索：关键词联想收起 1 次、活跃度没这一项收起 1 次
+    assert clicked_texts(s).count('清空') == 2 and s.context.keys == ['Escape'] * 2  # 每次搜索：活跃度没这一项收起 1 次
     assert s._liepin_search['searches'][0]['skipped'] == ['education', 'unified', 'industry', 'active']
     assert '上次的条件甲' not in json.dumps(plans, ensure_ascii=False) and plans[1][0]['total'] == 0
 
@@ -617,7 +678,7 @@ async def test_custom_year_range_uses_the_custom_inputs(monkeypatch):
     monkeypatch.setattr(ls, 'plan_search', plan_search)
     s = Session()
     await ls.open_list(s, CASE)
-    assert [(f[0]['cls'], f[1]) for f in s.context.fills][1:] == [('ant-input ant-input-disabled ant-input-lg interval-input', '2'), ('ant-input ant-input-disabled ant-input-lg interval-input', '4')]
+    assert [(f[0]['cls'], f[1]) for f in s.context.fills][:2] == [('ant-input ant-input-disabled ant-input-lg interval-input', '2'), ('ant-input ant-input-disabled ant-input-lg interval-input', '4')]
     assert '自定义' in clicked_texts(s) and s.context.chosen == ['3天内活跃']  # 关键词方式已是“全部”、职位名称没有词：不动这两个下拉
 
 
@@ -1286,7 +1347,7 @@ async def test_search_audit_records_what_the_page_actually_applied_issue75_12_22
     await ls.open_list(s, CASE)
     [(kind, kw)] = audits
     assert kind == 'search_run' and kw['conditions'] == COND and kw['applied']['city'] == [COND['city']] and kw['applied']['total'] == 128
-    assert kw['not_applied'] == ['keywords']  # 替身换结果时不留关键词：页面上没有，就如实标出来
+    assert kw['applied']['keyword'] == '示例词一 示例词二' and kw['not_applied'] == []
 
 
 # 12-23 现场：岗位页固定条件要能从找人页的选项里挑。只读页面上的选项文字：不选任何一项、不点搜索，年龄、性别不碰。
@@ -1420,7 +1481,7 @@ async def test_admin_conditions_are_filled_on_the_page_12_23(monkeypatch):
     [kw] = audits
     assert kw['applied']['city'] == ['示例城市甲'] and kw['applied']['expected_city'] == ['示例城市乙'] and kw['applied']['school'] == ['示例院校甲']
     assert (kw['applied']['enrollment'], kw['applied']['active'], kw['applied']['job_hop']) == ('示例统招乙', '3天内活跃', '示例跳槽甲')
-    assert kw['not_applied'] == ['keywords'] and kw['skipped'] == ['unified', 'industry'] and len(_submits(s)) == 1
+    assert kw['not_applied'] == [] and kw['skipped'] == ['unified', 'industry'] and len(_submits(s)) == 1
     assert not any(c['forbidden'] for c in s.context.clicks)
 
 
@@ -1443,14 +1504,14 @@ async def test_missing_school_option_is_recorded_and_the_search_goes_on_12_23(mo
     _planned(monkeypatch, school='页面没有的院校', job_hop='页面没有的频率');s = Session();audits = _audited(s)
     assert len(await ls.open_list(s, CASE)) == 4
     [kw] = audits
-    assert {'school', 'job_hop'} <= set(kw['skipped']) and kw['not_applied'] == ['school', 'job_hop', 'keywords'] and len(_submits(s)) == 1
+    assert {'school', 'job_hop'} <= set(kw['skipped']) and kw['not_applied'] == ['school', 'job_hop'] and len(_submits(s)) == 1
 
 
 async def test_missing_enrollment_control_is_recorded_and_the_search_goes_on_12_23(monkeypatch):
     _planned(monkeypatch, **ADMIN);s = Session(pages={ls.SEARCH_URL: lambda: search_html().replace('edu-tz-select', 'edu-tz-gone')});audits = _audited(s)
     monkeypatch.setitem(globals(), 'search_html', lambda total='128', real=search_html: real(total).replace('edu-tz-select', 'edu-tz-gone'))
     assert len(await ls.open_list(s, CASE)) == 4
-    assert 'enrollment' in audits[0]['skipped'] and audits[0]['not_applied'] == ['enrollment', 'keywords']
+    assert 'enrollment' in audits[0]['skipped'] and audits[0]['not_applied'] == ['enrollment']
 
 
 async def test_refill_does_not_click_a_selected_school_again_12_23(monkeypatch):
@@ -1461,7 +1522,7 @@ async def test_refill_does_not_click_a_selected_school_again_12_23(monkeypatch):
         if info['title'].strip() == '期望城市' and not lost:lost.append(1);page.html = page.html.replace('<label class="tag-item selected">示例城市乙', '<label class="tag-item">示例城市乙')
     s.clicks[ls.SEARCH_URL] = redraw
     assert len(await ls.open_list(s, CASE)) == 4
-    assert clicked_texts(s).count('示例城市乙') == 2 and clicked_texts(s).count('示例院校甲') == 1 and audits[0]['not_applied'] == ['keywords']
+    assert clicked_texts(s).count('示例城市乙') == 2 and clicked_texts(s).count('示例院校甲') == 1 and audits[0]['not_applied'] == []
 
 
 def _is_control(info, field):
@@ -1479,7 +1540,7 @@ async def test_click_timeout_on_an_optional_condition_only_skips_it_12_23(monkey
     s.clicks[ls.SEARCH_URL] = on_click
     assert len(await ls.open_list(s, CASE)) == 4
     [kw] = audits
-    assert field in kw['skipped'] and kw['not_applied'] == [field, 'keywords'] and len(_submits(s)) == 1 and s.context.keys == ['Escape'] * 2  # 关键词联想 1 次、超时收起 1 次
+    assert field in kw['skipped'] and kw['not_applied'] == [field] and len(_submits(s)) == 1 and s.context.keys == ['Escape']  # 超时收起 1 次
 
 
 async def test_page_problem_or_stop_behind_an_optional_condition_still_stops_12_23(monkeypatch):
@@ -1491,7 +1552,7 @@ async def test_page_problem_or_stop_behind_an_optional_condition_still_stops_12_
         s.clicks[ls.SEARCH_URL] = lambda page, info, act=act, normal=normal: (act if _is_control(info, 'enrollment') else normal)(page, info)
         with pytest.raises(SourcingError, match=match) as raised:await ls.open_list(s, CASE)
         assert raised.value.error_code == ('unknown_dialog' if act is dialog else None)
-        assert _submits(s) == [] and s.context.keys == ['Escape']  # 只有关键词联想那一次
+        assert _submits(s) == [] and s.context.keys == []
 
 
 async def test_reused_list_conditions_follow_the_page_activity_options_12_23(monkeypatch):
