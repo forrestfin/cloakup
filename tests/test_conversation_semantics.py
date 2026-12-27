@@ -254,5 +254,7 @@ def test_serve_seeds_the_conversation_consent_on_start_issue2_12_11(monkeypatch,
     monkeypatch.setattr(workbench,'Workbench',FakeManager)
     monkeypatch.setattr(workbench,'make_server',lambda manager,port:FakeServer())
     monkeypatch.setattr('cloakup.scheme_package.on_start',lambda db,*a,**k:None)
+    # 隔离真实监控线程，避免 FakeManager/FakeServer 缺少事件循环导致线程异常
+    monkeypatch.setattr(workbench, "watch_loop", lambda a, b: None)
     workbench.serve(tmp_path,0)
     assert cs.consent(NS(db=db))
