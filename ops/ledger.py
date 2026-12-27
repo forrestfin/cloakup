@@ -241,12 +241,17 @@ def verdict(problem_key: str, reports, machines, day: date, fixed) -> tuple[str,
 
 
 def title(key: str) -> str:
-    kind, _, rest = key.partition(':');a, _, b = rest.partition(':');name = PLATFORMS.get
+    kind, _, rest = key.partition(':')
+    first, _, tail = rest.partition(':')
     if kind == 'blocked':
-        return f"日报隐私拦截：{a} {name(b, b)}"
-    if kind in ('missing', 'idle'):return f"{'没收到日报' if kind == 'missing' else '应该在运行却全天没有操作'}：{a} {name(b, b)}"
-    if kind == 'error':return f'程序错误 {a}：{b}'
-    return f'[{name(a, a)}] ' + {**RISKS, **BEHAVIOURS, **SIGNALS}.get(b, b)
+        return f"日报隐私拦截：{first} {PLATFORMS.get(tail, tail)}"
+    if kind in ('missing', 'idle'):
+        # 这两类键依次存机器、平台，和普通指标键的顺序不同。
+        message = '没收到日报' if kind == 'missing' else '应该在运行却全天没有操作'
+        return f'[{PLATFORMS.get(tail, tail)}] {message}：{first}'
+    if kind == 'error':
+        return f'[程序错误] {first}：{tail}'
+    return f'[{PLATFORMS.get(first, first)}] ' + {**RISKS, **BEHAVIOURS, **SIGNALS}.get(tail, tail)
 
 
 def body(problem: dict, key: str) -> str:
