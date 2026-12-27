@@ -247,3 +247,74 @@ def test_an_owner_that_cannot_be_assigned_does_not_block_the_issue():
 def test_days_with_unknown_code_do_not_verify_a_fix():
     unknown = [{**rep(n), 'code': {'commit': None, 'recent': []}} for n in (3, 2, 1, 0)]
     assert lg.verdict(REOPEN, [rep(4, REOPEN), *unknown], machine(), DAY, 'aaaaaaa')[0] == 'open'
+
+
+def test_scoped_controls_do_not_hide_other_platform(tmp_path, monkeypatch):
+    for folder in ['machines', 'exemptions/pc', 'status/pc']:
+        (tmp_path / folder).mkdir(parents=True)
+    stamp = datetime.combine(DAY, datetime.min.time(), SH).timestamp()
+    (tmp_path / 'machines/pc.json').write_text(json.dumps(dict(machine='pc', platforms={'boss':'expected','liepin':'expected'}, updated_at=stamp)))
+
+    def keys():
+        reports, machines, skipped = lg.load(tmp_path)
+        assert not skipped
+        return set(lg.problems(reports, machines, DAY, set()))
+
+    assert keys() == {'missing:pc:boss', 'missing:pc:liepin'}
+    monkeypatch.setenv('REPORT_EXEMPTIONS', json.dumps([f'pc:boss:{DAY}']))
+    assert keys() == {'missing:pc:liepin'}
+    (tmp_path / f'status/pc/{DAY}-boss.json').write_text('{"blocked":true}')
+    assert keys() == {'blocked:pc:boss', 'missing:pc:liepin'}
+
+
+def test_blocked_control_is_manual_and_reopens():
+    key = 'blocked:pc-1:boss'
+    m = machine()
+    m['pc-1']['_blocked'] = {(DAY.isoformat(), 'boss')}
+    # Older missing days remain actionable, even though today is blocked.
+    assert set(brief(run([], machines=m))) == {('create', key), ('create', 'missing:pc-1:boss')}
+    m['pc-1']['updated_at'] = datetime.combine(DAY, datetime.min.time(), SH).timestamp()
+    assert brief(run([], machines=m)) == [('create', key)]
+    closed = issue(key, state='closed', closed=DAY)
+    assert brief(run([], [closed], m)) == [('reopen', key)]
+    assert run([rep(0)], [issue(key)], machine()) == []
+
+
+def test_controls_do_not_trust_machine_metadata(tmp_path, monkeypatch):
+    (tmp_path/'machines').mkdir()
+    (tmp_path/'machines/pc.json').write_text(json.dumps(dict(machine='pc', platforms={'boss':'expected'},
+        updated_at=datetime.combine(DAY, datetime.min.time(), SH).timestamp(),
+        _approved=['bad'], _blocked=['bad'], _control_invalid=False)))
+    monkeypatch.delenv('REPORT_EXEMPTIONS', raising=False)
+    assert brief(run([], machines=lg.load(tmp_path)[1])) == [('create','missing:pc:boss')]
+    (tmp_path/'status/pc').mkdir(parents=True)
+    (tmp_path/f'status/pc/{DAY}-boss.json').write_text('{"blocked":1}')
+    monkeypatch.setenv('REPORT_EXEMPTIONS', json.dumps([f'pc:boss:{DAY}']))
+    _, m, skipped = lg.load(tmp_path)
+    assert skipped == ['invalid status marker']
+    assert brief(run([], machines=m)) == [('create','missing:pc:boss')]
+    monkeypatch.setenv('REPORT_EXEMPTIONS', json.dumps(['pc:boss:2026-02-30']))
+    with pytest.raises(ValueError):
+        lg.load(tmp_path)
+
+
+@pytest.mark.parametrize('blocked', [False, True])
+def test_closed_missing_issue_accounts_for_controls(blocked):
+    key = 'missing:pc-1:boss'
+    m = machine()
+    m['pc-1']['updated_at'] = datetime.combine(DAY, datetime.min.time(), SH).timestamp()
+    m['pc-1']['_approved'] = {(DAY.isoformat(), 'boss')}
+    if blocked:
+        m['pc-1']['_blocked'] = {(DAY.isoformat(), 'boss')}
+    actions = run([], [issue(key, created=stamp(DAY))], m)
+    close = next(a for a in actions if a['do'] == 'close')
+    assert ('隐私拦截' if blocked else '已批准免报') in close['note']
+    assert '已恢复' not in close['note']
+    assert '缺报 0 天，补交 0 天，最长连续缺报 0 天' in close['note']
+
+
+def test_exemption_breaks_missing_streak():
+    key = 'missing:pc-1:boss'
+    note = lg._resumed(issue(key, created=stamp(d(3))), key, [rep(0)], DAY,
+                       {'_approved': {(d(2).isoformat(), 'boss')}})
+    assert '缺报 2 天，补交 0 天，最长连续缺报 1 天' in note

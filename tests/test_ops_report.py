@@ -223,9 +223,11 @@ def test_machine_name_taken_by_another_install_is_refused(manager, monkeypatch):
 
 def test_privacy_hit_blocks_until_the_report_is_clean(manager, monkeypatch):
     task(manager);stored(manager, report(funnel={'jobs': ['测试 13800138000']}));hub = enable(manager, monkeypatch);ops.ensure(manager, now=NOW, client=hub)
-    rec = record(manager);assert rec['status'] == 'blocked' and rec['violations'] == [['phone', 'jobs[0]']] and '13800138000' not in json.dumps(rec) and hub.writes == ['machines/pc-1.json']
+    rec = record(manager);assert rec['status'] == 'blocked' and rec['violations'] == [['phone', 'jobs[0]']] and '13800138000' not in json.dumps(rec) and hub.writes == ['machines/pc-1.json', f'status/pc-1/{DAY}-boss.json']
+    assert hub.files[f'status/pc-1/{DAY}-boss.json'] == b'{"blocked":true}'
     ops.ensure(manager, now=NOW + 600, client=hub);assert record(manager)['status'] == 'blocked'
     stored(manager, report(generated_at=NOW + 700));ops.ensure(manager, now=NOW + 1200, client=hub);assert record(manager)['status'] == 'sent'
+    assert hub.files[f'status/pc-1/{DAY}-boss.json'] == b'{"blocked":false}'
 
 
 def test_retry_times_then_failed(manager, monkeypatch):
@@ -365,3 +367,36 @@ def test_a_day_keeps_the_code_it_ran(manager, monkeypatch):
 def test_a_day_first_built_later_has_unknown_code(manager, monkeypatch):
     monkeypatch.setattr(ops, 'code_version', lambda root: VERSION);pr.ensure(manager, now=at(9, 0, DAY + timedelta(days=1)))
     assert manager.db.get(pr.KIND, f'{DAY}:boss')['code'] == {'commit': None, 'recent': []}
+
+
+def test_confirmed_bytes_not_written_twice_after_lost_ack_and_read_timeout(monkeypatch):
+    import base64
+    data = b'{"schema":1}'
+    saved = {'sha': 'new', 'content': base64.b64encode(data).decode()}
+    hub, calls = hub_with(monkeypatch, [404, 504, 504, saved, saved, {}])
+    for _ in range(2):
+        with pytest.raises(ops.UploadError):
+            hub.write('reports/a.json', data, 'report')
+    hub.write('reports/a.json', data, 'report')
+    assert sum(c.data is not None for c in calls) == 1
+    hub.write('reports/a.json', b'{"schema":2}', 'revision')
+    assert sum(c.data is not None for c in calls) == 2
+
+
+def test_block_marker_survives_crash_before_local_ack(manager, monkeypatch):
+    class Crash(FakeHub):
+        def write(self, path, data, message):
+            super().write(path, data, message)
+            if message == 'report blocked':
+                raise InterruptedError()
+
+    task(manager)
+    stored(manager, report(funnel={'jobs': ['测试 13800138000']}))
+    hub = enable(manager, monkeypatch, Crash())
+    with pytest.raises(InterruptedError):
+        ops.ensure(manager, now=NOW, client=hub)
+    assert record(manager)['status'] == 'retrying'
+    stored(manager, report(generated_at=NOW + 710))
+    ops.ensure(manager, now=NOW + 1200, client=hub)
+    assert record(manager)['status'] == 'sent'
+    assert hub.files[f'status/pc-1/{DAY}-boss.json'] == b'{"blocked":false}'
