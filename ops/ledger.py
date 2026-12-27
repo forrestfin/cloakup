@@ -151,7 +151,7 @@ def _resumed(issue, key, reports, day):
     _, name, platform = key.split(':');got = {r['day']: r.get('late') for r in reports if r['machine'] == name and r['platform'] == platform}
     start = _time(issue['created_at']).astimezone(SHANGHAI).date();days = [(start + timedelta(days=i)).isoformat() for i in range((day - start).days + 1)]
     lost, late = [d for d in days if d not in got], [d for d in days if got.get(d)]
-    return '日报已恢复，或这个平台已没有任务' + (f"；缺 {'、'.join(lost)}" if lost else '') + (f"；补交 {'、'.join(late)}" if late else '')
+    return '日报已恢复，或这个平台已没有任务' + (f"；缺 {'、'.join(lost)}" if lost else '') + (f"；补交 {'、'.join(late)}" if late else '') + f'；合计缺报 {len(lost)} 天，补交 {len(late)} 天'
 
 
 def _closed_day(issue):
