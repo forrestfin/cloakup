@@ -141,8 +141,10 @@ def render(d: dict) -> str:
     show = lambda v:'—' if v is None else str(v)
     listed = lambda x:'、'.join(f'{k} {n}' for k, n in x.items()) or '0'
     m, f = d['metrics'], d['funnel']
+    kinds = len({item['key'] for item in d['problems']})
+    total = sum(item['count'] for item in d['problems'])
     L = [f"# {d['machine']} · {d['platform']} · {d['day']}", '', f"机器人特征风险：**{LEVELS.get(d['level'], d['level'])}**；任务状态 {STATES.get(d['state'], d['state'])}；代码 {show(d['code']['commit'])}" + ('；补交' if d['late'] else ''), '',
-         '## 问题', '', *([f"- {'【优先】' if p['priority'] == 'top' else ''}`{p['key']}`：{p['count']} 次" for p in d['problems']] or ['- 没有']), '',
+         '## 问题', '', f'问题概览：{kinds} 类，共 {total} 次', '', *([f"- {'【优先】' if p['priority'] == 'top' else ''}`{p['key']}`：{p['count']} 次" for p in d['problems']] or ['- 没有']), '',
          '## 与前 7 个运行日的中位数比', '', '| 指标 | 当天 | 中位数 |', '| --- | --- | --- |', *[f"| {COMPARED[k]} | {show(v['today'])} | {show(v['median7'])} |" for k, v in d['compared'].items()], '',
          '## 运行', '', f"- 岗位：{'、'.join(d['jobs']) or '—'}", f"- 页面操作 {m.get('page_actions', 0)}，整页跳转 {m.get('navigations', 0)}，定时休息 {m.get('rests', 0)} 次，时段外操作 {m.get('outside_window_actions', 0)}",
          f"- 首聊 {f['totals'].get('first_contacts', 0)}，其他消息 {f['totals'].get('messages_sent', 0)}，回执不明 {f['totals'].get('delivery_unknown', 0)}，收到简历 {f['totals'].get('resumes_archived', 0)}",
