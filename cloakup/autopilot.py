@@ -3236,7 +3236,8 @@ def _pick_outreach_case(manager,member,ready,drained,day,platform='boss',prefer=
     store=manager.cases;db=getattr(manager,'db',None);cap=job_quota.cap_kw(db,platform)
     if job_quota.account_exhausted(store,day,platform=platform,db=db):return None
     usage=job_quota.usage_by_case(store,job_quota.counted_case_ids(cfg,day),day);limit=cfg['execution'].get('daily_new_limit',0)
-    cid=job_quota.pick_case(member['id'],limit,weights,usage,skip,day,**cap)
+    # 12-27：没发出首聊的批次也算轮到过一次，下一批先给别的岗位；只影响先后，各岗位份额不变。
+    cid=job_quota.pick_case(member['id'],limit,weights,usage,skip,day,empty=job_quota.empty_batches(store,weights,day),**cap)
     if cid is None:return None
     # 只有推荐页当天没人可联系的岗位让出额度；暂时不能开聊（放下、隔离、话术核验未到期等）的岗位还有份额时，不把它的额度给已用完份额的岗位。
     shares=job_quota.allocate(job_quota.task_target(member['id'],limit,day,**cap),weights)
