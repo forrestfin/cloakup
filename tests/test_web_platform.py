@@ -811,3 +811,16 @@ for(const [type,fn] of handlers)if(type==='submit')fn({preventDefault(){},target
 await new Promise(r=>setTimeout(r,0));const sent=calls.filter(([p])=>p==='/api/ops-report/settings');
 assert(sent.length===1&&JSON.stringify(sent[0][1])==='{"repo":"a/b","machine":"pc-2","enabled":true}','save request '+JSON.stringify(sent));
 ''')
+
+
+def test_validation_result_names_jobs_without_saved_facts_12_27():
+    run_js(r'''
+const out=missingFactsNote({missing_facts:['岗位甲<']});
+assert(out.includes('岗位甲&lt;')&&out.includes('首聊'),'note misses the job or the effect: '+out);
+state.definitions=[{id:'t',revision:1,config:{case_ids:['c']}}];const act=jobTodoActions({kind:'job_facts_missing',task_id:'t',case_id:'c'});
+assert(act.includes('data-job-focus="c"')&&act.includes('打开岗位与事实')&&!act.includes('重新验收'),'todo button: '+act);
+assert(jobTodoHint({kind:'job_facts_missing'}).includes('岗位与事实')&&jobTodoHint({kind:'job_not_validated'}).includes('重新验收'),'todo hint');
+assert(missingFactsNote({})===''&&missingFactsNote(null)==='','note shown without missing jobs');
+state.agent_workspace={releases:[],drafts:[],sessions:[],tests:[{id:'x',draft_id:'d',mode:'validate',status:'passed',draft_revision:1,signature:'s',summary:{passed:1,total:1},missing_facts:['岗位甲']}]};
+assert(taskScopedValidation({id:'t',revision:1},{id:'d',revision:1,signature:'s'},'facts').includes('岗位甲'),'validation card does not name the job');
+''', with_agents=True)

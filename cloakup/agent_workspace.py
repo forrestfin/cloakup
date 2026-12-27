@@ -467,7 +467,10 @@ async def simulate_bundle(bundle,fixtures,client,root,disclosure):
 
 
 def test_summary(r):
-    return {k:v for k,v in r.items() if k not in ('fixtures','result','bundle')}|{'summary':{'passed':sum(x.get('passed',False) for x in r.get('result',{}).get('outcomes',[])),'total':len(r.get('result',{}).get('outcomes',[]))}}
+    from .facts import facts_missing
+    # 12-27：没有脱敏岗位事实是允许的状态（issue #2），场景照样能通过，但这个岗位发不出首聊：验收结果里点名，不只写“全部通过”。
+    missing=[s['job'].get('label') or s['case_id'][:8] for s in (r.get('bundle') or {}).get('sources',[]) if facts_missing({'anonymous_job':s.get('anonymous_job'),'confirmed_facts':s.get('facts') or []})]
+    return {k:v for k,v in r.items() if k not in ('fixtures','result','bundle')}|{'summary':{'passed':sum(x.get('passed',False) for x in r.get('result',{}).get('outcomes',[])),'total':len(r.get('result',{}).get('outcomes',[]))}}|({'missing_facts':missing} if missing else {})
 
 def test_summaries(db):
     """12-12：隔离验收记录的摘要（不含场景、结果和配置包正文），给状态快照和岗位区用；按记录缓存，见 storage.Database.summaries。"""

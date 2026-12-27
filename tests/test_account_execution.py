@@ -56,7 +56,7 @@ async def test_browser_closed_while_idle_is_reported_before_any_page_work_12_04(
  from cloakup import autopilot as ap
  from cloakup.sourcing import SourcingError,classify
  a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
- case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
  synced=[]
  async def checkpoint(job):pass
  async def sync(manager,job,session,loaded):synced.append(loaded['id']);return 1
@@ -70,7 +70,7 @@ async def test_browser_closed_while_idle_is_reported_before_any_page_work_12_04(
 async def test_unseen_resume_offer_skips_outreach_until_inbox_returns(tmp_path,monkeypatch):
  from cloakup import autopilot as ap
  a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
- case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
  contacts=[];events=[]
  async def checkpoint(job):pass
  async def sync(manager,job,session,loaded):
@@ -88,7 +88,7 @@ async def test_unseen_resume_offer_skips_outreach_until_inbox_returns(tmp_path,m
 async def test_account_pass_prioritizes_all_inboxes_and_paused_job_is_read_only(tmp_path,monkeypatch):
  from cloakup import autopilot as ap
  a=AccountExecution(Database(tmp_path));a.set_task('task-one',['one'],'paused');a.set_task('task-two',['two'],'running')
- cases={cid:{'id':cid,'autonomy':{'enabled':True},'candidates':{}} for cid in ['one','two']}
+ cases={cid:{'id':cid,'anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True},'candidates':{}} for cid in ['one','two']}
  calls=[]
  async def checkpoint(job):pass
  async def sync(manager,job,session,case):calls.append((case['id'],job['params']['read_only']));return 1
@@ -139,7 +139,7 @@ def test_completed_goal_cannot_start_until_target_increased(tmp_path,monkeypatch
 async def test_continuous_task_remains_running_after_any_resume_count(tmp_path,monkeypatch):
  from cloakup import autopilot as ap
  a=AccountExecution(Database(tmp_path));a.set_task('continuous',['case'],'running')
- case={'id':'case','autonomy':{'enabled':True},'execution':{},'candidates':{'p':{'id':'p','resumes':['file']}}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True},'execution':{},'candidates':{'p':{'id':'p','resumes':['file']}}}
  async def checkpoint(*a):pass
  async def sync(*a):return 1
  class EndPass(Exception):pass
@@ -156,7 +156,7 @@ async def test_outreach_entry_failure_does_not_stop_the_inbox(tmp_path,monkeypat
  from cloakup import autopilot as ap
  from cloakup.sourcing import SourcingError
  a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
- case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
  events=[]
  async def checkpoint(job):pass
  async def sync(manager,job,session,loaded):return 1
@@ -209,7 +209,7 @@ async def test_lapsed_job_validation_is_reported_as_its_own_stage(tmp_path,monke
  class EndPass(Exception):pass
  async def sleep(seconds):raise EndPass
  monkeypatch.setattr(ap.asyncio,'sleep',sleep)
- manager=NS(account_execution=a,cases=NS(load=lambda cid:{'id':cid,'autonomy':{'enabled':True},'candidates':{}}),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),
+ manager=NS(account_execution=a,cases=NS(load=lambda cid:{'id':cid,'anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True},'candidates':{}}),definitions=NS(get=lambda tid:{'config':{'target_resumes':2}}),
             checkpoint=checkpoint,persist=lambda job:None,event=lambda *args:events.append(args[-1]))
  job={'params':{'new_contacts':True}}
  with pytest.raises(EndPass):await ap.run_account_executor(manager,job,object())
@@ -225,7 +225,7 @@ def _outreach_env(tmp_path,monkeypatch,tasks,rounds,outcome=lambda cid:'contacte
  for tid,members,limit in tasks:
   ids=[m['case_id'] for m in members];a.set_task(tid,ids,'running')
   defs[tid]={'id':tid,'config':{'members':members,'case_ids':ids,'execution':{'daily_new_limit':limit},'target_resumes':99,**({'schedule':schedule} if schedule else {})}}
-  for cid in ids:cases[cid]={'id':cid,'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+  for cid in ids:cases[cid]={'id':cid,'anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
  store=NS(load=lambda cid:cases[cid],list=lambda:list(cases.values()))
  clock=[start];synced=[];contacts=[];events=[];attempts=[];attempt_at=[]
  monkeypatch.setattr(ap,'time',NS(time=lambda:clock[0]))
@@ -373,7 +373,7 @@ async def test_liepin_claims_do_not_delay_or_use_up_boss_first_contacts(tmp_path
  from cloakup import autopilot as ap
  monkeypatch.setattr(ap,'jitter',lambda s,*a:s);start=_aligned('2026-11-27 09:00')
  env=_outreach_env(tmp_path,monkeypatch,[('t1',[_job('a')],20)],[3],start=start,step=10)
- env.cases['l']={'id':'l','platform':'liepin','autonomy':{'enabled':True},'execution':{},'candidates':{'p%d'%i:{'outbox':[{'intent':'first_contact','status':'sent','claimed_at':start}]} for i in range(8)}}
+ env.cases['l']={'id':'l','platform':'liepin','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True},'execution':{},'candidates':{'p%d'%i:{'outbox':[{'intent':'first_contact','status':'sent','claimed_at':start}]} for i in range(8)}}
  await env.run()
  assert env.contacts==['a'] and env.attempt_at[0]-start<900 and not any('本小时首聊已达上限' in e for e in env.events)
 
@@ -430,7 +430,7 @@ async def test_outreach_deferral_counter_tolerates_malformed_record(tmp_path,mon
  from cloakup.sourcing import SourcingError
  from cloakup.autonomy import day_key
  a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
- case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
  async def checkpoint(job):pass
  async def sync(manager,job,session,loaded):return 1
  async def contact(*args):raise SourcingError('未找到唯一的实际页面控件：推荐')
@@ -475,7 +475,7 @@ async def test_risk_notice_resume_day_keeps_inbox_and_replies_but_no_first_conta
  from cloakup import autopilot as ap
  a=AccountExecution(Database(tmp_path))
  now=time.time()-days_ago*86400;_risk_member(a,now-120,now-60)
- case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
  contacts=[];events=[];synced=[]
  async def checkpoint(job):pass
  async def sync(manager,job,session,loaded):synced.append(loaded['id']);return 1
@@ -529,7 +529,7 @@ async def test_first_cycle_after_an_auto_restart_is_read_only_and_the_next_is_no
  # 11-28 终审：自动重启后的第一轮只读：不回复、不做模型驱动的发送、不首聊，只允许同意接收候选人主动发起的简历；下一轮恢复正常。
  from cloakup import autopilot as ap
  a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running',actor='system',reason='auto_restart_after_error')
- case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
  contacts=[];synced=[];logs=[]
  class EndPass(Exception):pass
  async def checkpoint(job):pass
@@ -553,7 +553,7 @@ async def test_writable_inbox_runs_before_outreach_after_the_read_only_pass_12_1
  # 第一次可写收件在 14:15；列表里 8 条带未读数字的来信一直没人看。只读轮之后要先做一轮正常收件，之后才开首聊。
  from cloakup import autopilot as ap
  a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running',actor='system',reason='page_recovered')
- case={'id':'case','autonomy':{'enabled':True,'poll_seconds':1200},'execution':{'new_contacts':True},'candidates':{}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':1200},'execution':{'new_contacts':True},'candidates':{}}
  contacts=[];synced=[];clock=[1_800_000_000.0];events=[]
  class EndPass(Exception):pass
  async def checkpoint(job):pass
@@ -674,7 +674,7 @@ async def test_executor_waits_for_the_next_hour_once_navigations_are_used_up(tmp
  from cloakup import autopilot as ap,daily_report as dr
  a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
  for _ in range(6):a.spend_action('navigate')
- case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
  synced=[];events=[];loops=[0]
  class EndPass(Exception):pass
  async def checkpoint(job):
@@ -697,7 +697,7 @@ async def test_executor_does_no_page_work_while_the_budget_is_used_up(tmp_path,m
  from cloakup import autopilot as ap
  a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
  monkeypatch.setattr(a,'action_budget',lambda now=None:{'hour_used':40 if scope=='hour' else 10,'day_used':250 if scope=='day' else 10,'hour_limit':40,'day_limit':250,'exhausted':scope,'next_at':9e9})
- case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
  synced=[];events=[];loops=[0]
  class EndPass(Exception):pass
  async def checkpoint(job):
@@ -765,9 +765,9 @@ async def test_one_list_round_per_cycle_merges_every_jobs_reveal_targets(tmp_pat
  # 11-28 诊断：4 个岗位各扫一遍同一份列表。执行器每轮开始合并各岗位要滚出来的会话，开一轮共用的列表读取；本轮结束即作废。
  from cloakup import autopilot as ap, boss_chat
  a=AccountExecution(Database(tmp_path));a.set_task('task',['one','two','three'],'running')
- cases={'one':{'id':'one','autonomy':{'enabled':True},'candidates':{},'deferred_chat_ids':['31-0'],'deferred_chat_check_at':0},
-        'two':{'id':'two','autonomy':{'enabled':True},'candidates':{},'deferred_chat_ids':['32-0','31-0'],'deferred_chat_check_at':0},
-        'three':{'id':'three','autonomy':{'enabled':True},'candidates':{}}}
+ cases={'one':{'id':'one','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True},'candidates':{},'deferred_chat_ids':['31-0'],'deferred_chat_check_at':0},
+        'two':{'id':'two','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True},'candidates':{},'deferred_chat_ids':['32-0','31-0'],'deferred_chat_check_at':0},
+        'three':{'id':'three','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True},'candidates':{}}}
  seen=[]
  async def checkpoint(job):pass
  async def sync(manager,job,session,case):seen.append((case['id'],dict(boss_chat._chat_round(session))));return 1
@@ -830,7 +830,7 @@ async def test_executor_reads_the_inbox_list_about_every_twenty_minutes(tmp_path
  # 11-28 警告后降强度：配置仍是 120 秒的岗位，执行器两次读列表之间至少隔 1200 秒；中间各轮不读列表。
  from cloakup import autopilot as ap
  a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
- case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':False},'candidates':{}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':False},'candidates':{}}
  clock=[1_800_000_000.0];synced=[]
  class EndPass(Exception):pass
  async def checkpoint(job):
@@ -886,7 +886,7 @@ async def test_executor_does_nothing_on_the_page_while_resting(tmp_path,monkeypa
  monkeypatch.setattr(ap.time,'time',lambda:clock[0]);monkeypatch.setattr('cloakup.logbook.log',lambda category,**fields:logs.append((category,fields)))
  monkeypatch.setattr('cloakup.pacing.jitter',lambda seconds,sigma=0.3:seconds)
  a.db.put(ae.DUTY,ae.BOSS_ENV,{'id':ae.BOSS_ENV,'work_started_at':clock[0]-2990,'last_active_at':clock[0]-20,'rest_until':0})
- case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
  class EndPass(Exception):pass
  async def checkpoint(job):
   if clock[0]>_at('2026-11-27 10:00')+1000:raise EndPass
@@ -1030,7 +1030,7 @@ async def test_navigation_refusal_during_sync_is_a_wait_not_a_failed_recovery(tm
  a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
  clock=[_at('2026-11-27 10:05')];events=[];synced=[]
  monkeypatch.setattr(ap.time,'time',lambda:clock[0])
- case={'id':'case','job':{'label':'岗位'},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':False},'candidates':{}}
+ case={'id':'case','job':{'label':'岗位'},'anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':False},'candidates':{}}
  class EndPass(Exception):pass
  async def checkpoint(job):
   if clock[0]>_at('2026-11-27 10:05')+400:raise EndPass
@@ -1074,7 +1074,7 @@ async def test_pending_resume_offer_gets_two_quick_rereads_then_the_poll_floor(t
  # 新的申请（另一条会话）重新有 2 次。
  from cloakup import autopilot as ap
  a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
- case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':False},'candidates':{}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':False},'candidates':{}}
  start=1_800_000_000.0;clock=[start];synced=[];offers=['chat-1']
  class EndPass(Exception):pass
  async def checkpoint(job):
@@ -1103,7 +1103,7 @@ async def test_legacy_single_job_loop_waits_outside_the_ceiling_and_during_a_res
  from cloakup import autopilot as ap,task_policy as tp
  import cloakup.account_execution as ae
  a=AccountExecution(Database(tmp_path))
- case={'id':'case','autonomy':{'enabled':True},'candidates':{}};synced=[]
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True},'candidates':{}};synced=[]
  class Waited(Exception):pass
  async def sleep(seconds):raise Waited()
  async def sync(*args):synced.append(1);return 1
@@ -1145,7 +1145,7 @@ def _liepin_executor(tmp_path,monkeypatch,adapter,*,sync=None,new_contacts=True,
  a=AccountExecution(Database(tmp_path))
  if boss_member:a.set_task('boss-task',['b1'],'running')
  a.set_task('lp-task',['l1'],'running',env='liepin:default')
- cases={cid:{'id':cid,'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}} for cid in ('b1','l1')}
+ cases={cid:{'id':cid,'anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}} for cid in ('b1','l1')}
  calls=NS(sync=[],contact=[],errands=[],health=[],heal=[],recheck=[],events=[])
  async def checkpoint(job):pass
  async def default_sync(manager,job,session,case):
@@ -1225,7 +1225,7 @@ async def test_boss_executor_unchanged_inbox_pass_when_liepin_registered(tmp_pat
  # 同 test_account_pass_prioritizes_all_inboxes_and_paused_job_is_read_only：BOSS 收件照旧，可写、不强制只读；做代办和页面检查。
  from cloakup import autopilot as ap
  a=AccountExecution(Database(tmp_path));a.set_task('task-one',['one'],'paused');a.set_task('task-two',['two'],'running');a.set_task('lp-task',['l1'],'running',env='liepin:default')
- cases={cid:{'id':cid,'autonomy':{'enabled':True},'candidates':{}} for cid in ['one','two']}
+ cases={cid:{'id':cid,'anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True},'candidates':{}} for cid in ['one','two']}
  calls=[];seen=[]
  async def checkpoint(job):pass
  async def sync(manager,job,session,case):calls.append((case['id'],job['params']['read_only'],job['params'].get('inbound_resume_accept')));return 1
@@ -1354,7 +1354,7 @@ async def test_liepin_handoff_to_admin_ends_outreach_and_later_rounds_hold(tmp_p
  from cloakup import autopilot as ap
  w=_liepin_executor(tmp_path,monkeypatch,dataclasses.replace(liepin_adapter,outreach_enabled=True),boss_member=False)
  w.account.set_task('lp-task-2',['l2'],'running',env='liepin:default')
- for cid in ('l1','l2'):w.cases[cid]={'id':cid,'platform':'liepin','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ for cid in ('l1','l2'):w.cases[cid]={'id':cid,'platform':'liepin','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
  waits=[];monkeypatch.setattr(ap,'jitter',lambda seconds,sigma=0.3:waits.append(seconds) or seconds)
  async def contact(*args):w.calls.contact.append(args[-1]['id']);return 'handed_to_admin'
  monkeypatch.setattr(ap,'first_contact',contact)
@@ -1627,7 +1627,7 @@ async def test_outreach_opens_for_other_jobs_while_one_job_stays_in_verification
  # 另一个岗位做完只读轮和一轮正常收件后就开首聊，而且挑中的是它，不是卡住的那个。
  from cloakup import autopilot as ap
  a=AccountExecution(Database(tmp_path));a.set_task('task',['good','stuck'],'running',actor='system',reason='page_recovered')
- cases={cid:{'id':cid,'autonomy':{'enabled':True,'poll_seconds':1200},'execution':{'new_contacts':True},'candidates':{}} for cid in ('good','stuck')}
+ cases={cid:{'id':cid,'anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':1200},'execution':{'new_contacts':True},'candidates':{}} for cid in ('good','stuck')}
  contacted=[];synced=[];clock=[1_800_000_000.0]
  class EndPass(Exception):pass
  async def checkpoint(job):pass
@@ -1658,7 +1658,7 @@ async def test_waiting_executor_does_not_reload_every_job_each_second_12_11(tmp_
  from cloakup import autopilot as ap
  a=AccountExecution(Database(tmp_path));a.set_task('continuous',['case'],'running')
  monkeypatch.setattr(a,'duty_rest',lambda **kw:time.time()+600,raising=False)
- case={'id':'case','autonomy':{'enabled':True},'execution':{},'candidates':{'p':{'id':'p','resumes':['file']}}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True},'execution':{},'candidates':{'p':{'id':'p','resumes':['file']}}}
  reads=[];waits=[]
  async def checkpoint(*a):pass
  class EndPass(Exception):pass
@@ -1677,7 +1677,7 @@ async def test_quota_task_still_stops_at_its_resume_target_12_11(tmp_path,monkey
  # 按简历目标数停止的任务照旧每圈数一次，达到目标就结束任务。
  from cloakup import autopilot as ap
  a=AccountExecution(Database(tmp_path));a.set_task('quota',['case'],'running')
- case={'id':'case','autonomy':{'enabled':True},'execution':{},'candidates':{'p':{'id':'p','resumes':['file']}}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True},'execution':{},'candidates':{'p':{'id':'p','resumes':['file']}}}
  async def checkpoint(*a):pass
  class EndPass(Exception):pass
  async def sleep(*args):raise EndPass
@@ -1692,7 +1692,7 @@ async def test_owed_question_pointer_is_realigned_once_when_a_round_starts_12_11
  # 待答指针的兜底纠正移到每轮开工前做一次（还没持有任何岗位数据），不再每秒做。
  from cloakup import autopilot as ap, faq_answers as fa
  a=AccountExecution(Database(tmp_path));a.set_task('continuous',['case'],'running')
- case={'id':'case','autonomy':{'enabled':True},'execution':{},'candidates':{}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True},'execution':{},'candidates':{}}
  order=[]
  async def checkpoint(*a):pass
  async def sync(*a):order.append('sync');return 1
@@ -1714,7 +1714,7 @@ async def test_search_plan_model_failure_only_defers_first_contact_issue84_12_24
  from cloakup.job_quota import day_key
  from cloakup.screening import ScreeningUnavailable
  a=AccountExecution(Database(tmp_path));a.set_task('task',['case'],'running')
- case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
+ case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'execution':{'new_contacts':True},'candidates':{}}
  synced=[];tries=[];events=[];loops=[0]
  class EndPass(Exception):pass
  async def checkpoint(job):

@@ -1075,3 +1075,12 @@ async def test_validation_does_not_wait_for_another_tasks_release_12_12(setup,mo
     lock.release();await m.auto_release_flows[t['id']]
     assert calls['starts']==[(t['id'],'system','auto_release_after_code_change')] and lab.db.get('auto_release',t['id'])['result']=='published'
     assert lab.db.get('agent_release',t['id'])['revision']==before+1
+
+
+def test_validation_summary_names_jobs_without_saved_facts_12_27():
+    # 12-27 猎聘现场：两个岗位没有脱敏岗位事实，隔离验收仍显示“全部通过”，看不出首聊发不出去。
+    from cloakup.agent_workspace import test_summary as summary
+    source=lambda label,job:{'case_id':label,'job':{'label':label},'anonymous_job':job,'facts':[]}
+    record={'id':'x','status':'passed','result':{'outcomes':[{'passed':True}]},'bundle':{'sources':[source('岗位甲',None),source('岗位乙',{'role':'顾问','requirements':['沟通能力好']})]}}
+    assert summary(record)['missing_facts']==['岗位甲'] and summary(record)['summary']=={'passed':1,'total':1}
+    record['bundle']['sources'].pop(0);assert 'missing_facts' not in summary(record)

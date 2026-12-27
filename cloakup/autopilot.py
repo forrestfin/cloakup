@@ -1793,6 +1793,24 @@ def _plan_ready(manager,job,case):
     return False
 
 
+FACTS_MISSING='没有可用的脱敏岗位事实，首聊暂停'
+
+
+def _facts_ready(manager,job,case):
+    """岗位有没有可用的脱敏岗位事实。12-27 猎聘现场：两个岗位从没保存过，照样搜索、打开资料，到决策时才被挡下。
+    没有就不开批、把机会让给别的岗位；待办由 attention 按岗位状态生成（job_facts_missing），同一次缺失只提示一次。"""
+    from .facts import facts_missing
+    noted=job.setdefault('facts_missing_noted',[]);cid=case['id']
+    if not facts_missing(case):
+        if cid in noted:noted.remove(cid)
+        return True
+    if cid not in noted:
+        noted.append(cid)
+        log('state',type='job_facts_missing',case_id=cid,actor='executor',reason='no_job_facts')
+        manager.event(job,'step','岗位「'+((case.get('job') or {}).get('label') or cid[:8])+'」'+FACTS_MISSING+'：没有搜索、没有打开候选人资料，收件照常；已生成待办，保存并发布后系统自行继续')
+    return False
+
+
 def note_outreach_batch(manager,funnel,case_id,submitted,outcome,platform):
     """批次结束：把这一批在列表上的计数写一条岗位审计 outreach_batch 和一条 action 日志。没有计数器不写；写不进去只记日志，不影响批次。"""
     if not isinstance(funnel,dict):return
@@ -1982,6 +2000,7 @@ async def first_contact(manager,job,session,case,*,rehearsal=None):
     # 11-29 Fix round 2：执行器给的整批审阅额度已用完：在核对招呼语、进入推荐页之前就返回，不为一次必然空手的调用花整页跳转。
     if isinstance(job.get('outreach_review_budget'),int) and job['outreach_review_budget']<=0:return 'blocked'
     # 12-22 issue #75：没有有效的任务计划时 Harness 决策必然被挡下，先查再进找人页，不白搜索、不白打开资料；记下来由 attention 生成待办（plan_missing）。
+    if rehearsal is None and not _facts_ready(manager,job,case):return 'blocked'
     if rehearsal is None and not _plan_ready(manager,job,case):return 'blocked'
     # 11-28 第三批 D：招呼语凭证有效（12-09 起每个职位当天有效）、岗位和话术没变、上次写入已核实就复用，不再每批打开设置页；
     # 否则清掉旧凭证再重读。自动首聊不要求凭证（照写不拦），凭证在本批中途过期只影响记录里的核对时间。
@@ -2280,6 +2299,8 @@ def _rehearsal_blocker(manager,case,P,views_left):
     if (case.get('platform') or 'boss')!=P.platform or (case.get('platform_job') or {}).get('platform')!=P.platform:return '岗位不是本平台已绑定职位的岗位，演练不开批；请先在岗位页绑定职位'
     if not case.get('autonomy',{}).get('enabled'):return '岗位没有开启自动沟通，演练不开批（Harness 不做决定）；请先开启后再演练'
     if not (case.get('job_sourcing') or {}).get('must_haves'):return '岗位还没有生效的必须项，演练不开批；请在岗位页核对并保存必须项后再演练'
+    from .facts import facts_missing
+    if facts_missing(case):return '岗位还没有保存脱敏岗位事实，演练不开批；请在任务的“岗位与事实”里核对并保存后再演练'
     if not plan_context(manager,case['id']):return '岗位所在任务还没有生效的任务计划，演练不开批；请在规划端为任务发起规划并确认后再演练'
     if views_left is None or views_left<=0:return f'今天打开详情已到上限（每天最多 {job_quota.view_cap(getattr(manager,"db",None),P.platform)} 份，按岗位分），演练不开批；明天再演练'
     return None
@@ -3220,10 +3241,10 @@ def _outreach_ready(manager,job,cid,held,due,env='boss:default'):
     except FileNotFoundError:readiness={}
     if readiness and (readiness.get('next_check_at')==0 or readiness.get('task_revision')!=case.get('task_policy',{}).get('revision')):due.pop(cid,None)
     if due.get(cid,0)>time.time():return False
-    return bool(case.get('autonomy',{}).get('enabled')) and bool(case.get('execution',{}).get('new_contacts',True))
+    return bool(case.get('autonomy',{}).get('enabled')) and bool(case.get('execution',{}).get('new_contacts',True)) and _facts_ready(manager,job,case)
 
 
-def _pick_outreach_case(manager,member,ready,drained,day,platform='boss',prefer=None):
+def _pick_outreach_case(manager,member,ready,drained,day,platform='boss',prefer=None,yielding=None):
     """选该任务本轮开首聊批次的岗位：只在参与首聊（未撤下）的岗位中按当天额度与权重选；账号满 8（有级别的平台按当前级别，只数本平台）或任务达到当天目标时不选。
     没有每日总额设置的旧任务按成员顺序取第一个可开聊的岗位，额度由 first_contact 入口按岗位自己的上限复核。"""
     cfg=copy.deepcopy(manager.definitions.get(member['id'])['config'])
@@ -3241,7 +3262,9 @@ def _pick_outreach_case(manager,member,ready,drained,day,platform='boss',prefer=
     if cid is None:return None
     # 只有推荐页当天没人可联系的岗位让出额度；暂时不能开聊（放下、隔离、话术核验未到期等）的岗位还有份额时，不把它的额度给已用完份额的岗位。
     shares=job_quota.allocate(job_quota.task_target(member['id'],limit,day,**cap),weights)
-    if usage.get(cid,0)>=shares[cid] and any(usage.get(k,0)<shares[k] for k in waiting):return None
+    # 12-27：缺脱敏岗位事实的岗位（yielding，ready 查过之后才读）要等管理员处理，同样让出份额。
+    held=waiting-set(yielding() if yielding else ())
+    if usage.get(cid,0)>=shares[cid] and any(usage.get(k,0)<shares[k] for k in held):return None
     # 12-12：上一批的找人列表还开着、还有没看的卡片（prefer，猎聘）时先接着做那个岗位，省一次搜索；它能开聊、没让出额度、当天份额还没用完才行，各岗位份额不变。
     if prefer and prefer!=cid and prefer in weights and prefer not in skip and usage.get(prefer,0)<shares.get(prefer,0):return prefer
     return cid
@@ -3711,7 +3734,7 @@ async def run_account_executor(manager,job,session):
                 # 12-03 回复优先：另给下一轮收件留 OUTREACH_INBOX_RESERVE 次（一批首聊约用掉 25–30 次，留余量免得来信又排到下一个整点）。
                 if not _page_room(manager,env) or not _inbox_reserve_room(manager,env):continue
                 open_list_of=getattr(P.recommend,'continuable',None)
-                cid=_pick_outreach_case(manager,member,lambda c,open_ids=open_ids:c in open_ids and _outreach_ready(manager,job,c,held,due,env),drained,day,P.platform,
+                cid=_pick_outreach_case(manager,member,lambda c,open_ids=open_ids:c in open_ids and _outreach_ready(manager,job,c,held,due,env),drained,day,P.platform,yielding=lambda:job.get('facts_missing_noted') or [],
                                         prefer=open_list_of(session) if open_list_of else None)
                 if cid is None:continue
                 case=manager.cases.load(cid)

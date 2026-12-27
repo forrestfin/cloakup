@@ -46,6 +46,10 @@ def effective_job(case):
   job['requirements']=list(dict.fromkeys(values))
  return job
 
+def facts_missing(case):
+ """12-27 猎聘现场：岗位没有可用的脱敏岗位事实（从没保存过，或 JD 更新后被清空）。首聊决定和要模型决定的来信回复都会被 autonomy.local_brief 挡下。"""
+ return not (effective_job(case) or {}).get('requirements')
+
 # 11-25 FDE交付工程师：绑定后脱敏岗位事实为空，加入任务失败。由本地按 JD 与寻访计划拼一版草稿（不再调用模型），
 # 只填进表单供管理员核对；保存才算确认。只用通用句式与平台字段，不写死任何岗位或行业的词。
 MONEY=re.compile(r'\d+(?:\.\d+)?\s*(?:[kKwW千万元]|/月|/年)')

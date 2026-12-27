@@ -65,7 +65,7 @@ def local_brief(case, candidate):
     job_facts=effective_job(case)
     reviewed = copy.deepcopy(candidate.get('disclosure', {}).get('brief'))
     if case.get('config_revision') and not case.get('anonymous_job'):
-        raise SourcingError('JD 已更新，请先更新脱敏岗位事实库')
+        raise SourcingError('岗位还没有保存脱敏岗位事实（从未保存，或 JD 更新后被清空），请先核对并保存')
     if reviewed:
         if job_facts:reviewed['job']=job_facts
         checked_brief(reviewed)

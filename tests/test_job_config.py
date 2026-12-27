@@ -41,7 +41,7 @@ def test_save_config_keeps_must_haves(data):
 def test_new_jd_cannot_reuse_old_anonymous_model_facts(data):
  s,c=data;b=body(c);b['config']['jd']='新JD';save_config(s,c,b)
  assert c['anonymous_job'] is None
- with pytest.raises(SourcingError):local_brief(c,c['candidates']['p1'])
+ with pytest.raises(SourcingError,match="还没有保存脱敏岗位事实"):local_brief(c,c["candidates"]["p1"])
 
 def test_invalid_edit_or_inflight_send_does_not_partially_save(data):
  s,c=data;old=copy.deepcopy(c);b=body(c);b['config']['execution']['daily_new_limit']=200

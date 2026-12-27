@@ -1153,3 +1153,36 @@ def test_question_waiting_for_the_admin_is_not_reopened_against_the_current_unde
     person['conversation_semantics']['answer']['action'] = 'defer'
     case['faq'][0]['answer'] = '底薪加提成，按月结算'  # 管理员补了答案：理解过期
     assert ap.can_revisit_question(case, person)
+
+
+def _ready_manager(case, db):
+    events = []
+    m = NS(db=db, cases=NS(load=lambda cid: case), account_execution=NS(can_send=lambda cid, **_: True, db=db), persist=lambda job: None, event=lambda job, kind, message: events.append(message))
+    return m, events
+
+
+def test_job_without_saved_facts_is_not_picked_for_outreach_12_27():
+    # 12-27 猎聘现场：两个岗位从建任务起就没保存脱敏岗位事实，照样搜索、打开 2 份资料，到最后一步才被挡下，没有待办。
+    case = {'id': 'a', 'job': {'label': '岗位甲'}, 'candidates': {}, 'autonomy': {'enabled': True}, 'execution': {'new_contacts': True}, 'config_revision': 7, 'anonymous_job': None, 'confirmed_facts': []}
+    m, events = _ready_manager(case, FakeDb());job = {}
+    for _ in range(3):assert ap._outreach_ready(m, job, 'a', set(), {}) is False
+    assert len(events) == 1 and ap.FACTS_MISSING in events[0] and '岗位甲' in events[0]  # 同一次缺失只提示一次
+    case.update(anonymous_job={'role': '顾问', 'requirements': ['沟通能力好']})
+    assert ap._outreach_ready(m, job, 'a', set(), {}) is True
+    case['anonymous_job'] = None                      # 补上之后又被清空（JD 更新）：再提示一次
+    assert ap._outreach_ready(m, job, 'a', set(), {}) is False and len(events) == 2
+
+
+def test_job_without_saved_facts_gives_its_share_to_the_other_jobs_12_27():
+    # 12-27 复核：缺事实要等管理员处理，不像隔离、话术核验那样很快解除；还留着它的份额，别的岗位当天只能用到自己那一份。
+    day = day_key();facts = {'role': '顾问', 'requirements': ['沟通能力好']}
+    on = {'platform': 'liepin', 'job': {'label': '岗位'}, 'autonomy': {'enabled': True}, 'execution': {}, 'config_revision': 7}
+    a = _case('a', 0, **on, anonymous_job=None);b = _case('b', 2, **on, anonymous_job=facts)  # 第 1 级每天 5 次
+    b['candidates']['p']['outbox'] *= 2                                                      # b 已 4 次，超过自己的份额
+    m = _manager(FakeDb(), [a, b]);member = {'id': 't', 'case_ids': ['a', 'b']}
+    m.cases.load = lambda cid: {'a': a, 'b': b}[cid];m.account_execution = NS(can_send=lambda cid, **_: True, db=m.db);m.persist = lambda job: None;m.event = lambda *_: None
+    job = {};ready = lambda cid: ap._outreach_ready(m, job, cid, set(), {}, 'liepin:default')
+    pick = lambda: ap._pick_outreach_case(m, member, ready, [], day, 'liepin', yielding=lambda: job.get('facts_missing_noted') or [])
+    assert pick() == 'b'
+    a['anonymous_job'] = facts;assert pick() == 'a'                                          # 补上之后照常按份额
+    a['autonomy']['enabled'] = False;assert pick() is None                                   # 暂时不能开聊的岗位仍留着份额
