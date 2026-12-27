@@ -2,6 +2,7 @@
 只用标准库。每次都从最近 90 天的日报重新算，不做累加，所以重跑、补交、覆盖上传的结果都一样。
 安装见 ops/README.md；设计见 docs/superpowers/specs/2026-12-26-ops-report-loop-design.md。"""
 import json
+import math
 import os
 import re
 import sys
@@ -41,23 +42,59 @@ def _time(text) -> datetime:return datetime.fromisoformat(str(text).replace('Z',
 def _day(text) -> date:return date.fromisoformat(text)
 
 
+def _number(value):
+    """兼容旧版数字字符串，但不能把 JSON 布尔值当成 0 或 1。"""
+    if type(value) not in (int, float, str):
+        raise ValueError('数值类型不对')
+    num = float(value)
+    if not math.isfinite(num) or num < 0:
+        raise ValueError('数值超出范围')
+    return num
+
+
+def _timestamp(value):
+    num = _number(value)
+    # 有限数也可能无法转换为上海本地日期。读入时验证，避免在漏报计算中中断整轮。
+    datetime.fromtimestamp(num, SHANGHAI)
+    return num
+
+
 def _valid(r, path):
     assert isinstance(r, dict) and r['schema'] == SCHEMA, '版本不认识'
     assert (r['machine'], f"{r['day']}-{r['platform']}") == (path.parent.name, path.stem) and r['platform'] in PLATFORMS, '内容与文件名不一致'
-    _day(r['day']);float(r['generated_at']);float(r['metrics'].get('page_actions') or 0)
-    assert all(isinstance(c, str) for c in r['code']['recent']) and all(isinstance(p['key'], str) and p['priority'] in ('top', 'normal') and isinstance(p['count'], int) for p in r['problems']), '字段不对'
+    _day(r['day'])
+    r['generated_at'] = _timestamp(r['generated_at'])
+    metrics = r['metrics']
+    if metrics.get('page_actions') is not None:
+        metrics['page_actions'] = _number(metrics['page_actions'])
+    if not isinstance(r['code']['recent'], list) or not all(isinstance(c, str) for c in r['code']['recent']):
+        raise ValueError('版本列表不对')
+    if not isinstance(r['problems'], list):
+        raise ValueError('问题列表不对')
+    for problem in r['problems']:
+        assert isinstance(problem['key'], str) and problem['priority'] in ('top', 'normal'), '字段不对'
+        if type(problem['count']) is not int or problem['count'] < 0:
+            raise ValueError('问题计数不对')
 
 
 def load(root: Path):
     """读全部日报和机器登记。坏掉或版本不认识的只跳过那一份，并说明是哪一份。"""
     reports, machines, skipped = [], {}, []
     for path in sorted((root / 'reports').glob('*/*.json')):
-        try:r = json.loads(path.read_text(encoding='utf-8'));_valid(r, path);reports.append(r)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, AssertionError) as exc:skipped.append(f'{path.relative_to(root)}：{type(exc).__name__}')
+        try:
+            r = json.loads(path.read_text(encoding='utf-8'))
+            _valid(r, path)
+            reports.append(r)
+        except (OSError, ValueError, OverflowError, RecursionError, KeyError, TypeError, AttributeError, AssertionError) as exc:
+            skipped.append(f'{path.relative_to(root)}：{type(exc).__name__}')
     for path in sorted((root / 'machines').glob('*.json')):
         try:
-            m = json.loads(path.read_text(encoding='utf-8'));assert m['machine'] == path.stem and isinstance(m['platforms'], dict);float(m['updated_at']);machines[path.stem] = m
-        except (OSError, ValueError, KeyError, TypeError, AssertionError) as exc:skipped.append(f'{path.relative_to(root)}：{type(exc).__name__}')
+            m = json.loads(path.read_text(encoding='utf-8'))
+            assert m['machine'] == path.stem and isinstance(m['platforms'], dict)
+            m['updated_at'] = _timestamp(m['updated_at'])
+            machines[path.stem] = m
+        except (OSError, ValueError, OverflowError, RecursionError, KeyError, TypeError, AssertionError) as exc:
+            skipped.append(f'{path.relative_to(root)}：{type(exc).__name__}')
     return reports, machines, skipped
 
 
