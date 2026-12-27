@@ -11,6 +11,7 @@ import html
 import json
 import re
 import statistics
+import threading
 import time
 from collections import Counter
 from datetime import date, datetime, timedelta
@@ -20,6 +21,8 @@ KIND = 'platform_report'
 SETTINGS = 'platform_report_settings'
 VERSION = 2  # 12-26：日报入库要用的固定代号、风险次数、暂停分类和待办类型
 PLATFORMS = ('boss', 'liepin')
+# Protect the checkpoint across the scheduler and workbench threads in one process.
+_DELIVERY_LOCKS = {name: threading.Lock() for name in PLATFORMS}
 LABELS = {'boss': 'BOSS', 'liepin': '猎聘'}
 READY_AT = (20, 30)
 BACKFILL_DAYS = 3
@@ -473,14 +476,15 @@ def _write(root, report):
 
 def generate(manager, day: date, platform: str, *, now=None):
     report = build(manager.db, manager.cases.list(), manager.root, day, platform, now=now)
-    try:prior = manager.db.get(KIND, report['id'])
-    except FileNotFoundError:prior = {}
-    report['delivery'] = prior.get('delivery')
-    # 12-26 日报上传：记下当天跑的代码。之后重算、补传都沿用；事后才生成、不知道当天代码的就写不知道，免得没跑过修复的日子被算成验证过。
-    from .ops_report import CODE_ROOT, code_version
-    today = datetime.fromtimestamp(report['generated_at'], _tz()).date()
-    report['code'] = prior['code'] if prior.get('code') and (prior.get('complete') or day < today) else code_version(CODE_ROOT) if day == today else {'commit': None, 'recent': []}
-    manager.db.put(KIND, report['id'], report);_write(manager.root, report)
+    with _DELIVERY_LOCKS[platform]:
+        try:prior = manager.db.get(KIND, report['id'])
+        except FileNotFoundError:prior = {}
+        report['delivery'] = prior.get('delivery')
+        # 12-26 日报上传：记下当天跑的代码。之后重算、补传都沿用；事后才生成、不知道当天代码的就写不知道，免得没跑过修复的日子被算成验证过。
+        from .ops_report import CODE_ROOT, code_version
+        today = datetime.fromtimestamp(report['generated_at'], _tz()).date()
+        report['code'] = prior['code'] if prior.get('code') and (prior.get('complete') or day < today) else code_version(CODE_ROOT) if day == today else {'commit': None, 'recent': []}
+        manager.db.put(KIND, report['id'], report);_write(manager.root, report)
     return report
 
 
@@ -499,27 +503,85 @@ def summary_text(report):
             f"首聊 {f['totals'].get('first_contacts', 0)}，回复 {f['totals'].get('messages_sent', 0)}，收到简历 {f['totals'].get('resumes_archived', 0)}，回执不明 {f['totals'].get('delivery_unknown') or 0}\n完整报告见附件。")
 
 
-def deliver(manager, report, *, client=None, now=None):
-    """用飞书应用按邮箱给收件人发一条摘要消息和完整报告附件（HTML）。同一份报告稳定 uuid，不重复发。返回更新后的发送记录。"""
+def deliver(manager, report, *, client=None, now=None, manual=False, verified=False):
+    """人工发送也在锁内复核状态；结果不明须核对回执后显式确认。"""
+    requested = report.get('delivery')
+    with _DELIVERY_LOCKS[report['platform']]:
+        try:
+            report = manager.db.get(KIND, report['id'])
+        except FileNotFoundError:
+            pass
+        if manual and requested != report.get('delivery'):
+            raise ValueError('投递状态已变化，请刷新并核对回执')
+        return _deliver(manager, report, client=client, now=now, manual=manual, verified=verified)
+
+
+def _deliver(manager, report, *, client, now, manual, verified):
     import hashlib
     from .task_notifications import DeliveryError, FeishuClient
     now = time.time() if now is None else now;cfg = settings(manager.db)
+    ident = report['id']
+
+    def save(progress):
+        try:
+            fresh = manager.db.get(KIND, ident)
+        except FileNotFoundError:
+            fresh = None
+        manager.db.put(KIND, ident, {**(fresh or report), 'delivery': dict(progress)})
+
+    def before_send(part):
+        # A crash after the external write may lose the acknowledgement.
+        # Leave an actionable failure rather than automatically replaying it.
+        save({**record, 'status': 'failed', 'uncertain_part': part,
+              'error': '发送结果未确认，请人工核对飞书回执'})
+
     prior = report.get('delivery') or {}
-    record = {'status': 'pending', 'attempts': prior.get('attempts', 0) + 1, 'recipient': cfg['recipient'], 'at': now}
+    if not cfg['recipient']:
+        raise ValueError('请先设置收件邮箱')
+    legacy = bool(prior) and prior.get('delivery_version') != 2
+    changed = bool(prior) and prior.get('recipient') != cfg['recipient']
+    if manual:
+        if (legacy or changed or prior.get('uncertain_part') or prior.get('status') == 'sent') and verified is not True:
+            raise ValueError('请核对收件人与飞书回执，确认需要重发后提交 verified=true')
+        if prior.get('status') == 'sent' or changed:
+            prior = {}
+    else:
+        if prior.get('status') in ('sent', 'failed'):
+            return prior
+        # Legacy retries may have sent the text with an older UUID before failing.
+        if legacy or changed or prior.get('uncertain_part'):
+            stopped = {**prior, 'status': 'failed', 'next_at': None,
+                       'error': '旧版投递状态、收件人变更或回执未确认，请人工核对后重新发送'}
+            save(stopped)
+            return stopped
+        if (prior.get('next_at') or 0) > now:
+            return prior
+    attempts = 1 if manual else prior.get('attempts', 0) + 1
+    record = {'delivery_version': 2, 'status': 'pending', 'attempts': attempts, 'recipient': cfg['recipient'], 'at': now}
+    if prior.get('recipient') == cfg['recipient'] and prior.get('text_id'):
+        record['text_id'] = prior['text_id']
     try:
         client = client or getattr(manager, '_report_client', None) or FeishuClient();manager._report_client = client
-        stable = lambda part: hashlib.sha256((report['id'] + ':' + part).encode()).hexdigest()[:32]
+        def stable(part):
+            return hashlib.sha256(f"{report['id']}:{cfg['recipient']}:{part}".encode()).hexdigest()[:32]
         key = client.upload({'extension': 'html', 'filename': f"{report['label']}平台日报-{report['day']}.html"}, report['html'].encode('utf-8'))
-        first = client.send(cfg['recipient'], 'email', 'text', {'text': summary_text(report)}, stable('text'))
+        first = record.get('text_id')
+        if not first:
+            before_send('text')
+            first = client.send(cfg['recipient'], 'email', 'text', {'text': summary_text(report)}, stable('text'))
+        record['text_id'] = first
+        before_send('file')
         second = client.send(cfg['recipient'], 'email', 'file', {'file_key': key}, stable('file'))
         record.update(status='sent', message_ids=[first, second])
     except DeliveryError as exc:
-        final = record['attempts'] > len(SEND_RETRY_SECONDS)
-        record.update(status='failed' if final else 'retrying', error=str(exc)[:200],
+        if exc.ambiguous:
+            record['uncertain_part'] = 'file' if record.get('text_id') else 'text'
+        final = exc.ambiguous or exc.rejected or not exc.retryable or record['attempts'] > len(SEND_RETRY_SECONDS)
+        record.update(status='failed' if final else 'retrying', error='发送结果未确认，请人工核对飞书回执' if exc.ambiguous else '飞书投递失败，请检查接收人和应用权限',
                       next_at=None if final else now + SEND_RETRY_SECONDS[record['attempts'] - 1])
+    save(record)
     from .logbook import log
     log('state', type='platform_report', step='delivery', report_id=report['id'], status=record['status'], attempts=record['attempts'], actor='system', reason=record.get('error') or 'sent')
-    fresh = manager.db.get(KIND, report['id']);fresh['delivery'] = record;manager.db.put(KIND, report['id'], fresh)
     return record
 
 
@@ -536,7 +598,8 @@ def ensure(manager, *, now=None, client=None):
             if not prior or not prior.get('complete') or partial or prior.get('version') != VERSION:prior = generate(manager, day, platform, now=now);done.append(ident)
             delivery = prior.get('delivery') or {}
             if cfg['enabled'] and cfg['recipient'] and day.isoformat() >= (cfg.get('since') or '') and delivery.get('status') != 'sent' and delivery.get('status') != 'failed' and (delivery.get('next_at') or 0) <= now:
-                deliver(manager, prior, client=client, now=now);done.append(ident + ':sent')
+                result = deliver(manager, prior, client=client, now=now)
+                if result['status'] == 'sent':done.append(ident + ':sent')
     return done
 
 

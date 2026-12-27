@@ -3271,8 +3271,7 @@ def make_server(manager: Workbench, port: int = 8765):
                     report=pr_generate(manager,_date.fromisoformat(day),platform)
                     if verb=='send':
                         if not pr_settings(manager.db)['recipient']:raise ValueError('请先设置收件邮箱')
-                        report['delivery']=None;manager.db.put('platform_report',report['id'],report)
-                        result={'delivery':deliver(manager,report)}
+                        result={'delivery':deliver(manager,report,manual=True,verified=body.get('verified') is True)}
                     else:result={'id':report['id'],'level':report['behaviour']['level']}
                 elif self.path=='/api/platform-probe':
                     # 11-30 猎聘外联演练 Task 1：只读采集管理员手动打开的猎聘页面结构；任务或执行器在运行、浏览器没开时 409。
