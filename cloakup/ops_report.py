@@ -84,7 +84,11 @@ def _problems(report, machine, state, whole_day):
 
 def _compared(metrics, history):
     days = [r['behaviour']['metrics'] for r in history if (r['behaviour']['metrics'].get('page_actions') or 0) >= RUN_DAY_ACTIONS][:7]
-    return {k: {'today': metrics.get(k), 'median7': statistics.median([d.get(k) or 0 for d in days]) if len(days) >= 3 else None} for k in COMPARED}
+    out = {}
+    for k in COMPARED:
+        vals = [d[k] for d in days if k in d and d[k] is not None]
+        out[k] = {'today': metrics.get(k), 'median7': statistics.median(vals) if len(vals) >= 3 else None}
+    return out
 
 
 def payload(report, *, machine, state, version, history, late=False, whole_day=True) -> dict:
