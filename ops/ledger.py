@@ -63,6 +63,18 @@ def load(root: Path):
 
 def _commands(issue, pattern):
     """可信的人（仓库所有者、成员、协作者）在评论里单独一行写的命令：[(参数, 时间)]。"""
+    raw = issue.get('comments')
+    kept = []
+    for c in raw if isinstance(raw, list) else []:
+        if not isinstance(c, dict) or not isinstance(c.get('body'), str):
+            continue
+        try:
+            if _time(c['created_at']).utcoffset() is None:
+                continue
+        except Exception:
+            continue
+        kept.append(c)
+    issue = {**issue, 'comments': kept}
     return [(m, _time(c['created_at'])) for c in issue.get('comments') or [] if c.get('author_association') in TRUSTED for m in re.findall(pattern, c.get('body') or '', re.M)]
 
 
