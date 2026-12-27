@@ -141,8 +141,10 @@ def title(key: str) -> str:
 
 def body(problem: dict, key: str) -> str:
     p = problem
+    counts = [n or 0 for n in p['last14'].values()]
+    days, total, peak = sum(1 for n in counts if n > 0), sum(counts), max(counts, default=0)
     return '\n'.join([f'<!-- cloakup-problem: {key} -->', f"**首次** {p['first_day']}　**最近** {p['last_day']}　**出现** {p['days']} 天、共 {p['total']} 次", '', f"- 机器：{'、'.join(p['machines'])}", f"- 出现时的代码：{'、'.join(p['commits']) or '—'}",
-                      f"- 建议：{ADVICE.get(key.split(':')[0], '')}", '', '| 日期 | 次数 |', '| --- | --- |', *[f'| {d} | {n or "·"} |' for d, n in p['last14'].items()], '',
+                      f"- 建议：{ADVICE.get(key.split(':')[0], '')}", '', f'近 14 天：发生 {days} 天，共 {total} 次，单日峰值 {peak} 次', '| 日期 | 次数 |', '| --- | --- |', *[f'| {d} | {n or "·"} |' for d, n in p['last14'].items()], '',
                       '修好后评论 `/fixed 提交号`（单独一行），代码上线并连续 3 个运行日没再出现就自动关单。以上内容由脚本每晚重写，请把说明写在评论里。', ''])
 
 
