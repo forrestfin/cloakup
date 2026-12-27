@@ -190,6 +190,10 @@ def _missing(reports, machines, day, out_of_use):
     return found
 
 
+def _machine_count(names):
+    return len({name.strip() for name in names if isinstance(name, str) and name.strip()})
+
+
 def problems(reports, machines, day: date, retired: set[str]) -> dict[str, dict]:
     seen = _missing(reports, machines, day, retired)
     for r in _window(reports, day):
@@ -198,6 +202,7 @@ def problems(reports, machines, day: date, retired: set[str]) -> dict[str, dict]
     for key, rows in seen.items():
         last = max(r[0] for r in rows)
         out[key] = {'priority': 'top' if any(r[0] == last and r[2] == 'top' for r in rows) else 'normal', 'first_day': min(r[0] for r in rows), 'last_day': last, 'days': len({r[0] for r in rows}), 'total': sum(r[1] for r in rows),
+                    'machine_count14': _machine_count(r[3] for r in rows if r[0] in window and r[1] > 0),
                     'machines': sorted({r[3] for r in rows}), 'commits': list(dict.fromkeys(r[4] for r in sorted(rows, reverse=True, key=lambda r: r[0]) if r[4]))[:5], 'last14': {w: sum(r[1] for r in rows if r[0] == w) for w in window}}
     return out
 
@@ -251,10 +256,28 @@ def title(key: str) -> str:
 
 def body(problem: dict, key: str) -> str:
     p = problem
+    machines = [name for name in (p['machines'] or []) if isinstance(name, str)]
+    machine_count = _machine_count(machines)
+    hits = []
+    previous = None
+    current = longest = 0
+    for stamp, count in sorted(p['last14'].items()):
+        day = _day(stamp)
+        if count and count > 0:
+            hits.append(count)
+            current = current + 1 if previous and (day - previous).days == 1 else 1
+            longest = max(longest, current)
+        else:
+            current = 0
+        previous = day
+    summary = (f'近{WINDOW}天：出现 {len(hits)} 天，共 {sum(hits)} 次，单日峰值 {max(hits, default=0)} 次，'
+               f'截至末日连续 {current} 天，最长连续 {longest} 天')
+    if p.get('machine_count14') is not None:
+        summary += f"，涉及 {p['machine_count14']} 台机器"
     guidance = ('请在补交成功且拦截解除后人工关单，未解除时会重新打开。' if key.startswith('blocked:')
                 else '修好后评论 `/fixed 提交号`（单独一行），代码上线并连续 3 个运行日没再出现就自动关单。')
-    return '\n'.join([f'<!-- cloakup-problem: {key} -->', f"**首次** {p['first_day']}　**最近** {p['last_day']}　**出现** {p['days']} 天、共 {p['total']} 次", '', f"- 机器：{'、'.join(p['machines'])}", f"- 出现时的代码：{'、'.join(p['commits']) or '—'}",
-                      f"- 建议：{ADVICE.get(key.split(':')[0], '')}", '', '| 日期 | 次数 |', '| --- | --- |', *[f'| {d} | {n or "·"} |' for d, n in p['last14'].items()], '',
+    return '\n'.join([f'<!-- cloakup-problem: {key} -->', f"**首次** {p['first_day']}　**最近** {p['last_day']}　**出现** {p['days']} 天、共 {p['total']} 次", '', f'- 涉及机器：{machine_count} 台', f"- 机器：{'、'.join(machines)}", f"- 出现时的代码：{'、'.join(p['commits']) or '—'}",
+                      f"- 建议：{ADVICE.get(key.split(':')[0], '')}", '', summary, '', '| 日期 | 次数 |', '| --- | --- |', *[f'| {d} | {n or "·"} |' for d, n in p['last14'].items()], '',
                       guidance + '以上内容由脚本每晚重写，请把说明写在评论里。', ''])
 
 
