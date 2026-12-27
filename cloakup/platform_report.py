@@ -13,6 +13,7 @@ import re
 import statistics
 import threading
 import time
+from fractions import Fraction
 from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -184,10 +185,23 @@ def handovers_section(states, platform, db=None):
 def model_section(models):
     calls = [m for m in models if m.get('type') == 'harness_call']
     failed = [m for m in calls if m.get('finish_reason') == 'failed']
-    slow = [m.get('elapsed_ms') or 0 for m in calls]
+    elapsed = []
+    for call in calls:
+        ms = call.get('elapsed_ms')
+        if type(ms) in (int, float) and 0 <= ms < float('inf'):
+            elapsed.append(Fraction(ms))
     return {'calls': len(calls), 'failed': len(failed), 'timeouts': sum(1 for m in failed if 'Timeout' in str(m.get('error'))),
-            'max_seconds': round(max(slow) / 1000) if slow else 0,
-            'median_seconds': round(statistics.median(slow) / 1000) if slow else 0}
+            'latency_samples': len(elapsed), 'slow_calls': sum(ms >= 30_000 for ms in elapsed),
+            'total_seconds': round(sum(elapsed) / 1000) if elapsed else 0,
+            'max_seconds': round(max(elapsed) / 1000) if elapsed else 0,
+            'median_seconds': round(statistics.median(elapsed) / 1000) if elapsed else 0}
+
+
+def latency_text(model, key, unit):
+    value = model.get(key)
+    if model.get('latency_samples') == 0 or type(value) is not int or value < 0:
+        return '未采集'
+    return f'{value} {unit}'
 
 
 def validations_section(db, platform, attr, start, end):
@@ -384,7 +398,7 @@ def render_markdown(r):
     L += ['### 账号交接', ''] + [_handover_line(h) for h in r['handovers']] if r.get('handovers') else []
     L += ['### 异常信号', ''] + ([f"- {s['name']}：{s['count']} 次" for s in r['signals']] or ['- 无'])
     mo = r['model']
-    L += ['', f"### 模型网关（两个平台共用）：调用 {mo['calls']}，失败 {mo['failed']}（超时 {mo['timeouts']}），耗时中位 {mo['median_seconds']} 秒、最长 {mo['max_seconds']} 秒", '']
+    L += ['', f"### 模型网关（两个平台共用）：调用 {mo['calls']}，失败 {mo['failed']}（超时 {mo['timeouts']}），耗时中位 {latency_text(mo, 'median_seconds', '秒')}、最长 {latency_text(mo, 'max_seconds', '秒')}，累计耗时 {latency_text(mo, 'total_seconds', '秒')}，慢调用（≥30秒） {latency_text(mo, 'slow_calls', '次')}", '']
     L += ['### 隔离验收', ''] + ([f"- {_clock(v['at'], _tz())} {v['status']}：{v['scenarios'] - v['failed']}/{v['scenarios']} 通过" + (f"（失败原因：{'、'.join(f'{k} {n}' for k, n in v['causes'].items())}）" if v['failed'] else '') for v in r['validations']] or ['- 当天没有验收'])
     L += ['', '## 二、业务漏斗', '',
           f"- 岗位：{'、'.join(j for j in f['jobs'] if j) or '—'}",
