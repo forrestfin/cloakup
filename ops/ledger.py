@@ -141,7 +141,9 @@ def title(key: str) -> str:
 
 def body(problem: dict, key: str) -> str:
     p = problem
-    return '\n'.join([f'<!-- cloakup-problem: {key} -->', f"**首次** {p['first_day']}　**最近** {p['last_day']}　**出现** {p['days']} 天、共 {p['total']} 次", '', f"- 机器：{'、'.join(p['machines'])}", f"- 出现时的代码：{'、'.join(p['commits']) or '—'}",
+    machines = [m for m in p['machines'] if isinstance(m, str)]
+    machine_count = len({m for m in machines if m})
+    return '\n'.join([f'<!-- cloakup-problem: {key} -->', f"**首次** {p['first_day']}　**最近** {p['last_day']}　**出现** {p['days']} 天、共 {p['total']} 次", '', f'- 涉及机器：{machine_count} 台', f"- 机器：{'、'.join(machines)}", f"- 出现时的代码：{'、'.join(p['commits']) or '—'}",
                       f"- 建议：{ADVICE.get(key.split(':')[0], '')}", '', '| 日期 | 次数 |', '| --- | --- |', *[f'| {d} | {n or "·"} |' for d, n in p['last14'].items()], '',
                       '修好后评论 `/fixed 提交号`（单独一行），代码上线并连续 3 个运行日没再出现就自动关单。以上内容由脚本每晚重写，请把说明写在评论里。', ''])
 
