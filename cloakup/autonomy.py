@@ -64,11 +64,16 @@ def local_brief(case, candidate):
     from .facts import effective_job
     job_facts=effective_job(case)
     reviewed = copy.deepcopy(candidate.get('disclosure', {}).get('brief'))
-    if case.get('config_revision') and not case.get('anonymous_job'):
-        raise SourcingError('JD 已更新，请先更新脱敏岗位事实库')
+    # 已发布快照可能没有配置版本号。只有从未配置岗位事实的老记录能沿用人工复核的摘要。
+    configured = case.get('config_revision') or case.get('agent_release_id') or 'confirmed_facts' in case or 'anonymous_job' in case
+    if configured and not (job_facts or {}).get('requirements'):
+        raise SourcingError('岗位还没有保存脱敏岗位事实（从未保存，或 JD 更新后被清空），请先核对并保存')
     if reviewed:
         if job_facts:reviewed['job']=job_facts
         checked_brief(reviewed)
+        requirements=reviewed['job']['requirements']
+        if not requirements or any(not value.strip() for value in requirements):
+            raise SourcingError('缺少已脱敏岗位事实库，未调用模型')
         return reviewed
     # Only a finite vocabulary and validated numeric experience are extracted.
     # Regex replacement of arbitrary free text is NOT considered anonymization.

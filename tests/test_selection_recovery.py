@@ -19,7 +19,7 @@ async def test_bounded_recovery_then_resume_or_pause_only_affected_task(tmp_path
     db=Database(tmp_path); account=AccountExecution(db)
     account.set_task('task',['case'],'running')
     account.set_task('other-task',['other-case'],'running')
-    cases={cid:{'id':cid,'job':{'label':cid},'autonomy':{'enabled':True,'poll_seconds':120},'candidates':{}} for cid in ('case','other-case')}
+    cases={cid:{'id':cid,'job':{'label':cid},'anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'candidates':{}} for cid in ('case','other-case')}
     class Finished(Exception):pass
     async def checkpoint(job):pass
     async def sleep(seconds):
@@ -558,7 +558,7 @@ async def test_running_executor_also_retries_a_page_blocked_task(tmp_path,monkey
     async def stop(*a):raise Finished()
     async def checkpoint(*a):pass
     monkeypatch.setattr(ap,'heal_paused_tasks',recover);monkeypatch.setattr(ap,'sync_and_follow',sync);monkeypatch.setattr(ap.asyncio,'sleep',stop)
-    cases={'other-case':{'id':'other-case','autonomy':{'enabled':True,'poll_seconds':120},'candidates':{}}}
+    cases={'other-case':{'id':'other-case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'candidates':{}}}
     w.manager.checkpoint=checkpoint;w.manager.cases=NS(load=lambda cid:cases[cid])
     w.manager.definitions=NS(get=lambda tid:{'config':{'sourcing_mode':'continuous'}})
     w.job['selection_recovery']={}
@@ -1034,7 +1034,7 @@ async def test_recovery_without_a_named_chat_passes_once_the_list_reads_12_06(tm
     clock=[1000.0];contacts=[]
     monkeypatch.setattr(ap.time,'time',lambda:clock[0])
     db=Database(tmp_path);account=AccountExecution(db);account.set_task('task',['case'],'running')
-    cases={'case':{'id':'case','job':{'label':'case'},'autonomy':{'enabled':True,'poll_seconds':120},'candidates':{}}}
+    cases={'case':{'id':'case','job':{'label':'case'},'anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'candidates':{}}}
     class Finished(Exception):pass
     async def checkpoint(job):pass
     async def sleep(seconds):

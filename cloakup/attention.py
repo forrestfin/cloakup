@@ -159,7 +159,7 @@ def label_platform_todos(desired,members,cases,runs,errands):
         if isinstance(item.get('detail'),str):item['detail']=item['detail'].replace('BOSS',label)
 
 
-AUTO_CLOSE_ONLY=('manual_stop','plan_missing','schedule_never_runs','notifications_unconfigured','notifications_rejected','launcher_halted','audit_migration_failed','platform_report_failed','ops_report_failed','ops_report_blocked','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift','browser_isolation',
+AUTO_CLOSE_ONLY=('manual_stop','plan_missing','job_facts_missing','schedule_never_runs','notifications_unconfigured','notifications_rejected','launcher_halted','audit_migration_failed','platform_report_failed','ops_report_failed','ops_report_blocked','scheme_pending_apply','auto_release_failed','login','verification','capacity','delivery','execution','execution_recovery','greeting','platform_action','decision','operator','planning','action','browser_health','job_change_stuck','job_not_validated','task_not_validated','job_outreach_blocked','screening_unavailable','browser_errand_stuck','auto_restart_exhausted','platform_risk_notice','job_read_held','action_budget','selector_drift','browser_isolation',
                  # 12-02 猎聘第 3b 批 Task 5：招呼语含联系方式的待办只随岗位话术改好关闭。fix round 1：代点待办、开聊弹窗对不上的待办可以写说明手动关闭
                  # （分别是决定不联系这一位、让下一批在页面上重新核对；执行器在安全点照此处理记录）。
                  'liepin_greeting_contact',
@@ -565,6 +565,16 @@ class AttentionStore:
                 '已做：首聊暂停，不搜索、不打开候选人资料；需要模型决定的来信答复也暂缓，收件照常。'
                 '需要：在任务页按当前生效版本重新建立草案、完成隔离验收并发布（没有启用草案发布的任务在任务规划对话里重新规划）；计划恢复后首聊自动继续，此待办自动关闭。',
                 task_id=member['id'],job_label='、'.join(filter(None,(case_labels.get(cid,'') for cid in member.get('case_ids',[])))))
+        # 12-27 猎聘现场：岗位没有脱敏岗位事实，首聊和要模型决定的回复一直被挡下，三天没有任何提醒。按岗位现状生成，保存并发布后自动关闭。
+        from .facts import facts_missing
+        for member in running.values():
+            for cid in member.get('case_ids',[]):
+                if cid not in known or not facts_missing(known[cid]):continue
+                add('job_facts_missing:'+member['id']+':'+cid,'job_facts_missing','岗位缺少脱敏岗位事实',
+                    '发生了什么：岗位「'+case_labels.get(cid,'')+'」'+('保存过脱敏岗位事实，但没有一条已确认的可用。' if known[cid].get('anonymous_job') else '没有脱敏岗位事实（从未保存，或 JD 更新后被清空）。')+
+                    '已做：这个岗位不搜索、不打开候选人资料、不首聊；需要模型决定的来信回复也暂缓，收件和其他岗位照常。'
+                    '需要：在任务的“岗位与事实”里打开这个岗位，点“编辑岗位资料”，核对并确认脱敏岗位事实（没保存过的会先按 JD 拼好草稿），保存、验证并应用到任务；之后系统自动继续，此待办自动关闭。',
+                    task_id=member['id'],case_id=cid,job_label=case_labels.get(cid,''))
         # 同一岗位当天推荐页入口（切换、核对）失败累计次数：各执行器记录相加（重启前后合计），按日期计，次日自然清零。
         today=day_key();deferrals={}
         for r in runs:

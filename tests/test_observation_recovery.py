@@ -41,7 +41,7 @@ async def test_account_read_backoff_recovers_or_stops_after_three(tmp_path,monke
     monkeypatch.setattr(ap.time,'time',lambda:clock[0])
     db=Database(tmp_path);account=AccountExecution(db)
     account.set_task('task',['case'],'running')
-    case={'id':'case','autonomy':{'enabled':True,'poll_seconds':120},'candidates':{}}
+    case={'id':'case','anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'candidates':{}}
     class Finished(Exception):pass
     async def checkpoint(job):pass
     async def sleep(seconds):clock[0]+=seconds
@@ -107,7 +107,7 @@ def _two_case_executor(tmp_path,monkeypatch,failing):
     monkeypatch.setattr('cloakup.account_execution.POLL_FLOOR_SECONDS',120)
     db=Database(tmp_path);account=AccountExecution(db)
     account.set_task('task',['a','b'],'running')
-    cases={cid:{'id':cid,'autonomy':{'enabled':True,'poll_seconds':120},'candidates':{}} for cid in ('a','b')}
+    cases={cid:{'id':cid,'anonymous_job':{'role':'岗位','requirements':['沟通能力好']},'autonomy':{'enabled':True,'poll_seconds':120},'candidates':{}} for cid in ('a','b')}
     async def checkpoint(job):pass
     async def sleep(seconds):clock[0]+=seconds
     async def sync(manager,job,session,case):
