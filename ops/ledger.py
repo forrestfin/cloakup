@@ -105,7 +105,18 @@ def problems(reports, machines, day: date, retired: set[str]) -> dict[str, dict]
     return out
 
 
-def _runs(report, commit):return any(c.startswith(commit) or commit.startswith(c) for c in report['code']['recent'] if c)
+def _runs(report, commit):
+    import re
+    ok = re.compile(r'[0-9a-f]{7,40}').fullmatch
+    if not isinstance(commit, str) or not ok(commit):
+        return False
+    try:
+        recent = report['code']['recent']
+    except (KeyError, TypeError, IndexError):
+        return False
+    if not isinstance(recent, (list, tuple)):
+        return False
+    return any(c.startswith(commit) or commit.startswith(c) for c in recent if isinstance(c, str) and ok(c))
 
 
 def verdict(problem_key: str, reports, machines, day: date, fixed) -> tuple[str, str]:
