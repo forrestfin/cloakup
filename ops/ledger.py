@@ -42,22 +42,48 @@ def _day(text) -> date:return date.fromisoformat(text)
 
 
 def _valid(r, path):
+    import math
+
+    def _finite(value):
+        num = float(value)
+        if not math.isfinite(num):
+            raise ValueError('非有限数值')
+        return num
+
     assert isinstance(r, dict) and r['schema'] == SCHEMA, '版本不认识'
     assert (r['machine'], f"{r['day']}-{r['platform']}") == (path.parent.name, path.stem) and r['platform'] in PLATFORMS, '内容与文件名不一致'
-    _day(r['day']);float(r['generated_at']);float(r['metrics'].get('page_actions') or 0)
+    _day(r['day'])
+    _finite(r['generated_at'])
+    _finite(r['metrics'].get('page_actions') or 0)
     assert all(isinstance(c, str) for c in r['code']['recent']) and all(isinstance(p['key'], str) and p['priority'] in ('top', 'normal') and isinstance(p['count'], int) for p in r['problems']), '字段不对'
 
 
 def load(root: Path):
     """读全部日报和机器登记。坏掉或版本不认识的只跳过那一份，并说明是哪一份。"""
+    import math
+
+    def _finite(value):
+        num = float(value)
+        if not math.isfinite(num):
+            raise ValueError('非有限数值')
+        return num
+
     reports, machines, skipped = [], {}, []
     for path in sorted((root / 'reports').glob('*/*.json')):
-        try:r = json.loads(path.read_text(encoding='utf-8'));_valid(r, path);reports.append(r)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, AssertionError) as exc:skipped.append(f'{path.relative_to(root)}：{type(exc).__name__}')
+        try:
+            r = json.loads(path.read_text(encoding='utf-8'))
+            _valid(r, path)
+            reports.append(r)
+        except (OSError, ValueError, OverflowError, KeyError, TypeError, AttributeError, AssertionError) as exc:
+            skipped.append(f'{path.relative_to(root)}：{type(exc).__name__}')
     for path in sorted((root / 'machines').glob('*.json')):
         try:
-            m = json.loads(path.read_text(encoding='utf-8'));assert m['machine'] == path.stem and isinstance(m['platforms'], dict);float(m['updated_at']);machines[path.stem] = m
-        except (OSError, ValueError, KeyError, TypeError, AssertionError) as exc:skipped.append(f'{path.relative_to(root)}：{type(exc).__name__}')
+            m = json.loads(path.read_text(encoding='utf-8'))
+            assert m['machine'] == path.stem and isinstance(m['platforms'], dict)
+            _finite(m['updated_at'])
+            machines[path.stem] = m
+        except (OSError, ValueError, OverflowError, KeyError, TypeError, AssertionError) as exc:
+            skipped.append(f'{path.relative_to(root)}：{type(exc).__name__}')
     return reports, machines, skipped
 
 
