@@ -513,17 +513,19 @@ def _todos(db, start, end):
 def _idle_gaps(events, spans, pauses, now):
     """计划时段内超过 IDLE_GAP_MINUTES 没有任何执行记录、且不是暂停或休息造成的空档。"""
     gaps = []
+    ordered = sorted(events, key=lambda e: e['at'])
     for span_start, span_end in spans:
-        if span_start >= now:
+        span_limit = min(span_end, now)
+        if span_start >= span_limit:
             continue
-        points = [span_start] + [e['at'] for e in events if span_start <= e['at'] < span_end] + [min(span_end, now)]
+        points = sorted({span_start, span_limit} | {e['at'] for e in ordered if span_start < e['at'] < span_limit})
         for previous, current in zip(points, points[1:]):
             if current - previous < IDLE_GAP_MINUTES * 60:
                 continue
             paused = any(p['paused_at'] <= previous and (p['resumed_at'] or float('inf')) >= current for p in pauses)
             if paused:
                 continue
-            last = next((e for e in reversed(events) if e['at'] <= previous), None)
+            last = next((e for e in reversed(ordered) if e['at'] <= previous), None)
             context = _classify(last) if last else None
             gaps.append({'from': previous, 'to': current, 'minutes': _minutes(current - previous),
                          'after': CATEGORIES[context[0]][0] if context else (str(last.get('message', ''))[:60] if last else '时段开始')})
