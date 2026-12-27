@@ -135,7 +135,7 @@ def verdict(problem_key: str, reports, machines, day: date, fixed) -> tuple[str,
 def title(key: str) -> str:
     kind, _, rest = key.partition(':');a, _, b = rest.partition(':');name = PLATFORMS.get
     if kind in ('missing', 'idle'):return f"{'没收到日报' if kind == 'missing' else '应该在运行却全天没有操作'}：{a} {name(b, b)}"
-    if kind == 'error':return f'程序错误 {a}：{b}'
+    if kind == 'error':return f'[程序错误] {a}：{b}'
     return f'[{name(a, a)}] ' + {**RISKS, **BEHAVIOURS, **SIGNALS}.get(b, b)
 
 
