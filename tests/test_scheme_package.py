@@ -160,6 +160,8 @@ def test_serve_seeds_the_default_scheme_on_a_fresh_machine(monkeypatch, tmp_path
     monkeypatch.setattr(workbench, 'Workbench', FakeManager)
     monkeypatch.setattr(workbench, 'make_server', lambda manager, port: FakeServer())
     monkeypatch.setattr(S, 'on_start', lambda db, *a, **k: seeded.append(db))
+    # 隔离真实监控线程，避免 FakeManager/FakeServer 缺少事件循环导致线程异常
+    monkeypatch.setattr(workbench, "watch_loop", lambda a, b: None)
     workbench.serve(tmp_path, 0)
     assert seeded == ['db-of-' + str(tmp_path)]
 

@@ -23,6 +23,8 @@ def test_sigbreak_stops_like_sigterm(monkeypatch, tmp_path):
     monkeypatch.setattr(workbench, "make_server", lambda manager, port: FakeServer())
     from cloakup import scheme_package
     monkeypatch.setattr(scheme_package, "seed_default", lambda db: None)
+    # 隔离真实监控线程，避免 FakeManager/FakeServer 缺少事件循环导致线程异常
+    monkeypatch.setattr(workbench, "watch_loop", lambda a, b: None)
     workbench.serve(tmp_path, 0)
     registered = {signum: handler for signum, handler in calls[:2]}
     assert set(registered) == {signal.SIGTERM, 21}
