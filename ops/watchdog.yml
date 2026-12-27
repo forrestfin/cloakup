@@ -1,0 +1,31 @@
+name: ledger-watchdog
+on:
+  schedule:
+    - cron: '17 17,19 * * *'
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+  issues: write
+concurrency: ledger-watchdog
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: check
+        run: python3 watchdog.py >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      # Optional dead-man switch outside GitHub. Never include report data.
+      - if: steps.check.outputs.outcome == 'healthy'
+        env:
+          HEARTBEAT_URL: ${{ secrets.LEDGER_HEARTBEAT_URL }}
+        run: |
+          if [ -n "$HEARTBEAT_URL" ]; then
+            curl --proto '=https' --fail --silent --max-time 15 --output /dev/null -- "$HEARTBEAT_URL"
+          fi

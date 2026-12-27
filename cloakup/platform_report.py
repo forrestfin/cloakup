@@ -504,22 +504,47 @@ def deliver(manager, report, *, client=None, now=None):
     import hashlib
     from .task_notifications import DeliveryError, FeishuClient
     now = time.time() if now is None else now;cfg = settings(manager.db)
+    ident = report['id']
+
+    def save(progress):
+        try:
+            fresh = manager.db.get(KIND, ident)
+        except FileNotFoundError:
+            fresh = None
+        manager.db.put(KIND, ident, {**(fresh or report), 'delivery': dict(progress)})
+
+    def before_send(part):
+        # A crash after the external write may lose the acknowledgement.
+        # Leave an actionable failure rather than automatically replaying it.
+        save({**record, 'status': 'failed', 'uncertain_part': part,
+              'error': '发送结果未确认，请人工核对飞书回执'})
+
     prior = report.get('delivery') or {}
     record = {'status': 'pending', 'attempts': prior.get('attempts', 0) + 1, 'recipient': cfg['recipient'], 'at': now}
+    if prior.get('recipient') == cfg['recipient'] and prior.get('text_id'):
+        record['text_id'] = prior['text_id']
     try:
         client = client or getattr(manager, '_report_client', None) or FeishuClient();manager._report_client = client
-        stable = lambda part: hashlib.sha256((report['id'] + ':' + part).encode()).hexdigest()[:32]
+        def stable(part):
+            return hashlib.sha256(f"{report['id']}:{cfg['recipient']}:{part}".encode()).hexdigest()[:32]
         key = client.upload({'extension': 'html', 'filename': f"{report['label']}平台日报-{report['day']}.html"}, report['html'].encode('utf-8'))
-        first = client.send(cfg['recipient'], 'email', 'text', {'text': summary_text(report)}, stable('text'))
+        first = record.get('text_id')
+        if not first:
+            before_send('text')
+            first = client.send(cfg['recipient'], 'email', 'text', {'text': summary_text(report)}, stable('text'))
+        record['text_id'] = first
+        before_send('file')
         second = client.send(cfg['recipient'], 'email', 'file', {'file_key': key}, stable('file'))
         record.update(status='sent', message_ids=[first, second])
     except DeliveryError as exc:
-        final = record['attempts'] > len(SEND_RETRY_SECONDS)
-        record.update(status='failed' if final else 'retrying', error=str(exc)[:200],
+        if exc.ambiguous:
+            record['uncertain_part'] = 'file' if record.get('text_id') else 'text'
+        final = exc.ambiguous or record['attempts'] > len(SEND_RETRY_SECONDS)
+        record.update(status='failed' if final else 'retrying', error='发送结果未确认，请人工核对飞书回执' if exc.ambiguous else '飞书投递失败，请检查接收人和应用权限',
                       next_at=None if final else now + SEND_RETRY_SECONDS[record['attempts'] - 1])
     from .logbook import log
     log('state', type='platform_report', step='delivery', report_id=report['id'], status=record['status'], attempts=record['attempts'], actor='system', reason=record.get('error') or 'sent')
-    fresh = manager.db.get(KIND, report['id']);fresh['delivery'] = record;manager.db.put(KIND, report['id'], fresh)
+    save(record)
     return record
 
 

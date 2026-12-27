@@ -247,3 +247,63 @@ def test_an_owner_that_cannot_be_assigned_does_not_block_the_issue():
 def test_days_with_unknown_code_do_not_verify_a_fix():
     unknown = [{**rep(n), 'code': {'commit': None, 'recent': []}} for n in (3, 2, 1, 0)]
     assert lg.verdict(REOPEN, [rep(4, REOPEN), *unknown], machine(), DAY, 'aaaaaaa')[0] == 'open'
+
+
+def test_scoped_controls_do_not_hide_other_platform(tmp_path, monkeypatch):
+    for folder in ['machines', 'exemptions/pc', 'status/pc']:
+        (tmp_path / folder).mkdir(parents=True)
+    stamp = datetime.combine(DAY, datetime.min.time(), SH).timestamp()
+    (tmp_path / 'machines/pc.json').write_text(json.dumps(dict(machine='pc', platforms={'boss':'expected','liepin':'expected'}, updated_at=stamp)))
+
+    def keys():
+        reports, machines, skipped = lg.load(tmp_path)
+        assert not skipped
+        return set(lg.problems(reports, machines, DAY, set()))
+
+    assert keys() == {'missing:pc:boss', 'missing:pc:liepin'}
+    monkeypatch.setenv('REPORT_EXEMPTIONS', json.dumps([f'pc:boss:{DAY}']))
+    assert keys() == {'missing:pc:liepin'}
+    (tmp_path / f'status/pc/{DAY}-boss.json').write_text('{"blocked":true}')
+    assert keys() == {'blocked:pc:boss', 'missing:pc:liepin'}
+
+
+def test_watchdog_missing_success_creates_only_one_alert():
+    spec = importlib.util.spec_from_file_location('watchdog', ROOT / 'ops/watchdog.py')
+    wd = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wd)
+    issues, runs = [], []
+
+    def call(*args):
+        if args[0] == 'api':
+            assert 'created=>=2026-12-19T14:00:00Z' in args
+            return json.dumps({'workflow_runs': runs})
+        if args[1] == 'list':
+            return json.dumps(issues)
+        issues.append({'title': args[args.index('--title')+1]})
+
+    now = datetime(2026,12,20,1,17,tzinfo=SH)
+    for _ in range(2):
+        assert wd.check('owner/repo', 'main', now, call) == 'alert'
+    assert len(issues) == 1
+    runs.append({'event':'schedule'})
+    assert wd.check('owner/repo', 'main', now, call) == 'healthy'
+
+
+def test_watchdog_alert_and_issue_api_failure_fail_job(monkeypatch):
+    spec = importlib.util.spec_from_file_location('wd', ROOT / 'ops/watchdog.py')
+    wd = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wd)
+    monkeypatch.setenv('GITHUB_REPOSITORY', 'owner/repo')
+    monkeypatch.setenv('DEFAULT_BRANCH', 'main')
+    original = wd.check
+    monkeypatch.setattr(wd, 'check', lambda *_: 'alert')
+    with pytest.raises(SystemExit) as exc:
+        wd.main()
+    assert exc.value.code == 1
+
+    def fail(*args):
+        raise wd.subprocess.CalledProcessError(1, 'gh')
+
+
+    with pytest.raises(wd.subprocess.CalledProcessError):
+        original('owner/repo', 'main', datetime(2026,12,20,1,17,tzinfo=SH), fail)

@@ -24,3 +24,4 @@ jobs:
       - run: python3 ledger.py
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          REPORT_EXEMPTIONS: ${{ vars.REPORT_EXEMPTIONS }}

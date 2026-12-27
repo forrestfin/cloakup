@@ -185,7 +185,9 @@ class GitHub:
 
     def write(self, path, data: bytes, message: str) -> None:
         for last in (False, True):
-            sha = self.read(path)[1]
+            current, sha = self.read(path)
+            if current == data:
+                return
             try:self._call('PUT', '/contents/' + path, {'message': message, 'content': base64.b64encode(data).decode(), **({'sha': sha} if sha else {})});return
             except UploadError as exc:
                 if last or getattr(exc, 'code', None) != 409:raise
@@ -308,12 +310,25 @@ def ensure(manager, *, now=None, client=None) -> list[str]:
             digest = hashlib.sha256(json.dumps({**data, 'generated_at': None, 'repo': cfg['repo']}, sort_keys=True).encode()).hexdigest()
             if prior.get('digest') == digest and prior.get('status') == 'sent':db.put(UPLOADS, ident, {**prior, 'source': report['generated_at']});continue
             record['attempts'] += 1;hub = ready();found = violations(data, shared['names'])
-            if found:record.update(status='blocked', violations=[list(v) for v in found])
+            # The path carries only the registered alias, day and platform.
+            # Never publish matched values, hashes, field names or counts.
+            marker = f"status/{cfg['machine']}/{day_text}-{platform}.json"
+            if found:
+                # If killed after the remote write, retry rather than abandoning a stale marker.
+                record['blocked_marker'] = True
+                db.put(UPLOADS, ident, {**record, 'status': 'retrying'})
+                hub.write(marker, b'{"blocked":true}', 'report blocked')
+                record.update(status='blocked', violations=[list(v) for v in found])
             else:
                 stem = f"reports/{cfg['machine']}/{day_text}-{platform}";note = f"{cfg['machine']} {day_text} {platform}"
                 hub.write(stem + '.md', render(data).encode(), note);hub.write(stem + '.json', (json.dumps(data, ensure_ascii=False, indent=1) + '\n').encode(), note)
+                if prior.get('blocked_marker') or hub.read(marker)[0] is not None:
+                    hub.write(marker, b'{"blocked":false}', 'report restored')
+                    record.pop('blocked_marker', None)
                 record.update(status='sent', digest=digest);done.append(ident)
         except UploadError as exc:
+            if prior.get('blocked_marker'):
+                record['blocked_marker'] = True
             waits = platform_report.SEND_RETRY_SECONDS;final = not exc.retryable or record['attempts'] > len(waits)
             record.update(status='failed' if final else 'retrying', error=str(exc), next_at=None if final else now + waits[record['attempts'] - 1])
         db.put(UPLOADS, ident, record)
