@@ -28,7 +28,8 @@ def checked_facts(items,revision):
  out=[];ids=set()
  for item in items:
   if not isinstance(item,dict) or item.get('kind') not in KINDS or item.get('status') not in ('confirmed','unconfirmed'):raise ValueError('事实类型或确认状态不合法')
-  value=item.get('value','').strip()
+  if not isinstance(item.get('value'),str):raise ValueError('每条事实需要1至500字')
+  value=item['value'].strip()
   if not 1<=len(value)<=500:raise ValueError('每条事实需要1至500字')
   checked_brief({'job':{'role':'岗位事实','requirements':[value]},'candidate':{k:'' for k in ('experience','availability','visible_evidence','coverage')}})
   ident=item.get('id') or uuid.uuid4().hex
@@ -39,12 +40,23 @@ def checked_facts(items,revision):
 
 def effective_job(case):
  job=copy.deepcopy(case.get('anonymous_job'))
- if not job:return None
+ if not isinstance(job,dict) or not job:return None
+ # 旧配置和导入数据也可能包含空白或畸形要求。整组暂缓，避免过滤时改变事实索引。
+ requirements=job.get('requirements',[])
+ def valid(value):return isinstance(value,str) and bool(value.strip())
+ if not isinstance(requirements,list) or not all(map(valid,requirements)):return None
  if 'confirmed_facts' in case:
-  values=[f['value'] for f in case['confirmed_facts'] if f['status']=='confirmed' and f.get('scope')=='job']
-  values += [v for v in job.get('requirements',[]) if not any(re.search(pattern,v) for pattern in ANCHORS.values())]
+  facts=case['confirmed_facts']
+  if not isinstance(facts,list) or not all(isinstance(f,dict) for f in facts):return None
+  values=[f.get('value') for f in facts if f.get('status')=='confirmed' and f.get('scope')=='job']
+  if not all(map(valid,values)):return None
+  values += [v for v in requirements if not any(re.search(pattern,v) for pattern in ANCHORS.values())]
   job['requirements']=list(dict.fromkeys(values))
  return job
+
+def facts_missing(case):
+ """12-27 猎聘现场：岗位没有可用的脱敏岗位事实（从没保存过，或 JD 更新后被清空）。首聊决定和要模型决定的来信回复都会被 autonomy.local_brief 挡下。"""
+ return not (effective_job(case) or {}).get('requirements')
 
 # 11-25 FDE交付工程师：绑定后脱敏岗位事实为空，加入任务失败。由本地按 JD 与寻访计划拼一版草稿（不再调用模型），
 # 只填进表单供管理员核对；保存才算确认。只用通用句式与平台字段，不写死任何岗位或行业的词。

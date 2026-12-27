@@ -1779,3 +1779,25 @@ def test_search_options_errand_todos_say_what_to_do_and_close_after_a_later_read
     assert '猎聘搜索条件选项读取未完成' in todo['title'] and '示例原因' in todo['detail'] and '读取猎聘选项' in todo['detail'] and '现有的条件' in todo['detail'] and '岗位导入页' not in todo['detail']
     db.put(browser_errands.KIND,'f'*32,{**base,'id':'f'*32,'status':'done','at':time.time()})
     assert [t['status'] for t in s.reconcile([],[]) if t['kind'] in ('browser_errand','browser_errand_stuck')]==['resolved','resolved']
+
+
+def test_running_job_without_saved_facts_raises_a_todo_until_saved_12_27(tmp_path):
+    # 12-27 猎聘现场：两个岗位三天没有脱敏岗位事实，首聊一直发不出去，管理员没有任何提醒。
+    from cloakup.attention import AUTO_CLOSE_ONLY
+    db=Database(tmp_path);s=AttentionStore(db);a,b=_job_case('a','岗位甲'),_job_case('b','岗位乙')
+    a.update(anonymous_job=None,config_revision=7);b.update(anonymous_job={'role':'顾问','requirements':['沟通能力好']})
+    db.put('task','t',{'id':'t','revision':1,'config':{'engine':'liepin_sourcing','name':'任务','case_ids':['a','b']}})
+    member={'id':'t','case_ids':['a','b'],'status':'running'};db.put('account_task','t',member)
+    todos=lambda:[t for t in s.reconcile([],[a,b]) if t['kind']=='job_facts_missing' and t['status']!='resolved']
+    [todo]=todos();assert todo['case_id']=='a' and todo['task_id']=='t' and '岗位甲' in todo['detail'] and 'job_facts_missing' in AUTO_CLOSE_ONLY
+    for word in ('发生了什么','已做','需要','首聊','回复'):assert word in todo['detail']
+    db.put('account_task','t',{**member,'status':'paused'});assert not todos()
+    db.put('account_task','t',member);assert todos()
+    a.update(anonymous_job={'role':'顾问','requirements':['本科及以上学历']},confirmed_facts=[])  # 存过，但没有一条已确认
+    [todo]=todos();assert '已确认' in todo['detail'] and '从未保存，' not in todo['detail']
+    a['anonymous_job']={'role':'顾问','requirements':['沟通能力好']};a.pop('confirmed_facts');assert not todos()
+    a['anonymous_job']['requirements']=['  ']
+    [missing]=todos()
+    assert missing['case_id']=='a'
+    a['anonymous_job']['requirements']=['沟通能力好']
+    assert not todos()

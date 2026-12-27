@@ -663,3 +663,8 @@ def test_every_category_has_a_known_fixability_issue57_12_21():
 def test_missing_plan_event_is_classified_issue75_12_22():
     from cloakup import autopilot as ap, daily_report as dr
     assert dr._classify({'kind': 'step', 'message': ap.PLAN_MISSING_MESSAGE}) == ('plan_missing', 'manual')
+
+
+def test_missing_job_facts_event_is_classified_12_27():
+    from cloakup import autopilot as ap, daily_report as dr
+    assert dr._classify({'kind': 'step', 'message': '岗位「甲」' + ap.FACTS_MISSING}) == ('job_facts_missing', 'manual')

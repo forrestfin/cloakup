@@ -103,6 +103,7 @@ def save_config(store,case,body):
   adapter_for('boss').recommend.checked_filters(cfg['filters'])  # 推荐筛选条件目前只有 BOSS 一套校验
   if cfg['anonymous_job'] is not None:
    checked_brief({'job':cfg['anonymous_job'],'candidate':{k:'' for k in ('experience','availability','visible_evidence','coverage')}})
+   if any(not value.strip() for value in cfg['anonymous_job']['requirements']):raise SourcingError('岗位要求不能包含空白条目')
  except (jsonschema.ValidationError,TypeError) as e:raise SourcingError('配置格式不合法：'+str(e).splitlines()[0]) from e
  if not isinstance(cfg['greeting'],str) or not (0 if case.get('platform')=='liepin' else 1)<=len(cfg['greeting'].strip())<=100:
   # 12-26 管理员：猎聘岗位可以不填，留空用通用首聊语（liepin_greetings）。

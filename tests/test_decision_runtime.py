@@ -1516,3 +1516,21 @@ async def test_missing_plan_ends_the_batch_before_searching_or_opening_anyone_is
  assert seen['lists']==0 and seen['profiles']==[] and seen['proposals']==[]
  assert m.db.get('plan_missing','task')['case_id']==c['id']
  assert len([e for e in events if '没有有效的任务计划' in e])==1   # 同一次缺失只提示一次
+
+
+async def test_missing_job_facts_end_the_batch_before_searching_12_27(env,monkeypatch):
+ # 12-27 猎聘现场：岗位没保存脱敏岗位事实，搜索、打开资料、初筛都做完了才在决策时被挡下，白用看资料额度。
+ import cloakup.autopilot as ap
+ m,c,seen=_first_contact_env(env,monkeypatch,3,lambda geek:'contact');c['anonymous_job']=None;c['config_revision']=7;m.cases.save(c)
+ events=[];m.event=lambda job,kind,message:events.append(message);job={'account_runner':True}
+ for _ in range(2):assert await ap.first_contact(m,job,NS(),c)=='blocked'
+ assert seen['lists']==0 and seen['profiles']==[] and seen['proposals']==[]
+ assert len([e for e in events if ap.FACTS_MISSING in e])==1
+
+
+async def test_rehearsal_refuses_a_job_without_saved_facts_12_27(tmp_path,monkeypatch,liepin_adapter):
+ import cloakup.autopilot as ap
+ from cloakup.sourcing import SourcingError
+ m,c,seen,errand=_rehearsal_env(tmp_path,monkeypatch,liepin_adapter);case=m.cases.load(c['id']);case['anonymous_job']=None;m.cases.save(case)
+ with pytest.raises(SourcingError,match='脱敏岗位事实'):await ap.run_outreach_rehearsal(m,{'id':'r'*32,'account_runner':True},NS(platform='liepin',_boss_recommend_detail=None),errand)
+ assert seen['lists']==0

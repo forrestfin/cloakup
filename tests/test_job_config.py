@@ -41,7 +41,7 @@ def test_save_config_keeps_must_haves(data):
 def test_new_jd_cannot_reuse_old_anonymous_model_facts(data):
  s,c=data;b=body(c);b['config']['jd']='新JD';save_config(s,c,b)
  assert c['anonymous_job'] is None
- with pytest.raises(SourcingError):local_brief(c,c['candidates']['p1'])
+ with pytest.raises(SourcingError,match="还没有保存脱敏岗位事实"):local_brief(c,c["candidates"]["p1"])
 
 def test_invalid_edit_or_inflight_send_does_not_partially_save(data):
  s,c=data;old=copy.deepcopy(c);b=body(c);b['config']['execution']['daily_new_limit']=200
@@ -152,3 +152,75 @@ def test_only_a_liepin_job_may_leave_its_greeting_empty_12_26(data):
  with pytest.raises(SourcingError,match='^首聊话术最多100字$'):save_config(s,c,b)
  b['config']['greeting']='';save_config(s,c,b)
  assert s.load(c['id'])['desired_greeting']==''
+
+
+@pytest.mark.parametrize('blank',['', ' ', '\t', '\u3000'])
+def test_blank_requirement_cannot_be_saved(data,blank):
+ s,c=data;before=copy.deepcopy(c);b=body(c)
+ b['config']['anonymous_job']['requirements']=['正常要求',blank]
+ with pytest.raises(SourcingError,match='空白条目'):save_config(s,c,b)
+ assert c==before
+
+
+@pytest.mark.parametrize('requirements',[[],[''],[' '],['正常要求',None],['正常要求',' '],None,'invalid',[False]])
+def test_malformed_requirements_never_reuse_reviewed_brief(data,requirements):
+ from cloakup.facts import facts_missing
+ _,c=data;c['anonymous_job']['requirements']=requirements
+ candidate=c['candidates']['p1']
+ candidate['disclosure']={'brief':{'job':{'role':'旧岗位','requirements':['旧要求']},
+     'candidate':dict.fromkeys(('experience','availability','visible_evidence','coverage'),'')}}
+ for legacy in (True,False):
+  if legacy:c.pop('confirmed_facts',None)
+  else:c['confirmed_facts']=[]
+  assert facts_missing(c)
+  with pytest.raises(SourcingError,match='脱敏岗位事实'):local_brief(c,candidate)
+
+
+def test_invalid_confirmed_fact_stays_blocked(data):
+ from cloakup.facts import facts_missing
+ _,c=data
+ for raw in [None,[None],[{'status':'confirmed','scope':'job','value':' '}],[{'status':'confirmed','scope':'job'}]]:
+  c['confirmed_facts']=raw
+  assert facts_missing(c)
+
+
+def test_paused_incoming_retains_id_across_reload_and_recovery(data):
+ s,c=data;c['config_revision']=2;c['anonymous_job']['requirements']=[' ']
+ p=c['candidates']['p1'];p['inbox']=[{'external_id':'msg-1','text':'想了解岗位信息'}]
+ s.save(c)
+ with pytest.raises(SourcingError):local_brief(c,p)
+ restored=s.load(c['id']);person=restored['candidates']['p1']
+ assert ap._reply_due(person) and not person['outbox']
+ restored['anonymous_job']['requirements']=['沟通能力好']
+ s.save(restored);restored=s.load(c['id']);person=restored['candidates']['p1']
+ assert local_brief(restored,person)['job']['requirements']==['沟通能力好']
+ assert ap._reply_due(person)
+ person['handled_reply_id']='msg-1';s.save(restored)
+ assert not ap._reply_due(s.load(c['id'])['candidates']['p1'])
+
+
+def test_published_or_cleared_facts_never_fall_back_to_old_candidate_brief():
+ brief={'job':{'role':'顾问','requirements':['旧要求']},
+        'candidate':dict.fromkeys(('experience','availability','visible_evidence','coverage'),'')}
+ person={'disclosure':{'brief':brief}}
+ # Explicitly reviewed legacy disclosure, with no saved job source.
+ assert local_brief({},person)==brief
+ for case in [{'config_revision':0,'anonymous_job':None,'confirmed_facts':[]},
+              {'anonymous_job':None,'confirmed_facts':[]},
+              {'agent_release_id':'v1','config_revision':0},
+              {'agent_release_id':'v2','anonymous_job':None},
+              {'confirmed_facts':[]}]:
+  with pytest.raises(SourcingError,match='脱敏岗位事实'):local_brief(case,person)
+ legacy={'anonymous_job':{'role':'顾问','requirements':['本科及以上学历']}}
+ assert local_brief(legacy,person)['job']==legacy['anonymous_job']
+ with pytest.raises(SourcingError):local_brief(dict(legacy,confirmed_facts=[]),person)
+ brief['job']['requirements']=[' ']
+ with pytest.raises(SourcingError):local_brief({},person)
+
+
+@pytest.mark.parametrize('value',[None,42,{},False])
+def test_malformed_fact_save_is_atomic(data,value):
+ s,c=data;before=copy.deepcopy(c);b=body(c)
+ b['config']['facts']=[{'kind':'education','status':'confirmed','value':value}]
+ with pytest.raises(ValueError,match='每条事实'):save_config(s,c,b)
+ assert c==before
