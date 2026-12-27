@@ -117,6 +117,8 @@ MEMORY_JS = inject(r'''(()=>{''' + _T + _ROWS + r'''const row=s=>picked(document
   city:picked(cities[0]),expected_city:picked(cities[1]),years:row('@@search.years@@'),education:row('@@search.education@@'),school:row('@@search.school@@'),
   enrollment:enrollment(),active:select(''' + json.dumps(ACTIVE_TITLE) + r'''),job_hop:select(''' + json.dumps(HOP_TITLE) + r'''),
   total:m?Number(m[1])+(m[2]?1:0):null,cards:document.querySelectorAll('@@search.card@@').length,loading:!!document.querySelector('@@search.loading@@')}})()''')
+KEYWORD_LIMIT = 100  # 猎聘关键词框最多 100 字，多的被页面截掉
+KEYWORD_JS = inject("(()=>{const k=document.querySelector('@@search.keyword@@');return k?String(k.value||''):null})()")
 # 结果数：“共 N 位人选”里的数字（3000+ 记为 3001，按超过上限处理）；隐藏两个勾选框的状态。
 RESULT_JS = inject(r'''(()=>{''' + _T + r'''const n=document.querySelector('@@search.total@@');const m=n?t(n).replace(/[\s,]/g,'').match(/(\d+)(\+)?/):null;
  const on=s=>{const e=document.querySelector(s);return e?(e.matches('@@search.checked@@')||!!e.querySelector('.ant-checkbox-checked')):null};
@@ -646,8 +648,23 @@ async def _fill_checked(session, page, conditions):
     raise _city_error(lost[0], conditions[lost[0]])
 
 
+async def _fill_keywords(session, page, conditions):
+    """12-27 猎聘现场（两次搜索都没带关键词）：关键词框是 type="search"，按 Esc 收联想下拉时浏览器会把它清空。所以关键词放在其他条件之后填，
+    填完不按 Esc、直接点“搜索”（按钮在框右边，联想下拉挡不到）。读回核对，没留住再填一次；还是没留住就照常搜索，记为没生效。计划没有关键词时把框里旧的清掉。"""
+    want = ' '.join(conditions['keywords']['words'])[:KEYWORD_LIMIT]
+    async def kept():
+        seen = await _read(page, SEARCH_PATH, KEYWORD_JS)
+        return isinstance(seen, str) and ' '.join(seen.split()) == ' '.join(want.split())
+    for _ in range(2):
+        if await kept():return []
+        await _fill(session, page, SEARCH_PATH, [('search.keyword', None)], want)
+    if await kept():return []
+    log('state', type='liepin_search', step='keywords_not_kept', words=len(conditions['keywords']['words']))
+    return ['keywords']
+
+
 async def _fill_form(session, page, conditions):
-    """把一组条件填进找人页；返回页面表达不了、跳过的条件名。"""
+    """把关键词以外的条件填进找人页（关键词最后由 _fill_keywords 填）；返回页面表达不了、跳过的条件名。"""
     skipped = []
     form = await _until(page, SEARCH_PATH, FORM_JS, lambda v: isinstance(v, dict) and v.get('ready'))
     if not isinstance(form, dict) or not form.get('ready'):raise _item('猎聘找人页条件区没有画出来，未搜索')
@@ -669,10 +686,6 @@ async def _fill_form(session, page, conditions):
     try:
         if mode not in (form.get('mode') or '') and not await _choose(session, page, [('search.keyword_mode', None)], mode, contains=True):skipped.append('keywords_mode')
     except _Covered:skipped.append('keywords_mode')
-    if keywords['words']:
-        await _fill(session, page, SEARCH_PATH, [('search.keyword', None)], ' '.join(keywords['words']))
-        # 12-01 第三批演练现场：输完关键词弹出的联想下拉盖住下面职位名称一行，先按 Esc 收起（只收起，不清空已输入的词）。
-        await session._act('key', lambda: page.keyboard.press('Escape'));await _pause(.5, .2, 1.5)
     # 12-01 第七批现场：某一项条件被浮层盖住（按过一次 Esc 仍盖住）只跳过这一项、记下，不让整批失败。
     async def guarded(field, fill, *args):
         try:await fill(*args)
@@ -857,6 +870,7 @@ async def _search(session, conditions):
         log('state', type='liepin_search', step='condition_memory_unread', exception_type=type(exc).__name__)
     session._liepin_applied = None
     skipped = await _fill_checked(session, page, conditions)
+    skipped += await _fill_keywords(session, page, conditions)
     await _click(session, page, SEARCH_PATH, [('search.submit', None)])
     await _pause(2.0, .4, 5.0)
     skipped += ['unticked_' + k for k in await _tick_hidden(session, page)]
