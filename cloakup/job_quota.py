@@ -189,15 +189,28 @@ def usage_by_case(store,case_ids:list[str],day:str)->dict[str,int]:
     return usage
 
 
-def pick_case(task_id:str,limit:int,weights:dict[str,int],usage:dict[str,int],exhausted:set[str],day:str,*,cap:int|None=None)->str|None:
-    """选下一个首聊岗位；usage 含当天属于本任务的全部岗位（包括已撤下的），合计达到任务目标即不再选。"""
+def pick_case(task_id:str,limit:int,weights:dict[str,int],usage:dict[str,int],exhausted:set[str],day:str,*,cap:int|None=None,empty:dict[str,int]|None=None)->str|None:
+    """选下一个首聊岗位；usage 含当天属于本任务的全部岗位（包括已撤下的），合计达到任务目标即不再选。
+    empty：各岗位当天没发出首聊的批次数，只用来排先后（算轮到过一次），不占额度、不改份额。"""
+    empty=empty or {};turns=lambda k:usage.get(k,0)+empty.get(k,0)
     target=task_target(task_id,limit,day,**({} if cap is None else {'cap':cap}))
     if sum(usage.values())>=target:return None
     shares=allocate(target,weights);open_=[k for k in weights if k not in exhausted]
     under=[k for k in open_ if usage.get(k,0)<shares[k]]
-    if under:return min(under,key=lambda k:(usage.get(k,0)/shares[k],-weights[k],k))
+    if under:return min(under,key=lambda k:(turns(k)/shares[k],-weights[k],k))
     # 份额都已用完但任务未达目标：其他岗位让出的额度按权重再分
-    return min(open_,key=lambda k:(usage.get(k,0)/weights[k],-weights[k],k)) if open_ else None
+    return min(open_,key=lambda k:(turns(k)/weights[k],-weights[k],k)) if open_ else None
+
+
+def empty_batches(store,case_ids,day:str)->dict[str,int]:
+    """各岗位 day 当天没发出首聊的批次数（岗位审计 outreach_batch，重启后不清）。12-27 猎聘现场：每小时只够开一批，三个岗位都还没发出首聊，
+    没合适人的岗位只退避约 12 分钟，到下个整点又排第一，另两个岗位一次没轮到。读不出来只记日志、按没有空批次算，不挡首聊。"""
+    read=getattr(store,'audit_entries',None)
+    if read is None:return {}
+    since=datetime.strptime(day,'%Y-%m-%d').replace(tzinfo=HOUR_TZ).timestamp()
+    try:return {cid:sum(not (e.get('details') or {}).get('submitted') for e in read({'id':cid},kinds=('outreach_batch',),since=since,until=since+86400)) for cid in case_ids}
+    except Exception as exc:
+        log('error',type='outreach_rotation',step='read_failed',error_type=type(exc).__name__);return {}
 
 
 def counted_case_ids(cfg:dict,day:str)->list[str]:

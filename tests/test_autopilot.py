@@ -42,6 +42,64 @@ def test_pick_outreach_case_prefers_the_job_whose_list_is_still_open_12_12():
     assert ap._pick_outreach_case(m, member, ready, [], day, 'liepin', prefer='b') == 'a'
 
 
+def _with_batches(m, batches, at=None):
+    """给替身管理器配上岗位审计：batches 是 [(岗位, 本批提交数)]。"""
+    rows = [(cid, {'kind': 'outreach_batch', 'at': at or time.time(), 'details': {'submitted': n}}) for cid, n in batches]
+    def audit_entries(case, *, kinds=None, since=None, **_):
+        cid = case['id'] if isinstance(case, dict) else case
+        return [e for c, e in rows if c == cid and (not kinds or e['kind'] in kinds) and (since is None or e['at'] >= since)]
+    m.cases.audit_entries = audit_entries;return m
+
+
+def test_job_without_a_suitable_person_lets_the_other_jobs_go_first_12_27():
+    # 12-27 猎聘现场：三个岗位都还没发出首聊，每小时只够开一批，3 批全给了编号最小的岗位，另两个岗位一次没搜过
+    # （没合适人的岗位只退避约 12 分钟，到下个整点早过了）。没发出首聊的批次也算轮到过一次。
+    day = day_key();ready = lambda cid: True
+    cases = [_case(c, platform='liepin') for c in 'abc'];member = {'id': 't', 'case_ids': ['a', 'b', 'c']}
+    def order(rounds):
+        done = []
+        for _ in range(rounds):done.append((ap._pick_outreach_case(_with_batches(_manager(FakeDb(), cases), done), member, ready, [], day, 'liepin'), 0))
+        return ''.join(c for c, _ in done)
+    assert order(8) == 'abcababc'  # 第 1 级每天 5 次，份额 a 2、b 2、c 1：先各轮一次，之后按份额
+    # 昨天的批次不算；别的岗位暂时不能开聊时，还是轮到能开的那个。
+    m = _with_batches(_manager(FakeDb(), cases), [('a', 0)], at=time.time() - 86400 * 2)
+    assert ap._pick_outreach_case(m, member, ready, [], day, 'liepin') == 'a'
+    m = _with_batches(_manager(FakeDb(), cases), [('a', 0)] * 3)
+    assert ap._pick_outreach_case(m, member, lambda cid: cid == 'a', [], day, 'liepin') == 'a'
+
+
+def test_empty_batches_only_change_the_order_not_the_quota_12_27():
+    # 没发出首聊的批次只影响先后，不占当天额度；发出过的批次按首聊数算，不重复计。
+    day = day_key();ready = lambda cid: True
+    cases = [_case('a', platform='liepin'), _case('b', 2, platform='liepin')];member = {'id': 't', 'case_ids': ['a', 'b']}  # 第 1 级每天 5 次：a 3、b 2，b 已用完
+    m = _with_batches(_manager(FakeDb(), cases), [('a', 0)] * 9 + [('b', 2)])
+    assert ap._pick_outreach_case(m, member, ready, [], day, 'liepin') == 'a'
+    cases[1]['candidates']['p']['outbox'].pop()  # b 发出过 1 次（份额 2），a 发出 0 次、空了 1 批（份额 3）
+    m = _with_batches(_manager(FakeDb(), cases), [('a', 0), ('b', 1)])
+    assert ap._pick_outreach_case(m, member, ready, [], day, 'liepin') == 'a'
+
+
+def test_empty_batches_are_read_from_the_real_audit_records_12_27(tmp_path):
+    # 记录由批次结束时的 note_outreach_batch 写进岗位审计，重启后还在；发出过首聊的批次、别的审计不算。
+    from cloakup import job_quota
+    from cloakup.sourcing import CaseStore
+    store = CaseStore(tmp_path)
+    ids = [store.create(f'https://www.zhipin.com/job_detail/rotation{n}.html')['id'] for n in '12']
+    for cid, sent, outcome in ((ids[0], 0, 'screened_out'), (ids[0], 0, 'no_candidates'), (ids[0], 1, 'contacted'), (ids[1], 2, 'contacted')):
+        ap.note_outreach_batch(NS(cases=store), ap.new_funnel(), cid, sent, outcome, 'liepin')
+    store.audit(store.load(ids[1]), 'search_run', total=0)
+    assert job_quota.empty_batches(store, ids, day_key()) == {ids[0]: 2, ids[1]: 0}
+    assert job_quota.empty_batches(store, ids, '2026-01-01') == {ids[0]: 0, ids[1]: 0}
+
+
+def test_unreadable_batch_records_fall_back_to_the_old_order_12_27():
+    # 审计读不出来不能停首聊：按原来的顺序选。
+    cases = [_case(c, platform='liepin') for c in 'ab'];m = _manager(FakeDb(), cases)
+    def broken(*_a, **_k):raise RuntimeError('读不出')
+    m.cases.audit_entries = broken
+    assert ap._pick_outreach_case(m, {'id': 't', 'case_ids': ['a', 'b']}, lambda cid: True, [], day_key(), 'liepin') == 'a'
+
+
 def test_hour_cap_uses_the_level_ceiling_for_liepin_and_two_for_boss():
     # 时段未知按 7 小时：第 5 级 ceil(50 ÷ 7 × 1.5)=11，封顶 11；第 3 级 ceil(20 ÷ 7 × 1.5)=5；第 1 级当天只有 5 次，封顶 2。BOSS 配置再大也是 8 次、每小时 2 次。
     members = [{'id': 't1', 'case_ids': ['l']}];now = time.time()
