@@ -496,7 +496,7 @@ def summary_text(report):
     flags = '；'.join(x['name'] + '（' + x['value'] + '）' for x in b['flags'][:4]) or '无'
     return (f"{report['label']} 平台日报 {report['day']}\n机器人特征风险：{LEVEL_TEXT[b['level']]}；提示：{flags}\n"
             f"程序错误 {sum(e['count'] for e in report['errors'])} 次，暂停 {len(report['pauses'])} 次\n"
-            f"首聊 {f['totals'].get('first_contacts', 0)}，回复 {f['totals'].get('messages_sent', 0)}，收到简历 {f['totals'].get('resumes_archived', 0)}\n完整报告见附件。")
+            f"首聊 {f['totals'].get('first_contacts', 0)}，回复 {f['totals'].get('messages_sent', 0)}，收到简历 {f['totals'].get('resumes_archived', 0)}，回执不明 {f['totals'].get('delivery_unknown') or 0}\n完整报告见附件。")
 
 
 def deliver(manager, report, *, client=None, now=None):
