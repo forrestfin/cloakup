@@ -148,10 +148,21 @@ def body(problem: dict, key: str) -> str:
 
 def _resumed(issue, key, reports, day):
     if _commands(issue, r'^/retire\s*$') and not any(r['machine'] == key.split(':')[1] and _day(r['day']) == day for r in reports):return '这台机器已标记停用，不再检查漏报；它再交日报时自动恢复检查'
-    _, name, platform = key.split(':');got = {r['day']: r.get('late') for r in reports if r['machine'] == name and r['platform'] == platform}
-    start = _time(issue['created_at']).astimezone(SHANGHAI).date();days = [(start + timedelta(days=i)).isoformat() for i in range((day - start).days + 1)]
-    lost, late = [d for d in days if d not in got], [d for d in days if got.get(d)]
-    return '日报已恢复，或这个平台已没有任务' + (f"；缺 {'、'.join(lost)}" if lost else '') + (f"；补交 {'、'.join(late)}" if late else '')
+    _, name, platform = key.split(':')
+    got = {}
+    for r in reports:
+        if r['machine'] == name and r['platform'] == platform:
+            d = _day(r['day'])
+            got[d] = got.get(d, False) or bool(r.get('late'))
+    start = _time(issue['created_at']).astimezone(SHANGHAI).date()
+    days = [start + timedelta(days=i) for i in range((day - start).days + 1)]
+    lost, late = [d.isoformat() for d in days if d not in got], [d.isoformat() for d in days if got.get(d)]
+    cur = streak = 0
+    for d in days:
+        cur = cur + 1 if d not in got else 0
+        if cur > streak:
+            streak = cur
+    return '日报已恢复，或这个平台已没有任务' + (f"；缺 {'、'.join(lost)}" if lost else '') + (f"；补交 {'、'.join(late)}" if late else '') + f'；缺报 {len(lost)} 天，补交 {len(late)} 天，最长连续缺报 {streak} 天'
 
 
 def _closed_day(issue):
