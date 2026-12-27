@@ -25,7 +25,7 @@ BEHAVIOURS = {'outside_window': '执行时段外有页面操作', 'uniform_gap':
               'chase_burst': '主动追聊集中发送', 'chase_repeat': '同一句追聊重复', 'greeting_repeat': '同一句招呼语重复', 'path_repeat': '操作路径高度重复', 'no_rest': '长时间运行没有休息'}
 SIGNALS = {'browser_idle_closed': '浏览器在空闲时断开', 'browser_license': '浏览器授权未通过', 'unknown_popup': '看不懂的弹窗', 'login': '登录失效', 'verify_failed': '会话核验失败', 'action_budget': '页面操作额度用满',
            'navigate_budget': '整页跳转额度用满', 'executor_error': '执行器出错', 'auto_restart': '自动重启'}
-ADVICE = {'risk': '先人工登录查看账号状态和平台通知，再对照当天日报的操作量和操作节奏找原因。这类单子只由管理员关闭。',
+ADVICE = {'blocked': '请在本机排查隐私拦截原因，修正后重新生成并上传。', 'risk': '先人工登录查看账号状态和平台通知，再对照当天日报的操作量和操作节奏找原因。这类单子只由管理员关闭。',
           'missing': '看这台机器是否开着、工作台是否在运行、令牌是否过期；补交后自动关单。机器不再使用就评论 `/retire`。',
           'idle': '任务应该在运行，但全天没有页面操作：看执行器状态、待办和程序错误。',
           'behaviour': '对照当天日报里的指标找是哪一类操作造成的，优先从代码里消除重复操作。',
@@ -77,7 +77,7 @@ def _valid(r, path):
             raise ValueError('问题计数不对')
 
 
-def load(root: Path):
+def _read_reports(root: Path):
     """读全部日报和机器登记。坏掉或版本不认识的只跳过那一份，并说明是哪一份。"""
     reports, machines, skipped = [], {}, []
     for path in sorted((root / 'reports').glob('*/*.json')):
@@ -129,15 +129,63 @@ def retired(issues, reports) -> set[str]:
 def _window(reports, day):return [r for r in reports if day - timedelta(days=LOOKBACK_DAYS) < _day(r['day']) <= day]
 
 
+def load(root: Path):
+    reports, machines, skipped = _read_reports(root)
+    _controls(root, machines, skipped)
+    return reports, machines, skipped
+
+
+def _controls(root, machines, skipped):
+    # A device token may upload contents but must not approve its own exemption.
+    approvals = json.loads(os.environ.get('REPORT_EXEMPTIONS') or '[]')
+    if not isinstance(approvals, list):
+        raise ValueError('REPORT_EXEMPTIONS must be an array')
+    for name, machine in machines.items():
+        machine.pop('_control_invalid', None)
+        machine.pop('_approved', None)
+        machine.pop('_blocked', None)
+        if not re.fullmatch(r'[a-z0-9][a-z0-9-]{1,30}', name):
+            continue
+        for path in (root / 'status' / name).glob('*.json'):
+            try:
+                stamp, platform = path.stem[:10], path.stem[11:]
+                if path.stem != f"{_day(stamp)}-{platform}" or platform not in PLATFORMS:
+                    raise ValueError()
+                if path.is_symlink() or path.resolve().parent != root.resolve() / 'status' / name:
+                    raise ValueError()
+                body = json.loads(path.read_text(encoding='utf-8'))
+                if not isinstance(body, dict) or set(body) != {'blocked'} or type(body['blocked']) is not bool:
+                    raise ValueError()
+                if body['blocked']:
+                    machine.setdefault('_blocked', set()).add((stamp, platform))
+            except (ValueError, OSError, RecursionError):
+                skipped.append('invalid status marker')
+                machine['_control_invalid'] = True
+    for item in approvals:
+        if not isinstance(item, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{1,30}:(boss|liepin):[0-9]{4}-[0-9]{2}-[0-9]{2}', item):
+            raise ValueError('invalid REPORT_EXEMPTIONS entry')
+        name, platform, stamp = item.split(':')
+        _day(stamp)
+        if name in machines and not machines[name].get('_control_invalid'):
+            machines[name].setdefault('_approved', set()).add((stamp, platform))
+
+
 def _missing(reports, machines, day, out_of_use):
     found = {}
     for name, m in machines.items():
+        for stamp, platform in sorted(m.get('_blocked', ())):
+            if _day(stamp) <= day:
+                found.setdefault(f'blocked:{name}:{platform}', []).append((stamp, 1, 'top', name, None))
         if name in out_of_use:continue
         for platform in m['platforms']:
             days = {_day(r['day']) for r in reports if r['machine'] == name and r['platform'] == platform and _day(r['day']) <= day}
             first = max(days) + timedelta(days=1) if days else datetime.fromtimestamp(m['updated_at'], SHANGHAI).date()
             if first > day:continue
             first = max(first, day - timedelta(days=LOOKBACK_DAYS - 1));gone = [first + timedelta(days=i) for i in range((day - first).days + 1)]
+            gone = [g for g in gone if (g.isoformat(), platform) not in m.get('_approved', ())
+                    and (g.isoformat(), platform) not in m.get('_blocked', ())]
+            if not gone:
+                continue
             found[f'missing:{name}:{platform}'] = [(g.isoformat(), 1, 'top', name, None) for g in gone]
     return found
 
@@ -194,6 +242,8 @@ def verdict(problem_key: str, reports, machines, day: date, fixed) -> tuple[str,
 
 def title(key: str) -> str:
     kind, _, rest = key.partition(':');a, _, b = rest.partition(':');name = PLATFORMS.get
+    if kind == 'blocked':
+        return f"日报隐私拦截：{a} {name(b, b)}"
     if kind in ('missing', 'idle'):return f"{'没收到日报' if kind == 'missing' else '应该在运行却全天没有操作'}：{a} {name(b, b)}"
     if kind == 'error':return f'程序错误 {a}：{b}'
     return f'[{name(a, a)}] ' + {**RISKS, **BEHAVIOURS, **SIGNALS}.get(b, b)
@@ -201,12 +251,14 @@ def title(key: str) -> str:
 
 def body(problem: dict, key: str) -> str:
     p = problem
+    guidance = ('请在补交成功且拦截解除后人工关单，未解除时会重新打开。' if key.startswith('blocked:')
+                else '修好后评论 `/fixed 提交号`（单独一行），代码上线并连续 3 个运行日没再出现就自动关单。')
     return '\n'.join([f'<!-- cloakup-problem: {key} -->', f"**首次** {p['first_day']}　**最近** {p['last_day']}　**出现** {p['days']} 天、共 {p['total']} 次", '', f"- 机器：{'、'.join(p['machines'])}", f"- 出现时的代码：{'、'.join(p['commits']) or '—'}",
                       f"- 建议：{ADVICE.get(key.split(':')[0], '')}", '', '| 日期 | 次数 |', '| --- | --- |', *[f'| {d} | {n or "·"} |' for d, n in p['last14'].items()], '',
-                      '修好后评论 `/fixed 提交号`（单独一行），代码上线并连续 3 个运行日没再出现就自动关单。以上内容由脚本每晚重写，请把说明写在评论里。', ''])
+                      guidance + '以上内容由脚本每晚重写，请把说明写在评论里。', ''])
 
 
-def _resumed(issue, key, reports, day):
+def _resumed(issue, key, reports, day, controls=None):
     if _commands(issue, r'^/retire\s*$') and not any(r['machine'] == key.split(':')[1] and _day(r['day']) == day for r in reports):return '这台机器已标记停用，不再检查漏报；它再交日报时自动恢复检查'
     _, name, platform = key.split(':')
     got = {}
@@ -216,13 +268,23 @@ def _resumed(issue, key, reports, day):
             got[d] = got.get(d, False) or bool(r.get('late'))
     start = _time(issue['created_at']).astimezone(SHANGHAI).date()
     days = [start + timedelta(days=i) for i in range((day - start).days + 1)]
-    lost, late = [d.isoformat() for d in days if d not in got], [d.isoformat() for d in days if got.get(d)]
+    controls = controls or {}
+    blocked = {d for d in days if (d.isoformat(), platform) in controls.get('_blocked', ())}
+    exempt = {d for d in days if d not in blocked and (d.isoformat(), platform) in controls.get('_approved', ())}
+    excluded = blocked | exempt
+    lost = [d.isoformat() for d in days if d not in got and d not in excluded]
+    late = [d.isoformat() for d in days if got.get(d) and d not in excluded]
     cur = streak = 0
     for d in days:
-        cur = cur + 1 if d not in got else 0
+        cur = cur + 1 if d not in got and d not in excluded else 0
         if cur > streak:
             streak = cur
-    return '日报已恢复，或这个平台已没有任务' + (f"；缺 {'、'.join(lost)}" if lost else '') + (f"；补交 {'、'.join(late)}" if late else '') + f'；缺报 {len(lost)} 天，补交 {len(late)} 天，最长连续缺报 {streak} 天'
+    reason = '日报已恢复，或这个平台已没有任务'
+    if day in blocked:
+        reason = '当日隐私拦截，已转拦截单跟踪'
+    elif day in exempt and day not in got:
+        reason = '当日已批准免报'
+    return reason + (f"；缺 {'、'.join(lost)}" if lost else '') + (f"；补交 {'、'.join(late)}" if late else '') + f'；缺报 {len(lost)} 天，补交 {len(late)} 天，最长连续缺报 {streak} 天'
 
 
 def _closed_day(issue):
@@ -236,7 +298,11 @@ def plan(problems: dict, issues, reports, machines, day: date) -> list[dict]:
     for i in sorted(issues, key=lambda i: i['number']):known.setdefault(i['key'], i)
     for key in sorted({*problems, *known}):
         p, i = problems.get(key), known.get(key)
-        if key.startswith('missing:'):state, note = ('open', '') if p else ('close', _resumed(i, key, reports, day))
+        if key.startswith('blocked:'):
+            if not p:
+                continue  # Missing marker or retired machine is not proof of remediation.
+            state, note = 'open', ''
+        elif key.startswith('missing:'):state, note = ('open', '') if p else ('close', _resumed(i, key, reports, day, machines.get(key.split(':')[1])))
         else:
             fixes = sorted(_commands(i, r'^/fixed\s+([0-9a-f]{7,40})\s*$'), key=lambda c: c[1]) if i else []
             state, note = verdict(key, reports, machines, day, fixes[-1][0] if fixes else None)
@@ -245,7 +311,7 @@ def plan(problems: dict, issues, reports, machines, day: date) -> list[dict]:
         if not i:
             if state == 'open':actions.append({**base, 'do': 'create'})
         elif i['state'] == 'closed':
-            if state == 'open' and p and p['last_day'] > _closed_day(i):actions.append({**base, 'do': 'reopen', 'note': f"{p['last_day']} 的日报里又有这个问题，重新打开"})
+            if state == 'open' and p and (key.startswith('blocked:') or p['last_day'] > _closed_day(i)):actions.append({**base, 'do': 'reopen', 'note': f"{p['last_day']} 的日报里又有这个问题，重新打开"})
         elif state == 'close':actions.append({**base, 'do': 'close'})
         elif p and p['priority'] == 'top' and 'top' not in i['labels']:actions.append({**base, 'do': 'raise', 'note': '升为优先处理'})
         elif p and (i.get('body') or '').replace('\r\n', '\n').strip() != text.strip():actions.append({**base, 'do': 'update'})
@@ -315,6 +381,11 @@ def main(argv=None, *, root=None, api=None, now=None) -> int:
     argv = sys.argv[1:] if argv is None else argv;root = root or Path.cwd();day = report_day(now or datetime.now(timezone.utc))
     api = api or github(os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_TOKEN'])
     reports, machines, skipped = load(root)
+    for machine in machines.values():
+        for stamp, platform in sorted(machine.get('_approved', ())):
+            if stamp == day.isoformat():
+                outcome = 'blocked' if (stamp, platform) in machine.get('_blocked', ()) else 'approved'
+                print(f"单日免报 {machine['machine']} {platform} {stamp} {outcome}")
     for s in skipped:print('::warning::跳过一份读不懂的文件 ' + s)
     try:issues = read_issues(api)
     except ApiError as exc:print(f'::error::读取 issue 失败：{exc}');return 1
