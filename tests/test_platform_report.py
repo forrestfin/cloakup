@@ -206,3 +206,195 @@ def test_flags_signals_and_errors_carry_stable_codes_12_26(env):
     assert {'browser_idle_closed'} <= {s['code'] for s in r['signals']}
     assert (r['errors'][0]['file'], r['errors'][0]['function']) == ('liepin_chat.py', 'read_conversation')
     assert [c for c, _, _ in pr.SIGNALS] == ['browser_idle_closed', 'browser_license', 'unknown_popup', 'login', 'risk_notice', 'account_incident', 'verify_failed', 'action_budget', 'navigate_budget', 'executor_error', 'auto_restart']
+
+
+def test_retry_file_after_text_success_reloads_checkpoint(env):
+    manager, _, _ = env
+    pr.save_settings(manager.db, {'recipient': 'admin@example.com', 'enabled': True})
+    r = pr.generate(manager, DAY, 'boss', now=at(20, 31))
+    sent = []
+
+    class Client:
+        def upload(self, record, data):
+            return 'fk'
+
+        def send(self, receiver, kind, part, content, uuid):
+            sent.append(part)
+            if len(sent) == 2:
+                assert manager.db.get(pr.KIND, r['id'])['delivery']['text_id'] == 'id-text'
+                raise DeliveryError('timeout', retryable=True)
+            return 'id-' + part
+
+    retry = pr.deliver(manager, r, client=Client(), now=at(20, 31))
+    fresh = manager.db.get(pr.KIND, r['id'])
+    class UploadFails(Client):
+        def upload(self, record, data):
+            raise DeliveryError('upload unavailable', retryable=True)
+
+    retry = pr.deliver(manager, fresh, client=UploadFails(), now=retry['next_at'])
+    assert retry['text_id'] == 'id-text'
+    done = pr.deliver(manager, manager.db.get(pr.KIND, r['id']), client=Client(), now=retry['next_at'])
+    assert sent == ['text', 'file', 'file']
+    assert done['message_ids'] == ['id-text', 'id-file']
+
+
+@pytest.mark.parametrize('crash', [True, False])
+def test_uncertain_send_is_not_replayed_on_restart(env, crash):
+    manager, _, _ = env
+    pr.save_settings(manager.db, {'recipient': 'admin@example.com', 'enabled': True})
+    manager.db.put(pr.SETTINGS, 'default', {**manager.db.get(pr.SETTINGS, 'default'), 'since': str(DAY)})
+    r = pr.generate(manager, DAY, 'boss', now=at(20, 31))
+    calls = []
+
+    class Client:
+        def upload(self, record, data):
+            return 'fk'
+
+        def send(self, receiver, kind, part, content, uuid):
+            calls.append(part)
+            if crash:
+                raise InterruptedError()
+            raise DeliveryError('sensitive-test-message', ambiguous=True)
+
+    if crash:
+        with pytest.raises(InterruptedError):
+            pr.deliver(manager, r, client=Client(), now=at(20, 31))
+    else:
+        pr.deliver(manager, r, client=Client(), now=at(20, 31))
+    delivery = manager.db.get(pr.KIND, r['id'])['delivery']
+    assert delivery['status'] == 'failed' and delivery['uncertain_part'] == 'text'
+    assert 'sensitive-test-message' not in str(delivery)
+    from unittest.mock import patch
+    with patch.object(pr, 'PLATFORMS', ('boss',)):
+        pr.ensure(manager, now=at(21, 45), client=Client())
+    assert calls == ['text']
+
+
+def test_stale_snapshot_respects_file_retry_and_cooldown(env):
+    manager, _, _ = env
+    pr.save_settings(manager.db, {'recipient': 'admin@example.com', 'enabled': True})
+    original = pr.generate(manager, DAY, 'boss', now=at(20, 31))
+    calls = []
+
+    class Client:
+        def upload(self, record, data):
+            return 'fk'
+
+        def send(self, receiver, kind, part, content, uuid):
+            calls.append((part, uuid))
+            if len(calls) == 2:
+                raise DeliveryError('rate limited', retryable=True)
+            return 'id-' + part
+
+    retry = pr.deliver(manager, original, client=Client(), now=at(20, 31))
+    assert pr.deliver(manager, original, client=Client(), now=retry['next_at'] - 1) == retry
+    sent = pr.deliver(manager, original, client=Client(), now=retry['next_at'])
+    assert sent['message_ids'] == ['id-text', 'id-file']
+    assert pr.deliver(manager, original, client=Client(), now=at(23, 50)) == sent
+    assert [part for part, _ in calls] == ['text', 'file', 'file']
+    assert calls[0][1] != calls[1][1] == calls[2][1]
+
+
+@pytest.mark.parametrize('crash', [True, False])
+def test_uncertain_attachment_stays_stopped_after_midnight_recalculation(env, crash):
+    manager, _, _ = env
+    pr.save_settings(manager.db, {'recipient': 'admin@example.com', 'enabled': True})
+    original = pr.generate(manager, DAY, 'boss', now=at(20, 31))
+    calls = []
+
+    class Client:
+        def upload(self, record, data):
+            return 'fk'
+
+        def send(self, receiver, kind, part, content, uuid):
+            calls.append(part)
+            if part == 'text':
+                return 'id-text'
+            if crash:
+                raise InterruptedError()
+            raise DeliveryError('private-error', ambiguous=True)
+
+    if crash:
+        with pytest.raises(InterruptedError):
+            pr.deliver(manager, original, client=Client(), now=at(20, 31))
+    else:
+        pr.deliver(manager, original, client=Client(), now=at(20, 31))
+    rebuilt = pr.generate(manager, DAY, 'boss', now=at(20, 31) + 86400)
+    failed = rebuilt['delivery']
+    assert failed['status'] == 'failed' and failed['uncertain_part'] == 'file'
+    assert failed['text_id'] == 'id-text' and 'private-error' not in str(failed)
+    assert pr.deliver(manager, original, client=Client(), now=at(20, 31) + 86400) == failed
+    assert calls == ['text', 'file']
+
+
+def test_recipient_change_stops_outstanding_retry_until_manual_reset(env):
+    manager, _, _ = env
+    pr.save_settings(manager.db, {'recipient': 'old@example.com', 'enabled': True})
+    original = pr.generate(manager, DAY, 'boss', now=at(20, 31))
+    calls = []
+
+    class Client:
+        def upload(self, record, data):
+            return 'fk'
+
+        def send(self, receiver, kind, part, content, uuid):
+            calls.append((receiver, part, uuid))
+            if len(calls) == 2:
+                raise DeliveryError('rate limited', retryable=True)
+            return 'id-' + part
+
+    retry = pr.deliver(manager, original, client=Client(), now=at(20, 31))
+    pr.save_settings(manager.db, {'recipient': 'new@example.com'})
+    stopped = pr.deliver(manager, original, client=Client(), now=retry['next_at'])
+    assert stopped['status'] == 'failed' and stopped['recipient'] == 'old@example.com'
+    assert len(calls) == 2
+    fresh = manager.db.get(pr.KIND, original['id'])
+    with pytest.raises(ValueError, match='verified'):
+        pr.deliver(manager, fresh, client=Client(), manual=True)
+    assert pr.deliver(manager, fresh, client=Client(), manual=True, verified=True)['status'] == 'sent'
+    assert [(receiver, part) for receiver, part, _ in calls[2:]] == [
+        ('new@example.com', 'text'), ('new@example.com', 'file')]
+    assert len({uuid for _, _, uuid in calls}) == 4
+
+
+def test_legacy_retry_never_auto_replays_new_uuid(env, monkeypatch):
+    manager, _, _ = env
+    pr.save_settings(manager.db, {'recipient': 'admin@example.com', 'enabled': True})
+    manager.db.put(pr.SETTINGS, 'default', {**manager.db.get(pr.SETTINGS, 'default'), 'since': str(DAY)})
+    original = pr.generate(manager, DAY, 'boss', now=at(20, 31))
+    prior = dict(status='retrying', recipient='admin@example.com', attempts=1, next_at=0)
+    manager.db.put(pr.KIND, original['id'], {**original, 'delivery': prior})
+    monkeypatch.setattr(pr, 'PLATFORMS', ('boss',))
+    pr.ensure(manager, now=at(21, 0), client=object())
+    stored = manager.db.get(pr.KIND, original['id'])
+    assert stored['delivery']['status'] == 'failed' and stored['delivery']['next_at'] is None
+    with pytest.raises(ValueError, match='verified'):
+        pr.deliver(manager, stored, client=object(), manual=True)
+    with pytest.raises(ValueError, match='状态已变化'):
+        pr.deliver(manager, original, client=object(), manual=True, verified=True)
+
+
+def test_verified_manual_file_retry_keeps_text_receipt(env):
+    manager, _, _ = env
+    pr.save_settings(manager.db, {'recipient': 'admin@example.com', 'enabled': False})
+    original = pr.generate(manager, DAY, 'boss', now=at(20, 31))
+    calls = []
+
+    class Client:
+        def upload(self, record, data):
+            return 'fk'
+
+        def send(self, receiver, kind, part, content, uuid):
+            calls.append(part)
+            if len(calls) == 2:
+                raise DeliveryError('unconfirmed', ambiguous=True)
+            return 'id-' + part
+
+    failed = pr.deliver(manager, original, client=Client(), manual=True)
+    assert failed['delivery_version'] == 2 and failed['uncertain_part'] == 'file'
+    fresh = manager.db.get(pr.KIND, original['id'])
+    with pytest.raises(ValueError, match='verified'):
+        pr.deliver(manager, fresh, client=Client(), manual=True)
+    sent = pr.deliver(manager, fresh, client=Client(), manual=True, verified=True)
+    assert calls == ['text', 'file', 'file']
+    assert sent['message_ids'] == ['id-text', 'id-file']
