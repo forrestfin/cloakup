@@ -182,9 +182,12 @@ def model_section(models):
     calls = [m for m in models if m.get('type') == 'harness_call']
     failed = [m for m in calls if m.get('finish_reason') == 'failed']
     slow = [m.get('elapsed_ms') or 0 for m in calls]
+    total_ms = sum(v for v in (m.get('elapsed_ms') for m in calls)
+                   if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < float('inf'))
     return {'calls': len(calls), 'failed': len(failed), 'timeouts': sum(1 for m in failed if 'Timeout' in str(m.get('error'))),
             'max_seconds': round(max(slow) / 1000) if slow else 0,
-            'median_seconds': round(statistics.median(slow) / 1000) if slow else 0}
+            'median_seconds': round(statistics.median(slow) / 1000) if slow else 0,
+            'total_seconds': round(total_ms / 1000)}
 
 
 def validations_section(db, platform, attr, start, end):

@@ -143,6 +143,7 @@ def render(d: dict) -> str:
          '## 运行', '', f"- 岗位：{'、'.join(d['jobs']) or '—'}", f"- 页面操作 {m.get('page_actions', 0)}，整页跳转 {m.get('navigations', 0)}，定时休息 {m.get('rests', 0)} 次，时段外操作 {m.get('outside_window_actions', 0)}",
          f"- 首聊 {f['totals'].get('first_contacts', 0)}，其他消息 {f['totals'].get('messages_sent', 0)}，回执不明 {f['totals'].get('delivery_unknown', 0)}，收到简历 {f['totals'].get('resumes_archived', 0)}",
          f"- 程序错误 {d['counts']['errors']} 次；服务重启 {d['restarts']['service']} 次；执行器自动重启 {listed(d['restarts']['auto'])}；模型调用 {d['model'].get('calls', 0)}，失败 {d['model'].get('failed', 0)}",
+         f"- 模型累计耗时 {d['model'].get('total_seconds') or 0} 秒",
          f"- 暂停 {len(d['pauses'])} 次" + (('（' + '；'.join(f"{CAUSES[p['cause']]} {p['minutes']} 分钟" for p in d['pauses']) + '）') if d['pauses'] else ''), f"- 未处理待办：{listed(d['counts']['todos'])}"]
     return '\n'.join(L) + '\n'
 
